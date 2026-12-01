@@ -722,8 +722,6 @@ static FP_FWD_OFF_BITS: AtomicU32 = AtomicU32::new(0.14f32.to_bits());
 static FP_FOV_BITS: AtomicU32 = AtomicU32::new(82.0f32.to_bits());
 static FP_HIDE_PED: AtomicBool = AtomicBool::new(true);
 static FP_VEH_MODE: AtomicU32 = AtomicU32::new(0); // 0=Driver Seat, 1=Hood, 2=Bumper
-static FP_PED_HIDDEN: AtomicBool = AtomicBool::new(false);
-static FP_HIDDEN_IDENTITY: Mutex<Option<EntityIdentity>> = Mutex::new(None);
 static CAMERA_OVERRIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DETACHED_CAM_SEEDED: AtomicBool = AtomicBool::new(false);
 static DETACHED_CAM_X_BITS: AtomicU32 = AtomicU32::new(0);
@@ -1737,6 +1735,7 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
     clear_last_spawn_tracking();
     clear_squad_tracking();
+    clear_visibility_history();
     cancel_scene_load();
     clear_physique_state();
     set_lod_scale(1.0);
@@ -2386,7 +2385,6 @@ fn restore_callsite(
 
 pub fn camera_teardown_pending() -> bool {
     LOOP_MASK_EX.load(Ordering::Acquire) & (LOOP_EX_FIRST_PERSON | LOOP_EX_DETACHED_CAM | LOOP_EX_CAM_FOV_LOCK) != 0
-        || FP_PED_HIDDEN.load(Ordering::Acquire)
         || DETACHED_CAM_SEEDED.load(Ordering::Acquire)
         || CAMERA_OVERRIDE_ACTIVE.load(Ordering::Acquire)
 }
@@ -2415,6 +2413,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if protection_teardown_pending() {
         return Err("Turn off God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.");
     }
+    if visibility_teardown_pending() {
+        return Err("Turn off player/vehicle Invisible and First-Person hiding; resume gameplay for alpha release.");
+    }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ch) = cam_guard.as_mut() {
@@ -2437,6 +2438,7 @@ pub fn uninstall() -> Result<(), &'static str> {
     cancel_waypoint_teleport("Main-thread hook was disabled.");
     clear_last_spawn_tracking();
     clear_squad_tracking();
+    clear_visibility_history();
     clear_physique_state();
     set_lod_scale(1.0);
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
@@ -2674,13 +2676,13 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_density =
         ped_dens_bits != one_bits || veh_dens_bits != one_bits || lod_scale_bits != one_bits;
     let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
-    let need_ex_teardown = FP_PED_HIDDEN.load(Ordering::Relaxed)
-        || DETACHED_CAM_SEEDED.load(Ordering::Relaxed)
+    let need_ex_teardown = DETACHED_CAM_SEEDED.load(Ordering::Relaxed)
         || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
+    let need_visibility = visibility_requested(loops, loops_ex) || VISIBILITY_TRACKED.load(Ordering::Acquire);
 
-    let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip
+    let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip || need_visibility
         || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
@@ -2931,7 +2933,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
 
     // 5c. First-Person ped visibility hygiene, Detached Photo/Drone Cam, & Extra Chaos/Powers/Photo Freeze.
-    step_first_person_and_detached_cam(base, &rvas, loops, loops_ex, tick, menu_open);
+    if visibility_requested(loops, loops_ex) || VISIBILITY_TRACKED.load(Ordering::Acquire) {
+        step_visibility(base, &rvas, loops, loops_ex, native_epoch, tick);
+    }
+    step_first_person_and_detached_cam(base, &rvas, loops_ex, menu_open);
     step_extra_powers_and_photo_freeze(base, &rvas, loops_ex, tick, menu_open);
 
     // 5d. Schema v11.0 Extended Loops (Player Powers, Eagle Eye, Animal Ride, Carry, Tow, Slam, Triggerbot,
@@ -2997,9 +3002,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         if (loops & LOOP_AUTO_CLEAN) != 0 && tick % 30 == 0 {
             apply_ped_clean_damage(base, &rvas);
-        }
-        if (loops & LOOP_INVISIBLE) != 0 {
-            apply_player_invisible(base, &rvas, true);
         }
         if (loops & LOOP_SEATBELT) != 0 {
             apply_seatbelt(base, &rvas, true);
@@ -3067,9 +3069,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         if (loops & LOOP_VEH_AUTO_FLIP) != 0 && tick % 30 == 0 {
             step_veh_auto_flip(base, &rvas);
-        }
-        if (loops & LOOP_VEH_INVISIBLE) != 0 && tick % 30 == 0 {
-            apply_vehicle_invisible(base, &rvas, true);
         }
     }
     let total_ms = t_tick_start.elapsed().as_millis();
@@ -4001,52 +4000,10 @@ fn step_veh_horn_boost(base: u64, rvas: &RvaTable) {
 fn step_first_person_and_detached_cam(
     base: u64,
     rvas: &RvaTable,
-    loops: u64,
     loops_ex: u64,
-    tick: u64,
     menu_open: bool,
 ) {
-    let want_fp = (loops_ex & LOOP_EX_FIRST_PERSON) != 0;
     let want_detached = (loops_ex & LOOP_EX_DETACHED_CAM) != 0;
-
-    // Track the exact hidden entity. During loading, defer teardown rather
-    // than clearing the flag while no current ped can be resolved.
-    let should_hide = want_fp && !want_detached && FP_HIDE_PED.load(Ordering::Relaxed)
-        && CAM_MAT_ADDR.load(Ordering::Acquire) != 0
-        && rvas.fn_set_entity_alpha != 0 && rvas.fn_reset_entity_alpha != 0;
-    if should_hide || FP_PED_HIDDEN.load(Ordering::Acquire) {
-        let mut hidden = FP_HIDDEN_IDENTITY.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = read_local_ped(base, rvas)
-            .and_then(|ptr| EntityIdentity::capture(base, rvas, ptr))
-            .filter(|id| id.kind == 3)
-        {
-            if let Some(previous) = *hidden {
-                if !should_hide || previous != current {
-                    // A separate Invisible toggle still owns the current ped.
-                    if previous == current && loops & LOOP_INVISIBLE != 0 {
-                        *hidden = None;
-                    } else if !previous.is_live(base, rvas) {
-                        // Never reset a recycled pointer.
-                        *hidden = None;
-                    } else if rvas.fn_reset_entity_alpha != 0 {
-                        let reset: extern "system" fn(u64) = unsafe {
-                            std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize)
-                        };
-                        reset(previous.ptr);
-                        *hidden = None;
-                    }
-                }
-            }
-            if should_hide && (hidden.is_none() || (*hidden == Some(current) && tick % 10 == 0)) {
-                let set: extern "system" fn(u64, u32, u8) = unsafe {
-                    std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize)
-                };
-                set(current.ptr, 0, 0);
-                *hidden = Some(current);
-            }
-            FP_PED_HIDDEN.store(hidden.is_some(), Ordering::Release);
-        }
-    }
 
     // 2. Detached Photo / Drone FreeCam: flies ONLY the camera using customizable FreeCam binds!
     if want_detached {
@@ -4804,7 +4761,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::Teleport(pos) => write_entity_pos(base, rvas, pos, true),
-        MainThreadCmd::SetPlayerInvisible(on) => apply_player_invisible(base, rvas, on),
+        MainThreadCmd::SetPlayerInvisible(on) => set_visibility_request(LOOP_INVISIBLE, on),
         MainThreadCmd::SetSeatbelt(on) => {
             set_requested_loop(LOOP_SEATBELT, on);
             apply_seatbelt(base, rvas, on);
@@ -4960,7 +4917,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::ClearAttackers => apply_clear_attackers(base, rvas),
         MainThreadCmd::ForcePlayerRagdoll => apply_force_player_ragdoll(base, rvas),
         MainThreadCmd::ClearPlayerTasks => apply_clear_player_tasks(base, rvas),
-        MainThreadCmd::SetVehicleInvisible(on) => apply_vehicle_invisible(base, rvas, on),
+        MainThreadCmd::SetVehicleInvisible(on) => set_visibility_request(LOOP_VEH_INVISIBLE, on),
         MainThreadCmd::SetVehicleFrozen(on) => apply_vehicle_frozen(base, rvas, on),
         MainThreadCmd::SetVehicleBulletproofTires(on) => {
             apply_vehicle_bulletproof_tires(base, rvas, on);
@@ -5395,6 +5352,9 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
     {
         return Err("Disable camera, freeze, noclip, invisibility and physique lock before swapping skin.");
     }
+    if visibility_teardown_pending() {
+        return Err("Disable Invisible/First-Person hiding and resume gameplay before changing skin.");
+    }
     if actor_spawn_busy() {
         return Err("Another vehicle or NPC spawn is pending.");
     }
@@ -5405,7 +5365,9 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
 }
 
 fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
-    let reason = if protection_teardown_pending() {
+    let reason = if visibility_teardown_pending() {
+        Some("Disable Invisible/First-Person hiding and resume gameplay before changing skin.")
+    } else if protection_teardown_pending() {
         Some("Disable God Mode, individual proofs, No Ragdoll and Seatbelt before swapping skin.")
     } else if crate::native_fitness::skin_busy() || crate::native_fitness::native_original_skin() != 0 {
         Some("Finish the native skin swap and restore the original model first.")
@@ -5747,21 +5709,165 @@ fn refresh_probe_diag(base: u64, rvas: &RvaTable, check_weapon_hash: u32) {
 // Schema v5 Main-Thread Trainer Helpers (All 10 New Features)
 // ---------------------------------------------------------------------------
 
-fn apply_player_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
-    let Some(ped) = read_local_ped(base, rvas) else {
+// First-person and Invisible share a single alpha lease per actor. No
+// getter has been verified: restore an explicitly issued Menyoo alpha when
+// known, otherwise request the engine's default alpha reset.
+#[derive(Clone, Copy, Debug)]
+struct HiddenActor {
+    actor: TrackedActor,
+    restore_alpha: u8,
+}
+
+struct VisibilityState {
+    player: Option<HiddenActor>,
+    vehicle: Option<HiddenActor>,
+    explicit: Vec<(TrackedActor, u8)>,
+    error: Option<&'static str>,
+}
+
+static VISIBILITY_STATE: Mutex<VisibilityState> = Mutex::new(VisibilityState {
+    player: None, vehicle: None, explicit: Vec::new(), error: None,
+});
+static VISIBILITY_TRACKED: AtomicBool = AtomicBool::new(false);
+const MAX_EXPLICIT_ALPHA: usize = 32;
+
+fn player_hidden_requested(loops: u64, loops_ex: u64, fp_hide: bool, camera_ready: bool) -> bool {
+    loops & LOOP_INVISIBLE != 0
+        || (loops_ex & LOOP_EX_FIRST_PERSON != 0 && loops_ex & LOOP_EX_DETACHED_CAM == 0
+            && fp_hide && camera_ready)
+}
+
+fn visibility_requested(loops: u64, loops_ex: u64) -> bool {
+    player_hidden_requested(loops, loops_ex, FP_HIDE_PED.load(Ordering::Acquire),
+        CAM_MAT_ADDR.load(Ordering::Acquire) != 0)
+        || loops & LOOP_VEH_INVISIBLE != 0
+}
+
+pub fn visibility_teardown_pending() -> bool {
+    is_installed() && (visibility_requested(LOOP_MASK.load(Ordering::Acquire), LOOP_MASK_EX.load(Ordering::Acquire))
+        || VISIBILITY_TRACKED.load(Ordering::Acquire) || VISIBILITY_STATE.try_lock().is_err())
+}
+
+pub fn visibility_status() -> String {
+    let Ok(s) = VISIBILITY_STATE.try_lock() else { return "Busy".into(); };
+    if let Some(reason) = s.error { return reason.into(); }
+    format!("Player: {} | Vehicle: {}", if s.player.is_some() { "hidden issued" } else { "-" },
+        if s.vehicle.is_some() { "hidden issued" } else { "-" })
+}
+
+fn actor_alpha_target(base: u64, rvas: &RvaTable, kind: u8, epoch: u64) -> Option<TrackedActor> {
+    let id = match kind {
+        3 => spawn_owner(base, rvas)?,
+        2 => EntityIdentity::capture(base, rvas, active_or_last_vehicle(base, rvas)?)?,
+        _ => return None,
+    };
+    (id.kind == kind).then_some(TrackedActor { base, epoch, identity: id })
+}
+
+fn issue_tracked_alpha(base: u64, rvas: &RvaTable, actor: TrackedActor, alpha: u8)
+    -> Result<(), &'static str>
+{
+    if !actor.is_live(base, rvas) { return Err("Alpha target identity changed"); }
+    if alpha >= 250 {
+        let addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_reset_entity_alpha)
+            .ok_or("Alpha reset RVA unavailable")?;
+        let reset: extern "system" fn(u64) = unsafe { std::mem::transmute(addr) };
+        reset(actor.identity.ptr);
+    } else {
+        let addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_set_entity_alpha)
+            .ok_or("Alpha setter RVA unavailable")?;
+        let set: extern "system" fn(u64, u32, u8) = unsafe { std::mem::transmute(addr) };
+        set(actor.identity.ptr, u32::from(alpha), 0);
+    }
+    Ok(()) // These handlers have no verified readback.
+}
+
+fn remember_explicit_alpha(entries: &mut Vec<(TrackedActor, u8)>, actor: TrackedActor, alpha: u8) {
+    entries.retain(|(a, _)| a.base == actor.base && a.epoch == actor.epoch && *a != actor);
+    if entries.len() >= MAX_EXPLICIT_ALPHA { entries.remove(0); }
+    entries.push((actor, alpha));
+}
+
+fn remembered_alpha(entries: &[(TrackedActor, u8)], actor: TrackedActor) -> u8 {
+    entries.iter().find(|(a, _)| *a == actor).map_or(255, |(_, alpha)| *alpha)
+}
+
+fn reconcile_hidden_actor(base: u64, rvas: &RvaTable, slot: &mut Option<HiddenActor>,
+    target: Option<TrackedActor>, restore_alpha: u8, tick: u64) -> Result<(), &'static str>
+{
+    if let Some(old) = *slot {
+        if !old.actor.is_live(base, rvas) {
+            *slot = None;
+        } else if target != Some(old.actor) {
+            // Release the recorded actor, never the newly active actor.
+            issue_tracked_alpha(base, rvas, old.actor, old.restore_alpha)?;
+            *slot = None;
+        }
+    }
+    let Some(actor) = target.filter(|a| a.is_live(base, rvas)) else { return Ok(()); };
+    if slot.is_none() {
+        // Require a release path before acquiring a new lease.
+        if crate::native_fitness::checked_internal_rva(base, rvas.fn_reset_entity_alpha).is_none() {
+            return Err("Alpha reset RVA unavailable; hide refused");
+        }
+        issue_tracked_alpha(base, rvas, actor, 0)?;
+        *slot = Some(HiddenActor { actor, restore_alpha });
+    } else if tick % 15 == 0 {
+        issue_tracked_alpha(base, rvas, actor, 0)?;
+    }
+    Ok(())
+}
+
+fn step_visibility(base: u64, rvas: &RvaTable, loops: u64, loops_ex: u64, epoch: u64, tick: u64) {
+    if !is_installed() || epoch != crate::native_fitness::configuration_epoch() { return; }
+    let Ok(mut s) = VISIBILITY_STATE.try_lock() else { return; };
+    VISIBILITY_TRACKED.store(true, Ordering::Release);
+    let player = if player_hidden_requested(loops, loops_ex, FP_HIDE_PED.load(Ordering::Acquire),
+        CAM_MAT_ADDR.load(Ordering::Acquire) != 0) { actor_alpha_target(base, rvas, 3, epoch) } else { None };
+    let vehicle = if loops & LOOP_VEH_INVISIBLE != 0 { actor_alpha_target(base, rvas, 2, epoch) } else { None };
+    let player_alpha = player.map_or(255, |a| remembered_alpha(&s.explicit, a));
+    let vehicle_alpha = vehicle.map_or(255, |a| remembered_alpha(&s.explicit, a));
+    let p = reconcile_hidden_actor(base, rvas, &mut s.player, player, player_alpha, tick);
+    let v = reconcile_hidden_actor(base, rvas, &mut s.vehicle, vehicle, vehicle_alpha, tick);
+    let error = p.err().or(v.err());
+    if error != s.error {
+        if let Some(reason) = error { report_trainer_notice("Visibility", reason, false); }
+        s.error = error;
+    }
+    VISIBILITY_TRACKED.store(s.player.is_some() || s.vehicle.is_some(), Ordering::Release);
+}
+
+fn apply_explicit_actor_alpha(base: u64, rvas: &RvaTable, kind: u8, alpha: u8) {
+    let Some(actor) = actor_alpha_target(base, rvas, kind, crate::native_fitness::configuration_epoch()) else {
+        report_trainer_notice("Entity Alpha", "No verified alpha target.", false);
         return;
     };
-    if invisible {
-        if rvas.fn_set_entity_alpha != 0 {
-            let f: extern "system" fn(u64, u32, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
-            f(ped, 0, 0);
-        }
-    } else if rvas.fn_reset_entity_alpha != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
-        f(ped);
+    let Ok(mut s) = VISIBILITY_STATE.try_lock() else {
+        report_trainer_notice("Entity Alpha", "Visibility state busy.", false);
+        return;
+    };
+    let slot = if kind == 3 { &mut s.player } else { &mut s.vehicle };
+    if let Some(hidden) = slot.as_mut().filter(|h| h.actor == actor) {
+        // Do not flash visible while another feature still owns hiding.
+        hidden.restore_alpha = alpha;
+    } else if let Err(reason) = issue_tracked_alpha(base, rvas, actor, alpha) {
+        report_trainer_notice("Entity Alpha", reason, false);
+        return;
     }
+    remember_explicit_alpha(&mut s.explicit, actor, alpha);
+}
+
+fn clear_visibility_history() {
+    // Normal reload/uninstall is guarded until hide leases are released.
+    if let Ok(mut s) = VISIBILITY_STATE.try_lock() {
+        s.explicit.clear();
+        s.error = None;
+    }
+}
+
+fn set_visibility_request(bit: u64, on: bool) {
+    if on { LOOP_MASK.fetch_or(bit, Ordering::AcqRel); }
+    else { LOOP_MASK.fetch_and(!bit, Ordering::AcqRel); }
 }
 
 fn set_ped_config_flag(base: u64, rvas: &RvaTable, ped: u64, flag: u32, enable: bool) {
@@ -11386,23 +11492,6 @@ fn apply_cycle_weapon_ammo_type(base: u64, rvas: &RvaTable) {
 // Schema v9.0 Classic Menyoo Vehicle Extras & World Chaos Helpers
 // ---------------------------------------------------------------------------
 
-fn apply_vehicle_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    if invisible {
-        if rvas.fn_set_entity_alpha != 0 {
-            let f: extern "system" fn(u64, u32, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
-            f(veh, 0, 0);
-        }
-    } else if rvas.fn_reset_entity_alpha != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
-        f(veh);
-    }
-}
-
 fn apply_vehicle_frozen(base: u64, rvas: &RvaTable, freeze: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
@@ -12585,9 +12674,7 @@ fn apply_entity_alpha_value(base: u64, rvas: &RvaTable, ent: u64, alpha: u8) {
 }
 
 fn apply_player_alpha(base: u64, rvas: &RvaTable, alpha: u8) {
-    if let Some(ped) = read_local_ped(base, rvas) {
-        apply_entity_alpha_value(base, rvas, ped, alpha);
-    }
+    apply_explicit_actor_alpha(base, rvas, 3, alpha);
 }
 
 fn apply_entity_basis_scale(ent: u64, rvas: &RvaTable, scale: f32) {
@@ -13249,9 +13336,7 @@ fn apply_vehicle_tint_param(base: u64, rvas: &RvaTable, tint: f32) {
 }
 
 fn apply_vehicle_alpha(base: u64, rvas: &RvaTable, alpha: u8) {
-    if let Some(veh) = active_or_last_vehicle(base, rvas) {
-        apply_entity_alpha_value(base, rvas, veh, alpha);
-    }
+    apply_explicit_actor_alpha(base, rvas, 2, alpha);
 }
 
 fn apply_vehicle_primary_rgb_native(base: u64, rvas: &RvaTable, rgb: [u8; 3]) {
@@ -14202,6 +14287,35 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn invisibility_and_first_person_share_one_hide_request() {
+        assert!(player_hidden_requested(LOOP_INVISIBLE, 0, false, false));
+        assert!(player_hidden_requested(0, LOOP_EX_FIRST_PERSON, true, true));
+        assert!(player_hidden_requested(LOOP_INVISIBLE, LOOP_EX_FIRST_PERSON | LOOP_EX_DETACHED_CAM, true, true));
+        assert!(!player_hidden_requested(0, LOOP_EX_FIRST_PERSON | LOOP_EX_DETACHED_CAM, true, true));
+        assert!(!player_hidden_requested(0, LOOP_EX_FIRST_PERSON, false, true));
+        assert!(!player_hidden_requested(0, LOOP_EX_FIRST_PERSON, true, false));
+        assert!(!player_hidden_requested(0, 0, true, true));
+    }
+
+    #[test]
+    fn alpha_history_is_bound_to_exact_entity_and_epoch() {
+        let identity = EntityIdentity { ptr: 0x20000, entity_id: 7, vtable: 0x40000, kind: 3 };
+        let actor = TrackedActor { base: 1, epoch: 2, identity };
+        let recycled = TrackedActor { identity: EntityIdentity { entity_id: 8, ..identity }, ..actor };
+        let mut history = Vec::new();
+        remember_explicit_alpha(&mut history, actor, 130);
+        assert_eq!(remembered_alpha(&history, actor), 130);
+        assert_eq!(remembered_alpha(&history, recycled), 255);
+        remember_explicit_alpha(&mut history, actor, 200);
+        assert_eq!(history.len(), 1);
+        assert_eq!(remembered_alpha(&history, actor), 200);
+        let reloaded = TrackedActor { epoch: 3, ..actor };
+        remember_explicit_alpha(&mut history, reloaded, 100);
+        assert_eq!(remembered_alpha(&history, actor), 255);
+        assert_eq!(remembered_alpha(&history, reloaded), 100);
     }
 
     #[test]
