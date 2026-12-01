@@ -6866,6 +6866,10 @@ impl MenyooState {
             Action::HotReloadAll => self.hot_reload_all(),
             Action::ToggleMainHook => {
                 if hook::is_installed() {
+                    if self.freeze_world_photo || hook::photo_freeze_active() {
+                        self.push_toast("Main-Thread Hook", "Cannot uninstall", "Turn off Freeze World and resume gameplay first.", Duration::from_secs(4), false);
+                        return;
+                    }
                     match hook::uninstall() {
                         Ok(()) => self.push_toast("Main-Thread Hook", "Uninstalled", "Restored original CALL rel32 bytes.", Duration::from_secs(3), false),
                         Err(reason) => self.push_toast("Main-Thread Hook", "Cannot uninstall", reason, Duration::from_secs(4), false),
@@ -8339,7 +8343,7 @@ impl MenyooState {
                 self.push_toast("Orbital Cannon", "Strike Fired!", "5-stage sky-to-ground beam incoming!", Duration::from_secs(3), true);
             }
             Action::ToggleFreezeWorldPhoto => {
-                if !hook::is_installed() || self.rvas.fn_phys_freeze == 0 || self.rvas.fn_phys_unfreeze == 0 {
+                if !self.freeze_world_photo && (!hook::is_installed() || self.rvas.fn_phys_freeze == 0 || self.rvas.fn_phys_unfreeze == 0) {
                     self.push_toast("Photo Mode", "Unavailable", "Main-thread hook and freeze/unfreeze RVAs required.", Duration::from_secs(4), false);
                     return;
                 }

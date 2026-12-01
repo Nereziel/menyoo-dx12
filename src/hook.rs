@@ -652,9 +652,9 @@ static TRAINER_NOTICES: Mutex<VecDeque<TrainerNotice>> = Mutex::new(VecDeque::ne
 
 fn report_trainer_notice(feature: &'static str, message: &'static str, success: bool) {
     if success {
-        tracing::info!(feature, message, "Trainer operation");
+        tracing::info!(feature = feature, detail = message, "Trainer operation");
     } else {
-        tracing::warn!(feature, message, "Trainer operation refused or failed");
+        tracing::warn!(feature = feature, detail = message, "Trainer operation refused or failed");
     }
     let mut q = TRAINER_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() >= 16 {
@@ -1972,7 +1972,9 @@ fn install_raw_callsite(
 /// Restores the exact original 4-byte `rel32` displacement cleanly.
 pub fn uninstall() -> Result<(), &'static str> {
     let mut guard = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if WORLD_FROZEN_ACTIVE.load(Ordering::Acquire) {
+    if WORLD_FROZEN_ACTIVE.load(Ordering::Acquire)
+        || LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_FREEZE_WORLD != 0
+    {
         return Err("Turn off Freeze World and resume gameplay before disabling the hook.");
     }
     let Some(h) = guard.take() else {
@@ -3717,13 +3719,15 @@ fn finish_vehicle_spawn_now(
     base: u64,
     rvas: &RvaTable,
     hash64: u64,
-    prev_handle: u32,
+    _prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
 ) -> bool {
-    let Some(prev_handle) = trainer::safe_read::<u32>((base + rvas.cheat_vehicle_handle) as usize)
-        .or(Some(prev_handle).filter(|_| rvas.cheat_vehicle_handle != 0))
-    else {
+    if rvas.cheat_vehicle_handle == 0 || rvas.fn_spawn_cheat_vehicle == 0 {
+        report_trainer_notice("Vehicle Spawner", "Spawn or handle RVA missing.", false);
+        return false;
+    }
+    let Some(prev_handle) = trainer::safe_read::<u32>((base + rvas.cheat_vehicle_handle) as usize) else {
         report_trainer_notice("Vehicle Spawner", "Vehicle handle unreadable.", false);
         return false;
     };
@@ -3926,7 +3930,14 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 f(veh);
             }
         }
-        MainThreadCmd::SetPlayerGodMode(on) => apply_player_god_mode(base, rvas, on),
+        MainThreadCmd::SetPlayerGodMode(on) => {
+            if on {
+                LOOP_MASK.fetch_or(LOOP_PLAYER_GOD, Ordering::AcqRel);
+            } else {
+                LOOP_MASK.fetch_and(!LOOP_PLAYER_GOD, Ordering::AcqRel);
+            }
+            apply_player_god_mode(base, rvas, on);
+        }
         MainThreadCmd::SetVehicleGodMode(on) => apply_vehicle_god_mode(base, rvas, on),
         MainThreadCmd::SetVehicleCustomRgb([r, g, b]) => {
             LAST_VEH_CUSTOM_RGB.store(
@@ -5794,10 +5805,11 @@ fn try_attach_spawned_prop(
     invincible: bool,
     pre_existing: &[u64],
 ) -> bool {
-    let mut existing: Vec<u64> = SPOONER_STATE
-        .try_lock()
-        .map(|s| s.entities.iter().map(|e| e.ptr).collect())
-        .unwrap_or_default();
+    let Ok(mut s) = SPOONER_STATE.try_lock() else {
+        return false;
+    };
+    sync_spooner_hud_locked(&mut s, base, rvas);
+    let mut existing: Vec<u64> = s.entities.iter().map(|e| e.ptr).collect();
     existing.extend_from_slice(pre_existing);
     let Some(obj_ptr) = trainer::find_nearest_object_in_pool_by_hash(
         base,
@@ -5809,7 +5821,9 @@ fn try_attach_spawned_prop(
     ) else {
         return false;
     };
-    PROP_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+    let Some(identity) = EntityIdentity::capture(base, rvas, obj_ptr).filter(|id| id.kind == 4) else {
+        return false;
+    };
     if rvas.fn_reset_entity_alpha != 0 {
         let reset_alpha: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
@@ -5828,11 +5842,10 @@ fn try_attach_spawned_prop(
             unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
         f(obj_ptr);
     }
-    if let Ok(mut s) = SPOONER_STATE.try_lock() {
-        s.entities.push(SpoonerEntity {
+    s.entities.push(SpoonerEntity {
             kind: 0,
             ptr: obj_ptr,
-            identity: EntityIdentity::capture(base, rvas, obj_ptr),
+            identity: Some(identity),
             hash64,
             frozen,
             invincible,
@@ -5847,8 +5860,11 @@ fn try_attach_spawned_prop(
         });
         s.selected = s.entities.len() - 1;
         s.hud.pending_spawn = false;
-        sync_spooner_hud_locked(&mut s, base, rvas);
+    sync_spooner_hud_locked(&mut s, base, rvas);
+    if s.entities.get(s.selected).and_then(|e| e.identity) != Some(identity) {
+        return false;
     }
+    PROP_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
     true
 }
 
