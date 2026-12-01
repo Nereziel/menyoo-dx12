@@ -6640,115 +6640,136 @@ fn get_active_weapon_mgr_and_cur(base: u64, rvas: &RvaTable) -> Option<(u64, u64
     Some((mgr, cur))
 }
 
-/// Collects every unique equipped/holstered/slung `slot_ptr` from `CWeaponManager->m_EquippedWeapons`
-/// (`mgr + wep_mgr_active_slot`), walking BOTH the 18 attach-point indices at `+0x88..+0x9a`
-/// (Right Hand, Left Hand, Back, Shoulder, Hip, Holsters) AND the flat `[mgr + wep_mgr_array]` count!
+// The flat manager count bounds every slot index. An attach-point index
+// alone is not evidence that a descriptor lies inside the live array.
+fn checked_weapon_slots(mgr: u64, rvas: &RvaTable) -> Option<Vec<u64>> {
+    if mgr <= 0x10000 || rvas.wep_mgr_array == 0 || rvas.wep_mgr_count == 0 { return None; }
+    let count = trainer::safe_read::<u16>(mgr.checked_add(rvas.wep_mgr_count)? as usize)?;
+    if count > 128 { return None; }
+    let mut slots = Vec::with_capacity(usize::from(count));
+    if count == 0 { return Some(slots); }
+    let array = trainer::safe_read::<u64>(mgr.checked_add(rvas.wep_mgr_array)? as usize)?;
+    if array <= 0x10000 { return None; }
+    for i in 0..u64::from(count) {
+        let slot = trainer::safe_read::<u64>(array.checked_add(i * 8)? as usize)?;
+        if slot > 0x10000 && !slots.contains(&slot) { slots.push(slot); }
+    }
+    if trainer::safe_read::<u16>((mgr + rvas.wep_mgr_count) as usize) != Some(count)
+        || trainer::safe_read::<u64>((mgr + rvas.wep_mgr_array) as usize) != Some(array)
+    { return None; }
+    Some(slots)
+}
+
 fn collect_weapon_slot_ptrs(mgr: u64, rvas: &RvaTable) -> Vec<u64> {
-    let mut slots = Vec::with_capacity(18);
-    let Some(arr_ptr) = trainer::safe_read::<u64>((mgr + rvas.wep_mgr_array) as usize) else {
-        return slots;
-    };
-    if arr_ptr < 0x10000 {
-        return slots;
-    }
-    // 1. Walk all 18 attach points (`m_EquippedWeapons + 0x88 + ap`, verified in `0x5097680`):
-    let eq_base = mgr + rvas.wep_mgr_active_slot;
-    for ap in 0..18u64 {
-        if let Some(idx) = trainer::safe_read::<u8>((eq_base + 0x88 + ap) as usize)
-            && idx != 0xFF
-            && let Some(slot_entry) = trainer::safe_read::<u64>((arr_ptr + u64::from(idx) * 8) as usize)
-            && slot_entry > 0x10000
-            && !slots.contains(&slot_entry)
-        {
-            slots.push(slot_entry);
-        }
-    }
-    // 2. Also walk the flat array count `[mgr + wep_mgr_count]` for any non-attached entries:
-    if let Some(cnt) = trainer::safe_read::<u16>((mgr + rvas.wep_mgr_count) as usize) {
-        for i in 0..usize::from(cnt.min(32)) {
-            if let Some(slot_entry) = trainer::safe_read::<u64>((arr_ptr + (i as u64) * 8) as usize)
-                && slot_entry > 0x10000
-                && !slots.contains(&slot_entry)
-            {
-                slots.push(slot_entry);
-            }
-        }
-    }
-    slots
+    checked_weapon_slots(mgr, rvas).unwrap_or_default()
 }
 
-/// Collects ALL carried `CWeapon*` instances on the local player (active hand weapon PLUS every
-/// holstered/slung firearm across all 18 attach points in `CWeaponManager`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WeaponKey {
+    ptr: u64,
+    vtable: u64,
+    item_info: u64,
+}
+
+fn weapon_key(ptr: u64) -> Option<WeaponKey> {
+    if ptr <= 0x10000 { return None; }
+    let vtable = trainer::safe_read::<u64>(ptr as usize)?;
+    let item_info = trainer::safe_read::<u64>((ptr + 0x28) as usize)?;
+    (vtable > 0x10000 && item_info > 0x10000).then_some(WeaponKey { ptr, vtable, item_info })
+}
+
+struct WeaponSet {
+    manager: u64,
+    active: Option<WeaponKey>,
+    weapons: Vec<WeaponKey>,
+}
+
+// Resolve from a particular live ped's manager, including the old ped on a
+// protagonist switch. Never discover mutation targets by world proximity.
+fn weapon_set_for_actor(base: u64, rvas: &RvaTable, actor: TrackedActor) -> Result<WeaponSet, &'static str> {
+    if actor.identity.kind != 3 || !actor.is_live(base, rvas) { return Err("Weapon owner unavailable"); }
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let get_mgr: extern "system" fn(u32) -> u64 = unsafe {
+        std::mem::transmute(check(rvas.fn_get_ped_weapon_mgr).ok_or("Weapon manager getter unavailable")?)
+    };
+    let get_current: extern "system" fn(u64, u32) -> u64 = unsafe {
+        std::mem::transmute(check(rvas.fn_get_current_weapon).ok_or("Current weapon getter unavailable")?)
+    };
+    let resolve: extern "system" fn(u64) -> u64 = unsafe {
+        std::mem::transmute(check(rvas.fn_resolve_wep_from_slot).ok_or("Weapon slot resolver unavailable")?)
+    };
+    if rvas.wep_mgr_active_slot == 0 { return Err("Active weapon slot offset unavailable"); }
+    let manager = get_mgr(actor.identity.entity_id);
+    if manager <= 0x10000 { return Err("Weapon manager unavailable"); }
+    let slots = checked_weapon_slots(manager, rvas).ok_or("Weapon slot array unavailable")?;
+    let owner_getter: Option<extern "system" fn(u64) -> u64> =
+        check(rvas.fn_wep_get_owner_ped).map(|p| unsafe { std::mem::transmute(p) });
+    let accepted_key = |ptr: u64| -> Option<WeaponKey> {
+        let key = weapon_key(ptr)?;
+        if let Some(get_owner) = owner_getter
+            && trainer::safe_read::<u64>((ptr + 0x348) as usize).is_some_and(|p| p > 0x10000)
+        {
+            let owner = get_owner(ptr);
+            if owner != 0 && owner != actor.identity.ptr { return None; }
+        }
+        Some(key)
+    };
+    let active = accepted_key(get_current(manager + rvas.wep_mgr_active_slot, 0));
+    let mut weapons = Vec::with_capacity(slots.len() + 1);
+    if let Some(key) = active { weapons.push(key); }
+    for slot in slots {
+        if let Some(key) = accepted_key(resolve(slot)) && !weapons.contains(&key) { weapons.push(key); }
+    }
+    if !actor.is_live(base, rvas) || get_mgr(actor.identity.entity_id) != manager {
+        return Err("Weapon manager changed");
+    }
+    Ok(WeaponSet { manager, active, weapons })
+}
+
+fn local_weapon_set(base: u64, rvas: &RvaTable) -> Option<(TrackedActor, WeaponSet)> {
+    let actor = TrackedActor::new(base, spawn_owner(base, rvas)?);
+    let set = weapon_set_for_actor(base, rvas, actor).ok()?;
+    Some((actor, set))
+}
+
 fn collect_all_carried_weapons(base: u64, rvas: &RvaTable) -> Vec<u64> {
-    let mut out = Vec::with_capacity(8);
-    let Some((mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
-        return out;
-    };
-    if cur > 0x10000 {
-        out.push(cur);
-    }
-    if rvas.fn_resolve_wep_from_slot != 0 {
-        let resolve_slot: extern "system" fn(u64) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_resolve_wep_from_slot) as usize) };
-        for slot_entry in collect_weapon_slot_ptrs(mgr, rvas) {
-            let wep = resolve_slot(slot_entry);
-            if wep > 0x10000 && !out.contains(&wep) {
-                out.push(wep);
-            }
-        }
-    }
-    out
+    local_weapon_set(base, rvas).map(|(_, set)| set.weapons.into_iter().map(|w| w.ptr).collect())
+        .unwrap_or_default()
 }
 
-/// Collects ALL live weapon `CObject*` instances attached to the local player (hands, back, shoulder,
-/// hip holsters) via `get_ped_held_weapon_obj`, `CWeaponManager` 18 attach points (`resolve_slot_weapon_obj`),
-/// and nearby object pool fallback!
+/// Only actual held/manager-resolved weapon objects are accepted, and only
+/// if their weapon component resolves to a member of this ped's weapon set.
 fn collect_equipped_weapon_objects(base: u64, rvas: &RvaTable) -> Vec<u64> {
+    DIAG_WEP_OBJS_FOUND.store(0, Ordering::Relaxed);
+    let Some((actor, set)) = local_weapon_set(base, rvas) else { return Vec::new(); };
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let Some(addr) = check(rvas.fn_get_weapon_obj_comp) else { return Vec::new(); };
+    let get_wobj: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(addr) };
     let mut out = Vec::with_capacity(8);
-    if let Some(ped) = read_local_ped(base, rvas) {
-        if rvas.fn_get_ped_held_weapon_obj != 0
-            && let Some(ph) = get_entity_script_handle(base, rvas, ped)
-        {
-            let get_held: extern "system" fn(*const trainer::ScriptHandle) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_ped_held_weapon_obj) as usize) };
-            let held_obj = get_held(&ph);
-            if held_obj > 0x10000 && !out.contains(&held_obj) {
-                out.push(held_obj);
-            }
-        }
-        if rvas.fn_resolve_slot_weapon_obj != 0
-            && let Some((mgr, _)) = get_active_weapon_mgr_and_cur(base, rvas)
-        {
-            let resolve_obj: extern "system" fn(u64, u64) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_resolve_slot_weapon_obj) as usize) };
-            for slot_entry in collect_weapon_slot_ptrs(mgr, rvas) {
-                // Verified from `0x4a98e44` & `0x50975c3`: `rdx = [slot_ptr]`, `rcx = slot_ptr + 0x80`.
-                if let Some(owner_ent) = trainer::safe_read::<u64>(slot_entry as usize)
-                    && owner_ent > 0x10000
-                    && trainer::safe_read::<u32>((owner_ent + rvas.ped_entity_id) as usize).is_some()
-                {
-                    let obj = resolve_obj(slot_entry + 0x80, owner_ent);
-                    if obj > 0x10000 && !out.contains(&obj) {
-                        out.push(obj);
-                    }
-                }
-            }
-        }
-        if rvas.fn_get_weapon_obj_comp != 0
-            && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
-        {
-            let get_wobj: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_weapon_obj_comp) as usize) };
-            let nearby_objs =
-                trainer::find_nearby_entities_in_pool(base, rvas, rvas.object_pool, ppos, 4.0, &[], 128);
-            for (_, obj) in nearby_objs {
-                if !out.contains(&obj)
-                    && let Some(eid) = trainer::safe_read::<u32>((obj + rvas.ped_entity_id) as usize)
-                    && eid != 0
-                    && get_wobj(eid) > 0x10000
-                {
-                    out.push(obj);
-                }
+    let mut accept = |ptr: u64| {
+        if !actor.is_live(base, rvas) { return; }
+        let Some(id) = EntityIdentity::capture(base, rvas, ptr).filter(|id| id.kind == 4) else { return; };
+        let weapon = get_wobj(id.entity_id);
+        if id.is_live(base, rvas) && weapon_key(weapon).is_some_and(|key| set.weapons.contains(&key))
+            && !out.contains(&ptr)
+        { out.push(ptr); }
+    };
+    if let Some(addr) = check(rvas.fn_get_ped_held_weapon_obj)
+        && check(rvas.fn_get_script_handle_for_entity).is_some()
+        && let Some(ph) = get_entity_script_handle(base, rvas, actor.identity.ptr)
+    {
+        let get: extern "system" fn(*const trainer::ScriptHandle) -> u64 = unsafe { std::mem::transmute(addr) };
+        accept(get(&ph));
+    }
+    if let Some(addr) = check(rvas.fn_resolve_slot_weapon_obj)
+        && let Some(slots) = checked_weapon_slots(set.manager, rvas)
+    {
+        let resolve: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
+        for slot in slots {
+            if let Some(owner) = trainer::safe_read::<u64>(slot as usize)
+                && EntityIdentity::capture(base, rvas, owner).is_some()
+            {
+                accept(resolve(slot + 0x80, owner));
             }
         }
     }
@@ -11395,174 +11416,49 @@ fn step_veh_sticky_tires(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Collects every `CWeaponComponentDegradation` (the configured RVA / vtable `wep_deg_vtable`) across
-/// all carried `CWeapon*` slots, equipped/slung weapon `CObject*` instances (`get_weapon_obj_comp`),
-/// AND direct `CWeaponComponent` pool scanning (`wep_comp_pool`, matching player/nearby weapons).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DegradationKey {
+    weapon: WeaponKey,
+    component: u64,
+    vtable: u64,
+}
+
+fn degradation_key(base: u64, rvas: &RvaTable, weapon: WeaponKey) -> Option<DegradationKey> {
+    if weapon_key(weapon.ptr) != Some(weapon) || rvas.wep_degradation_comp_hash == 0 { return None; }
+    let addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_get_weapon_component)?;
+    let get: extern "system" fn(u32, u64, u32) -> u64 = unsafe { std::mem::transmute(addr) };
+    let count = trainer::safe_read::<u32>((weapon.ptr + 0x754) as usize)?;
+    let array = trainer::safe_read::<u64>((weapon.ptr + 0x758) as usize)?;
+    if !(1..=64).contains(&count) || array <= 0x10000 { return None; }
+    let component = get(count, array, rvas.wep_degradation_comp_hash);
+    if component <= 0x10000 { return None; }
+    let vtable = trainer::safe_read::<u64>(component as usize)?;
+    if vtable <= 0x10000 || (rvas.wep_deg_vtable != 0 && base.checked_add(rvas.wep_deg_vtable) != Some(vtable))
+        || trainer::safe_read::<u64>((component + 0x20) as usize) != Some(weapon.ptr)
+        || weapon_key(weapon.ptr) != Some(weapon)
+    { return None; }
+    Some(DegradationKey { weapon, component, vtable })
+}
+
+/// Do not scan the global component pool for writable targets. Unowned or
+/// nearby weapons can belong to unrelated actors or world inventory.
 fn collect_degradation_components(base: u64, rvas: &RvaTable) -> Vec<u64> {
-    let mut out = Vec::with_capacity(4);
-    let carried_weps = collect_all_carried_weapons(base, rvas);
-    let wep_objs = collect_equipped_weapon_objects(base, rvas);
-    let mut wep_ptrs = carried_weps.clone();
-    let mut max_cnt = 0u32;
-
-    if rvas.fn_get_weapon_component != 0 && rvas.wep_degradation_comp_hash != 0 {
-        let get_comp: extern "system" fn(u32, u64, u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_weapon_component) as usize) };
-        let mut inspect_wep_ptr = |wptr: u64| {
-            if wptr < 0x10000 {
-                return;
-            }
-            if let (Some(cnt), Some(arr)) = (
-                trainer::safe_read::<u32>((wptr + 0x754) as usize),
-                trainer::safe_read::<u64>((wptr + 0x758) as usize),
-            ) {
-                if cnt <= 256 && cnt > max_cnt {
-                    max_cnt = cnt;
-                }
-                if cnt > 0 && cnt <= 64 && arr > 0x10000 {
-                    let comp = get_comp(cnt, arr, rvas.wep_degradation_comp_hash);
-                    if comp > 0x10000 && !out.contains(&comp) {
-                        DIAG_WEP_DEG_COMP.store(comp, Ordering::Relaxed);
-                        out.push(comp);
-                    }
-                }
-            }
-        };
-        for &cur in &carried_weps {
-            inspect_wep_ptr(cur);
-        }
-        if rvas.fn_get_weapon_obj_comp != 0 {
-            let get_wobj: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_weapon_obj_comp) as usize) };
-            for &obj in &wep_objs {
-                if let Some(eid) = trainer::safe_read::<u32>((obj + rvas.ped_entity_id) as usize)
-                    && eid != 0
-                {
-                    let wptr = get_wobj(eid);
-                    if wptr > 0x10000 && !wep_ptrs.contains(&wptr) {
-                        wep_ptrs.push(wptr);
-                    }
-                    inspect_wep_ptr(wptr);
-                }
-            }
+    DIAG_WEP_DEG_POOL_HITS.store(0, Ordering::Relaxed);
+    DIAG_WEP_COMP_POOL_ACTIVE.store(0, Ordering::Relaxed);
+    DIAG_WEP_DEG_COMP.store(0, Ordering::Relaxed);
+    DIAG_WEP_FIRST_CNT.store(0, Ordering::Relaxed);
+    let Some((actor, set)) = local_weapon_set(base, rvas) else { return Vec::new(); };
+    let mut out = Vec::new();
+    let mut max_count = 0;
+    for weapon in set.weapons {
+        if !actor.is_live(base, rvas) { break; }
+        if let Some(key) = degradation_key(base, rvas, weapon) {
+            max_count = max_count.max(trainer::safe_read::<u32>((weapon.ptr + 0x754) as usize).unwrap_or(0));
+            if !out.contains(&key.component) { out.push(key.component); }
         }
     }
-    DIAG_WEP_FIRST_CNT.store(max_cnt, Ordering::Relaxed);
-
-    // Direct `CWeaponComponent` `fwBasePool` scan (`wep_comp_pool`, matching `wep_deg_vtable`):
-    // catches slung/holstered/active player weapons even before `CWeaponComponent` array refresh!
-    if rvas.wep_comp_pool != 0
-        && rvas.wep_deg_vtable != 0
-        && let Some(pool) = trainer::safe_read::<u64>((base + rvas.wep_comp_pool) as usize)
-        && pool > 0x10000
-        && let (Some(storage), Some(elem_size), Some(max_count), Some(active_count), Some(flags_ptr), Some(active_mask)) = (
-            trainer::safe_read::<u64>(pool as usize),
-            trainer::safe_read::<u32>((pool + 0x08) as usize),
-            trainer::safe_read::<u32>((pool + 0x0c) as usize),
-            trainer::safe_read::<u32>((pool + 0x10) as usize),
-            trainer::safe_read::<u64>((pool + 0x28) as usize),
-            trainer::safe_read::<u32>((pool + 0x30) as usize),
-        )
-        && storage > 0x10000
-        && flags_ptr > 0x10000
-        && elem_size >= 0xa0
-        && elem_size <= 0x2000
-    {
-        DIAG_WEP_COMP_POOL_ACTIVE.store(active_count, Ordering::Relaxed);
-        let want_vt = base + rvas.wep_deg_vtable;
-        let local_ped = read_local_ped(base, rvas).unwrap_or(0);
-        let player_pos = (local_ped > 0x10000)
-            .then(|| trainer::read_entity_basis_and_pos(local_ped, rvas))
-            .flatten()
-            .map(|t| t.3);
-        let mut pool_deg_hits = 0u32;
-        let mut near_hits = Vec::with_capacity(4);
-        let mut unowned_hits = Vec::with_capacity(4);
-        let mut reader = trainer::FastSafeReader::new();
-        for i in 0..max_count.min(4096) {
-            let fl = reader.read::<u32>((flags_ptr + u64::from(i) * 4) as usize).unwrap_or(0);
-            if active_mask != 0 && (fl & active_mask) == 0 {
-                continue;
-            }
-            let comp = storage + u64::from(i) * u64::from(elem_size);
-            if reader.read::<u64>(comp as usize) != Some(want_vt) {
-                continue;
-            }
-            pool_deg_hits += 1;
-            // Verified from `CWeaponComponent::ctor` (`0x1019e50`), the configured RVA, & `0x2525be0`:
-            // `[comp + 0x20]` = `CWeapon*` -> `fn_wep_get_owner_ped(wep)` returns exact owner `CPed*`!
-            let owner_wep = reader.read::<u64>((comp + 0x20) as usize).unwrap_or(0);
-            let owner_obj_direct = reader.read::<u64>((comp + 0x18) as usize).unwrap_or(0);
-            let owner_ped = if rvas.fn_wep_get_owner_ped != 0
-                && owner_wep > 0x10000
-                && reader.read::<u64>((owner_wep + 0x348) as usize).is_some_and(|p| p > 0x10000)
-            {
-                let get_owner: extern "system" fn(u64) -> u64 =
-                    unsafe { std::mem::transmute((base + rvas.fn_wep_get_owner_ped) as usize) };
-                get_owner(owner_wep)
-            } else {
-                0
-            };
-            let owner_obj_from_wep = (owner_wep > 0x10000)
-                .then(|| reader.read::<u64>((owner_wep + 0x340) as usize))
-                .flatten()
-                .unwrap_or(0);
-            let owner_obj = if owner_obj_from_wep > 0x10000
-                && trainer::safe_read::<u8>((owner_obj_from_wep + rvas.entity_type) as usize) == Some(4)
-            {
-                owner_obj_from_wep
-            } else if owner_obj_direct > 0x10000
-                && trainer::safe_read::<u8>((owner_obj_direct + rvas.entity_type) as usize) == Some(4)
-            {
-                owner_obj_direct
-            } else {
-                0
-            };
-            let owned_by_player = (local_ped > 0x10000 && owner_ped == local_ped)
-                || (owner_wep > 0x10000
-                    && (wep_ptrs.contains(&owner_wep) || wep_objs.contains(&owner_wep)))
-                || (owner_obj_direct > 0x10000
-                    && (wep_ptrs.contains(&owner_obj_direct) || wep_objs.contains(&owner_obj_direct)))
-                || (owner_obj > 0x10000 && wep_objs.contains(&owner_obj));
-            if owned_by_player {
-                if !out.contains(&comp) {
-                    out.push(comp);
-                }
-            } else if owner_ped == 0 {
-                // Unowned / stored / trunk / holstered weapon (not held by an NPC):
-                let mut is_near = false;
-                if let Some(ppos) = player_pos
-                    && owner_obj > 0x10000
-                    && let Some((_, _, _, opos)) = trainer::read_entity_basis_and_pos(owner_obj, rvas)
-                {
-                    let d2 = (opos[0] - ppos[0]).powi(2)
-                        + (opos[1] - ppos[1]).powi(2)
-                        + (opos[2] - ppos[2]).powi(2);
-                    if d2 <= 1225.0 {
-                        is_near = true;
-                        if !near_hits.contains(&comp) {
-                            near_hits.push(comp);
-                        }
-                    }
-                }
-                if !is_near && !unowned_hits.contains(&comp) {
-                    unowned_hits.push(comp);
-                }
-            }
-        }
-        DIAG_WEP_DEG_POOL_HITS.store(pool_deg_hits, Ordering::Relaxed);
-        // Include player-stored/holstered/trunk (`owner_ped == 0`) degradation components
-        // (never NPC-held weapons) after directly player-owned components so wear & never-degrade
-        // apply consistently across drawn, slung, and trunk weapons.
-        for comp in near_hits.into_iter().chain(unowned_hits) {
-            if !out.contains(&comp) {
-                out.push(comp);
-            }
-        }
-    }
-    if let Some(&first) = out.first() {
-        DIAG_WEP_DEG_COMP.store(first, Ordering::Relaxed);
-    }
+    DIAG_WEP_FIRST_CNT.store(max_count, Ordering::Relaxed);
+    DIAG_WEP_DEG_COMP.store(out.first().copied().unwrap_or(0), Ordering::Relaxed);
     out
 }
 
