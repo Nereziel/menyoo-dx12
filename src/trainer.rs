@@ -532,6 +532,8 @@ pub struct RvaTable {
     // Schema v5 globals: Waypoint, GPS, Item/Weapon catalogs
     pub waypoint_active: u64,
     pub waypoint_pos: u64,
+    /// Optional build-specific float XYZ global whose Z is the ground height.
+    pub waypoint_ground_pos: u64,
     pub gps_waypoint_active: u64,
     pub gps_waypoint_pos: u64,
     pub item_info_table: u64,
@@ -901,6 +903,7 @@ impl RvaTable {
 
         t.waypoint_active = parse_json_hex(&text, "waypoint_active").unwrap_or(0);
         t.waypoint_pos = parse_json_hex(&text, "waypoint_pos").unwrap_or(0);
+        t.waypoint_ground_pos = parse_json_hex(&text, "waypoint_ground_pos").unwrap_or(0);
         t.gps_waypoint_active = parse_json_hex(&text, "gps_waypoint_active").unwrap_or(0);
         t.gps_waypoint_pos = parse_json_hex(&text, "gps_waypoint_pos").unwrap_or(0);
         t.item_info_table = parse_json_hex(&text, "item_info_table").unwrap_or(0);
@@ -1263,6 +1266,7 @@ impl RvaTable {
             self.veh_density_mult_1,
             self.waypoint_active,
             self.waypoint_pos,
+            self.waypoint_ground_pos,
             self.gps_waypoint_active,
             self.gps_waypoint_pos,
             self.item_info_table,
@@ -2669,39 +2673,105 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
     out
 }
 
-/// Safely reads the player's active Metro map waypoint (or scripted GPS fallback).
-/// Returns `(world_xyz, is_player_map_waypoint)`.
-pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
-    if base == 0 || !rvas.loaded {
+// The SDK documents a ground-height XYZ global for Xbox Series title build 6AF783D4.
+// Do not use this address on another executable. The active flag is still required:
+// the position global may retain the last waypoint after the marker is cleared.
+// https://github.com/KillianG/gta6-mod-sdk/blob/main/docs/build-6AF783D4.md#position-and-teleport
+const KNOWN_WAYPOINT_GROUND_RVA: u64 = 0x076C_FCE0;
+
+fn known_waypoint_build(base: u64) -> bool {
+    if base < 0x10000 || safe_read::<u16>(base as usize) != Some(0x5A4D) {
+        return false;
+    }
+    let Some(pe_off) = safe_read::<u32>((base + 0x3C) as usize) else {
+        return false;
+    };
+    if !(0x40..=0x1000).contains(&pe_off) {
+        return false;
+    }
+    let pe = base + u64::from(pe_off);
+    safe_read::<u32>(pe as usize) == Some(0x0000_4550)
+        && safe_read::<u32>((pe + 8) as usize) == Some(0x6AF7_83D4)
+        && safe_read::<u16>((pe + 24) as usize) == Some(0x020B)
+        && safe_read::<u32>((pe + 0x50) as usize) == Some(0x0B06_D000)
+        && safe_read::<[u8; 12]>((base + 0x050A_B0D0) as usize)
+            == Some([0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0])
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WaypointData {
+    xyz: [f32; 3],
+    is_map: bool,
+    has_ground_z: bool,
+}
+
+fn valid_waypoint_xyz([x, y, z]: [f32; 3]) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+        && x.abs() < 60_000.0
+        && y.abs() < 60_000.0
+        && z.abs() < 10_000.0
+        && (x != 0.0 || y != 0.0)
+}
+
+fn read_waypoint_xyz(base: u64, rva: u64) -> Option<[f32; 3]> {
+    if rva == 0 {
         return None;
     }
-    if rvas.waypoint_active != 0
-        && rvas.waypoint_pos != 0
-        && safe_read::<u8>((base + rvas.waypoint_active) as usize).unwrap_or(0) != 0
-        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.waypoint_pos) as usize)
-        && v[0].is_finite()
-        && v[1].is_finite()
-        && v[2].is_finite()
-        && v[0].abs() < 60_000.0
-        && v[1].abs() < 60_000.0
-        && (v[0].abs() + v[1].abs()) > 1.0
-    {
-        return Some(([v[0], v[1], v[2]], true));
+    // This global contains three floats, not a sector-packed entity matrix or a Vec4.
+    let xyz = safe_read::<[f32; 3]>(base.checked_add(rva)? as usize)?;
+    valid_waypoint_xyz(xyz).then_some(xyz)
+}
+
+fn waypoint_flag_active(base: u64, rva: u64) -> bool {
+    rva != 0
+        && base.checked_add(rva)
+            .and_then(|addr| safe_read::<u8>(addr as usize))
+            .is_some_and(|active| active != 0)
+}
+
+fn read_waypoint_data(base: u64, rvas: &RvaTable) -> Result<WaypointData, &'static str> {
+    if base == 0 || !rvas.loaded {
+        return Err("Title or RVA config unavailable.");
     }
-    if rvas.gps_waypoint_active != 0
-        && rvas.gps_waypoint_pos != 0
-        && safe_read::<u8>((base + rvas.gps_waypoint_active) as usize).unwrap_or(0) != 0
-        && let Some(v) = safe_read::<[f32; 4]>((base + rvas.gps_waypoint_pos) as usize)
-        && v[0].is_finite()
-        && v[1].is_finite()
-        && v[2].is_finite()
-        && v[0].abs() < 60_000.0
-        && v[1].abs() < 60_000.0
-        && (v[0].abs() + v[1].abs()) > 1.0
-    {
-        return Some(([v[0], v[1], v[2]], false));
+    if waypoint_flag_active(base, rvas.waypoint_active) {
+        let ground_rva = if rvas.waypoint_ground_pos != 0 {
+            rvas.waypoint_ground_pos
+        } else if known_waypoint_build(base) {
+            KNOWN_WAYPOINT_GROUND_RVA
+        } else {
+            0
+        };
+        let rva = if ground_rva != 0 { ground_rva } else { rvas.waypoint_pos };
+        let xyz = read_waypoint_xyz(base, rva)
+            .ok_or("Map waypoint XYZ unreadable or invalid; check waypoint RVAs.")?;
+        return Ok(WaypointData { xyz, is_map: true, has_ground_z: ground_rva != 0 });
     }
-    None
+    if waypoint_flag_active(base, rvas.gps_waypoint_active) {
+        let xyz = read_waypoint_xyz(base, rvas.gps_waypoint_pos)
+            .ok_or("GPS objective XYZ unreadable or invalid; check GPS RVAs.")?;
+        return Ok(WaypointData { xyz, is_map: false, has_ground_z: false });
+    }
+    Err("No active waypoint; set a map marker and check waypoint_active in rvas.json.")
+}
+
+/// Reads an active player map waypoint (or scripted GPS fallback) for telemetry/autopilot.
+pub fn read_active_waypoint(base: u64, rvas: &RvaTable) -> Option<([f32; 3], bool)> {
+    read_waypoint_data(base, rvas).ok().map(|wp| (wp.xyz, wp.is_map))
+}
+
+/// Resolve the target on the simulation thread. Never substitute the player's current
+/// elevation or an unloaded entity pool for the height of a distant waypoint.
+pub fn waypoint_teleport_target(base: u64, rvas: &RvaTable) -> Result<([f32; 3], bool), &'static str> {
+    let wp = read_waypoint_data(base, rvas)?;
+    let [x, y, z] = wp.xyz;
+    // Legacy XYZ globals may contain a placeholder zero. In a verified ground-height
+    // global, zero/negative ground elevations are legitimate.
+    if !wp.has_ground_z && z.abs() < 0.5 {
+        return Err("Waypoint ground height unavailable; configure waypoint_ground_pos for this build.");
+    }
+    Ok(([x, y, z + 1.0], wp.is_map))
 }
 
 /// 100% safe, read-only, page-cached `VirtualQuery` walk of `g_ModelInfoHashTable` to discover
@@ -5856,6 +5926,51 @@ pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waypoint_ground_xyz_overrides_legacy_and_requires_active_marker() {
+        let mut mem = [0u32; 16];
+        mem[1] = 1;
+        mem[2..5].copy_from_slice(&[50.0f32.to_bits(), 60.0f32.to_bits(), 25.0f32.to_bits()]);
+        mem[6..9].copy_from_slice(&[50.0f32.to_bits(), 60.0f32.to_bits(), 0.0f32.to_bits()]);
+        let rvas = RvaTable {
+            loaded: true,
+            waypoint_active: 4,
+            waypoint_pos: 8,
+            waypoint_ground_pos: 24,
+            ..Default::default()
+        };
+        let base = mem.as_ptr() as u64;
+        assert_eq!(read_active_waypoint(base, &rvas), Some(([50.0, 60.0, 0.0], true)));
+        assert_eq!(waypoint_teleport_target(base, &rvas), Ok(([50.0, 60.0, 1.0], true)));
+        mem[6..9].copy_from_slice(&[50.0f32.to_bits(), 60.0f32.to_bits(), (-8.0f32).to_bits()]);
+        assert_eq!(waypoint_teleport_target(mem.as_ptr() as u64, &rvas), Ok(([50.0, 60.0, -7.0], true)));
+        mem[1] = 0;
+        assert!(read_active_waypoint(mem.as_ptr() as u64, &rvas).is_none());
+        assert!(waypoint_teleport_target(mem.as_ptr() as u64, &rvas).is_err());
+    }
+
+    #[test]
+    fn waypoint_missing_height_and_invalid_map_do_not_guess_or_use_gps() {
+        let mut mem = [0u32; 16];
+        mem[1] = 1;
+        mem[2..5].copy_from_slice(&[100.0f32.to_bits(), 200.0f32.to_bits(), 0.0f32.to_bits()]);
+        mem[10] = 1;
+        mem[11..14].copy_from_slice(&[300.0f32.to_bits(), 400.0f32.to_bits(), 15.0f32.to_bits()]);
+        let rvas = RvaTable {
+            loaded: true,
+            waypoint_active: 4,
+            waypoint_pos: 8,
+            gps_waypoint_active: 40,
+            gps_waypoint_pos: 44,
+            ..Default::default()
+        };
+        assert!(waypoint_teleport_target(mem.as_ptr() as u64, &rvas).is_err());
+        mem[2] = f32::NAN.to_bits();
+        assert!(read_active_waypoint(mem.as_ptr() as u64, &rvas).is_none());
+        mem[1] = 0;
+        assert_eq!(waypoint_teleport_target(mem.as_ptr() as u64, &rvas), Ok(([300.0, 400.0, 16.0], false)));
+    }
 
     #[test]
     fn weapon_categories_and_balanced_loadout() {

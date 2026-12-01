@@ -31,6 +31,7 @@
     "veh_density_mult_2": "0x0",
     "waypoint_active": "0x0",
     "waypoint_pos": "0x0",
+    "waypoint_ground_pos": "0x0",
     "gps_waypoint_active": "0x0",
     "gps_waypoint_pos": "0x0",
     "item_info_table": "0x0",

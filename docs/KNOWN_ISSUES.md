@@ -14,3 +14,10 @@
 - **No preview cards showing:** Re-run `Install-Menyoo.cmd` (copies `assets/Previews/` to `menyooStuff/Previews/`) and turn **Settings → Preview Cards** ON.
 - **Default Windows fonts used:** Drop `.ttf`/`.otf` fonts you own into `menyooStuff/Fonts/`.
 - **Vehicles spawning in water / walls:** Move to flat open ground before spawning large vehicles.
+
+## Waypoint teleport
+
+- Enable **RVA Bridge Inspector → Main-Thread Cheat Hook**, set a map marker and resume gameplay. The waypoint command is processed on the simulation thread; "Waypoint Pending" is not a success message. "Position verified" means the entity stayed near the requested XYZ for at least 750 ms of observed game updates; it does not prove that destination collision is fully streamed.
+- The documented Xbox Series title build `6AF783D4` (PE image size `0B06D000`) stores float XYZ with ground height at `0x076CFCE0`. Menyoo uses it only after matching the PE timestamp, size, and a known code signature. The existing `waypoint_active` flag must also be correct to avoid reusing a cleared marker. Research: [build 6AF783D4](https://github.com/KillianG/gta6-mod-sdk/blob/main/docs/build-6AF783D4.md#position-and-teleport).
+- On other builds, set the optional `globals.waypoint_ground_pos` in your local `rvas.json` only if you have verified that the RVA points directly to three float coordinates with terrain Z. Leave it at zero otherwise. Legacy `waypoint_pos` and GPS XYZ still work when they contain a non-placeholder height; missing height is reported instead of guessing Z from nearby entities or the player's current location. Reload with Ctrl+F7.
+- Test nearby and distant markers, including a hillside and a beach, on foot and in a vehicle. Clear the marker and test again (a valid scripted GPS objective may still be used). If the result fails, check the Inspector's Active Waypoint XYZ, `waypoint_active`, `waypoint_pos`, `current_vehicle`, and the hook. Native ground/collision handlers require a separately verified script call context; their published handler RVAs are not direct C++ function addresses.
