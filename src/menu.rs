@@ -175,6 +175,7 @@ pub enum SubmenuId {
     Players,
     PlayerOptions,
     SurvivalCores,
+    FitnessStats,
     CashEditor,
     WardrobeOutfits,
     PlayerAnimations,
@@ -560,6 +561,7 @@ pub enum Action {
     // Schema v8.0 Survival & Cores, Vehicle Fuel/Lights/Mods & Weapon Maintenance
     ReplenishAllCores,
     RefillSurvival(u8),
+    FitnessNative(crate::native_fitness::FitnessAction),
     ToggleInfArmor,
     CleanPedDamage,
     ClearBountyAndHeat,
@@ -3227,6 +3229,7 @@ impl MenyooState {
             SubmenuId::Players => "Players".into(),
             SubmenuId::PlayerOptions => "Player Options".into(),
             SubmenuId::SurvivalCores => "Survival & Cores".into(),
+            SubmenuId::FitnessStats => "Fitness Stats & Buffs".into(),
             SubmenuId::CashEditor => "Cash & Bank".into(),
             SubmenuId::WardrobeOutfits => "Wardrobe & Outfits".into(),
             SubmenuId::PlayerAnimations => "Animations & Stances".into(),
@@ -3394,6 +3397,7 @@ impl MenyooState {
                 let d = hook::live_diag_snapshot();
                 items.push(MenuItem::sep("---Sandbox Engine Cores, Stamina & Special---"));
                 let available = hook::survival_refill_available(&self.rvas);
+                items.push(MenuItem::submenu("Fitness Stats & Buffs (Experimental)", SubmenuId::FitnessStats, "Permanent stat progression and separate native buffs; opt-in runtime validation required", true));
                 items.push(MenuItem::option("Replenish All Cores & Special", Action::ReplenishAllCores, "Request all mapped refill operations; not a fitness rank upgrade.", true));
                 for (flag, name, desc) in [
                     (hook::REFILL_HEALTH, "Refill Health", "Engine ped replenish helper"),
@@ -3430,6 +3434,35 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Live Component Status---"));
                 items.push(MenuItem::tag("Survival Cores Comp", if d.ped_cores_comp > 0x10000 { format!("0x{:X}", d.ped_cores_comp) } else { "Standby".into() }, "Live Sandbox Engine survival core component pointer", true));
                 items.push(MenuItem::tag("Special Ability Comp", if d.ped_special_comp > 0x10000 { format!("0x{:X}", d.ped_special_comp) } else { "Standby".into() }, "Live Sandbox Engine special ability component pointer", true));
+            }
+
+            SubmenuId::FitnessStats => {
+                use crate::native_fitness::{self as nf, FitnessAction as F};
+                let active = nf::enabled(&self.rvas) && hook::is_installed();
+                let snap = if active { nf::snapshot() } else { None };
+                items.push(MenuItem::tag("Native Backend", if active { "Opt-in / unverified".into() } else { "Disabled".into() }, "Requires experimental_fitness_native=1, matching title/native hashes and active script TLS", true));
+                items.push(MenuItem::tag("Last Character", snap.map(|s| nf::character_name(s.character)).unwrap_or("Not read").into(), "Refresh after switching between Jason and Lucia", true));
+                items.push(MenuItem::option("Read Fitness Candidate Slots", Action::FitnessNative(F::Probe), "Read-only scan of slots 0,1,3 with maxima 30,31,33; first TLS scan may briefly hitch", active));
+                for (i, slot) in [0u32, 1, 3].into_iter().enumerate() {
+                    let mapped = (0..3).find(|&kind| nf::mapped_slot(&self.rvas, kind) == Some(i));
+                    let name = mapped.map(|kind| nf::NAMES[kind]).unwrap_or("Unmapped");
+                    let value = snap.map(|s| format!("{} / {}", s.current[i], s.maximum[i])).unwrap_or("Not read".into());
+                    items.push(MenuItem::tag(&format!("{name} (slot {slot})"), value, "Raw character stat value and reported maximum; compare with in-game Fitness profile", true));
+                }
+                items.push(MenuItem::sep("---Confirmed fitness stat mapping only---"));
+                for (kind, name) in nf::NAMES.into_iter().enumerate() {
+                    let mapped = nf::mapped_slot(&self.rvas, kind).is_some();
+                    items.push(MenuItem::option(&format!("{name} +10% Progress"), Action::FitnessNative(F::Progress { mask: 1 << kind, max: false }), "Add one tenth of the game's reported maximum; verify actual level after write", active && mapped));
+                    items.push(MenuItem::option(&format!("Max {name}"), Action::FitnessNative(F::Progress { mask: 1 << kind, max: true }), "Set the mapped stat to its verified current maximum, not a guessed rank", active && mapped));
+                }
+                items.push(MenuItem::option("Max All Fitness Stats", Action::FitnessNative(F::Progress { mask: 7, max: true }), "All three unique slot mappings must be confirmed; current Story Mode character only", active && (0..3).all(|k| nf::mapped_slot(&self.rvas,k).is_some())));
+                items.push(MenuItem::sep("---Temporary Native Buffs---"));
+                for (kind, name) in ["Health / Strength", "Stamina / Cardio", "Focus"].into_iter().enumerate() {
+                    items.push(MenuItem::option(&format!("Apply {name} Buff"), Action::FitnessNative(F::Boost { kind: kind as u8, on: true }), "One-shot native boost enable, not a permanent stat rank", active));
+                    items.push(MenuItem::option(&format!("Remove {name} Buff"), Action::FitnessNative(F::Boost { kind: kind as u8, on: false }), "Explicit native boost disable; may remove a naturally acquired buff", active));
+                }
+                items.push(MenuItem::option("Refill Focus (Native Meter)", Action::FitnessNative(F::RefillFocus), "Read and set special ability meter slot 0; readback required", active));
+                items.push(MenuItem::option("Set Body Armor (Native)", Action::FitnessNative(F::SetArmor), "Requires verified fitness_armor_amount; actual wearable vest is not guaranteed", active && (1..=1000).contains(&self.rvas.fitness_armor_amount)));
             }
 
             SubmenuId::CashEditor => {
@@ -7042,6 +7075,15 @@ impl MenyooState {
                     self.push_toast("Survival & Cores", "Pending", "Refill request queued; see runtime result.", Duration::from_secs(3), false);
                 } else {
                     self.push_toast("Survival & Cores", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                }
+            }
+            Action::FitnessNative(action) => {
+                if !crate::native_fitness::enabled(&self.rvas) {
+                    self.push_toast("Fitness / Buffs", "Disabled", "Enable experimental_fitness_native only for a verified build.", Duration::from_secs(4), false);
+                } else if hook::enqueue(MainThreadCmd::FitnessNative(action)) {
+                    self.push_toast("Fitness / Buffs", "Pending", "Native request queued; verify runtime result.", Duration::from_secs(3), false);
+                } else {
+                    self.push_toast("Fitness / Buffs", "Unavailable", "Hook unavailable or command queue full.", Duration::from_secs(4), false);
                 }
             }
             Action::RefillSurvival(mask) => {

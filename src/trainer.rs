@@ -553,6 +553,12 @@ pub struct RvaTable {
     pub currency_cash_hash: u32,
     /// Inventory item definition hash; not necessarily the currency definition hash.
     pub cash_item_type_hash: u32,
+    pub experimental_fitness_native: u64,
+    pub native_tls_probe_rva: u64,
+    pub fitness_strength_stat_plus1: u64,
+    pub fitness_cardio_stat_plus1: u64,
+    pub fitness_focus_stat_plus1: u64,
+    pub fitness_armor_amount: u64,
     pub cash_wallet_slot: u32,
     pub cash_bank_slot: u32,
     pub cash_pocket_slot: u32,
@@ -924,6 +930,12 @@ impl RvaTable {
         t.weapon_category_hash2 = parse_json_hex(&text, "weapon_category_hash2").unwrap_or(0) as u32;
         t.currency_cash_hash = parse_json_hex(&text, "currency_cash_hash").unwrap_or(0) as u32;
         t.cash_item_type_hash = parse_json_hex(&text, "cash_item_type_hash").unwrap_or(0) as u32;
+        t.experimental_fitness_native = parse_json_hex(&text, "experimental_fitness_native").unwrap_or(0);
+        t.native_tls_probe_rva = parse_json_hex(&text, "native_tls_probe_rva").unwrap_or(0);
+        t.fitness_strength_stat_plus1 = parse_json_hex(&text, "fitness_strength_stat_plus1").unwrap_or(0);
+        t.fitness_cardio_stat_plus1 = parse_json_hex(&text, "fitness_cardio_stat_plus1").unwrap_or(0);
+        t.fitness_focus_stat_plus1 = parse_json_hex(&text, "fitness_focus_stat_plus1").unwrap_or(0);
+        t.fitness_armor_amount = parse_json_hex(&text, "fitness_armor_amount").unwrap_or(0);
         t.cash_wallet_slot = parse_json_hex(&text, "cash_wallet_slot").unwrap_or(0) as u32;
         t.cash_bank_slot = parse_json_hex(&text, "cash_bank_slot").unwrap_or(0) as u32;
         t.cash_pocket_slot = parse_json_hex(&text, "cash_pocket_slot").unwrap_or(0) as u32;

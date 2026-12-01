@@ -223,6 +223,7 @@ pub enum MainThreadCmd {
     // Schema v8.0 GTA Survival, Vehicle Fuel/Lights/Mods & Weapon Maintenance
     ReplenishAllCores,
     RefillSurvival(u8),
+    FitnessNative(crate::native_fitness::FitnessAction),
     CleanPedDamage,
     ClearBountyAndHeat,
     SetPedConfigFlag { flag: u32, enable: bool },
@@ -1445,6 +1446,7 @@ pub fn refresh_rvas(rvas: &RvaTable) {
         h.rvas = rvas.clone();
     }
     DIAG_CASH_VALID.store(0, Ordering::Release);
+    crate::native_fitness::clear();
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
 }
 
@@ -2009,6 +2011,7 @@ pub fn uninstall() -> Result<(), &'static str> {
     HOOK_INSTALLED.store(false, Ordering::Release);
     CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     DIAG_CASH_VALID.store(0, Ordering::Release);
+    crate::native_fitness::clear();
     cancel_waypoint_teleport("Main-thread hook was disabled.");
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
@@ -4310,6 +4313,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::RefillSurvival(mask) => {
             report_survival_refill(base, rvas, mask);
+        }
+        MainThreadCmd::FitnessNative(action) => {
+            match crate::native_fitness::run(base, rvas, action) {
+                Ok(message) => report_trainer_notice("Fitness / Buffs", message, true),
+                Err(reason) => report_trainer_notice("Fitness / Buffs", reason, false),
+            }
         }
         MainThreadCmd::CleanPedDamage => {
             apply_ped_clean_damage(base, rvas);
@@ -7626,8 +7635,12 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
         }
     }
 
+    if bank && rvas.cash_bank_slot == 0 {
+        report_trainer_notice("Cash & Bank", "Configure a verified bank account slot before depositing.", false);
+        return;
+    }
     let primary = if bank { rvas.cash_bank_slot } else { rvas.cash_pocket_slot };
-    let aliases = if bank { [0xA176_8710, 0] } else { [rvas.cash_wallet_slot, 0x0606_76CB] };
+    let aliases = if bank { [0, 0] } else { [rvas.cash_wallet_slot, 0x0606_76CB] };
     let forbidden = if bank {
         [rvas.cash_pocket_slot, rvas.cash_wallet_slot, 0x0606_76CB]
     } else {
@@ -7651,6 +7664,10 @@ fn write_cash_quantity(
         return;
     };
     let old_title = crate::wallet::read_balances(base);
+    if slot.is_none() && old_title.is_none() {
+        report_trainer_notice("Cash & Bank", "Title cash balance unavailable; no cash written.", false);
+        return;
+    }
     let addr = (item + 0x18) as usize;
     if crate::wallet::item_type(item) != Some(item_hash)
         || slot.is_some_and(|s| trainer::safe_read::<u32>((item + 0x40) as usize) != Some(s))

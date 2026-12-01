@@ -29,6 +29,7 @@ pub mod render;
 pub mod sound;
 pub mod trainer;
 mod wallet;
+pub mod native_fitness;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
