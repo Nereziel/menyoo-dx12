@@ -194,7 +194,7 @@ pub enum MainThreadCmd {
     GiveLoadout(u32),
     SetWeaponInfAmmo(bool),
     SetWeaponNoReload(bool),
-    SetDamageMult(f32),
+    SetDamageMult,
     SpawnExplosionAhead { tag: i32 },
     SpoonerSpawnProp { hash64: u64, dynamic: bool, invincible: bool },
     SpoonerSelectDelta(i32),
@@ -1559,7 +1559,11 @@ pub fn set_noclip_speed(speed: f32) {
 }
 
 pub fn set_weapon_damage_mult(mult: f32) {
-    WEP_DAMAGE_MULT_BITS.store(mult.clamp(0.1, 100.0).to_bits(), Ordering::Relaxed);
+    if !mult.is_finite() { return; }
+    let next = mult.clamp(0.1, 100.0).to_bits();
+    if WEP_DAMAGE_MULT_BITS.swap(next, Ordering::AcqRel) != next {
+        DAMAGE_DIRTY.store(true, Ordering::Release);
+    }
 }
 
 pub fn set_veh_power_mult(mult: f32) {
@@ -2420,6 +2424,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if local_freeze_teardown_pending() {
         return Err("Turn off No-Clip and Vehicle Freeze; resume gameplay for release.");
     }
+    if damage_teardown_pending() {
+        return Err("Turn off One-Hit Kill and reset Damage Multiplier to 1x; resume gameplay for restoration.");
+    }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ch) = cam_guard.as_mut() {
@@ -2691,6 +2698,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
+    let need_damage = DAMAGE_DIRTY.load(Ordering::Acquire)
+        || (tick % 15 == 0 && (damage_requested(loops) || DAMAGE_TRACKED.load(Ordering::Acquire)));
     let need_protection = PROTECTION_DIRTY.load(Ordering::Acquire)
         || ((protection_requested(loops) || PROTECTION_TRACKED.load(Ordering::Acquire)) && tick % 15 == 0);
     let need_periodic = (loops & PERIODIC_MASK) != 0 && (tick % 15 == 0);
@@ -2708,6 +2717,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_four_tick
         && !need_periodic
         && !need_protection
+        && !need_damage
         && !need_meteor
         && !need_spawn_retry
         && !need_veh_drop
@@ -3002,6 +3012,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     if need_protection || PROTECTION_DIRTY.load(Ordering::Acquire) {
         step_owned_protection(base, &rvas, loops, native_epoch);
     }
+    if need_damage || DAMAGE_DIRTY.load(Ordering::Acquire) {
+        step_owned_damage(base, &rvas, loops, native_epoch);
+    }
     // 6. Periodic (~0.25s) protection, weapon & maintenance loops.
     if need_periodic {
         if (loops & LOOP_NEVER_WANTED) != 0 {
@@ -3021,12 +3034,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         if (loops & LOOP_INF_AMMO) != 0 {
             apply_weapon_inf_ammo(base, &rvas, true);
-        }
-        if (loops & LOOP_ONE_HIT_KILL) != 0 {
-            apply_weapon_damage_mult(base, &rvas, 100.0);
-        } else if (loops & LOOP_DAMAGE_MULT) != 0 {
-            let m = f32::from_bits(WEP_DAMAGE_MULT_BITS.load(Ordering::Relaxed));
-            apply_weapon_damage_mult(base, &rvas, m);
         }
         if (loops & LOOP_SPOONER_MODE) != 0 {
             refresh_spooner_hud(base, &rvas);
@@ -4871,7 +4878,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::SetWeaponInfAmmo(on) => apply_weapon_inf_ammo(base, rvas, on),
         MainThreadCmd::SetWeaponNoReload(on) => apply_weapon_no_reload(base, rvas, on),
-        MainThreadCmd::SetDamageMult(mult) => apply_weapon_damage_mult(base, rvas, mult),
+        MainThreadCmd::SetDamageMult => DAMAGE_DIRTY.store(true, Ordering::Release),
         MainThreadCmd::SpawnExplosionAhead { tag } => {
             if let Some(ped) = read_local_ped(base, rvas)
                 && let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -5452,11 +5459,16 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
     if protection_teardown_pending() {
         return Err("Disable God Mode, individual proofs, No Ragdoll and Seatbelt before swapping skin.");
     }
+    if damage_teardown_pending() {
+        return Err("Disable One-Hit Kill and reset Damage Multiplier to 1x before swapping skin.");
+    }
     Ok(())
 }
 
 fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
-    let reason = if visibility_teardown_pending() || local_freeze_teardown_pending() {
+    let reason = if damage_teardown_pending() {
+        Some("Disable One-Hit Kill and reset Damage Multiplier to 1x before swapping skin.")
+    } else if visibility_teardown_pending() || local_freeze_teardown_pending() {
         Some("Disable Invisible, First-Person hiding, No-Clip and Vehicle Freeze; resume gameplay before changing skin.")
     } else if protection_teardown_pending() {
         Some("Disable God Mode, individual proofs, No Ragdoll and Seatbelt before swapping skin.")
@@ -6877,23 +6889,139 @@ fn apply_weapon_no_reload(base: u64, rvas: &RvaTable, enable: bool) {
     }
 }
 
-fn apply_weapon_damage_mult(base: u64, rvas: &RvaTable, mult: f32) {
-    if rvas.fn_get_ped_damage_comp == 0 {
-        return;
+// The combat component is player-owned, not weapon-owned. Capture both
+// float fields before either is changed; never assume the original is 1.0.
+#[derive(Clone, Copy, Debug)]
+struct DamageOverride {
+    actor: TrackedActor,
+    component: u64,
+    offsets: [u64; 2],
+    original: [u32; 2],
+}
+
+struct DamageState {
+    record: Option<DamageOverride>,
+    error: Option<&'static str>,
+}
+
+static DAMAGE_STATE: Mutex<DamageState> = Mutex::new(DamageState { record: None, error: None });
+static DAMAGE_TRACKED: AtomicBool = AtomicBool::new(false);
+static DAMAGE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn damage_requested(loops: u64) -> bool {
+    loops & (LOOP_ONE_HIT_KILL | LOOP_DAMAGE_MULT) != 0
+}
+
+fn effective_damage_multiplier(loops: u64, slider: f32) -> Option<f32> {
+    if loops & LOOP_ONE_HIT_KILL != 0 { Some(100.0) }
+    else if loops & LOOP_DAMAGE_MULT != 0 && slider.is_finite() && (slider - 1.0).abs() > 0.05 {
+        Some(slider.clamp(0.1, 100.0))
+    } else { None }
+}
+
+pub fn damage_teardown_pending() -> bool {
+    is_installed() && (damage_requested(LOOP_MASK.load(Ordering::Acquire))
+        || DAMAGE_TRACKED.load(Ordering::Acquire)
+        || DAMAGE_STATE.try_lock().is_err())
+}
+
+pub fn damage_status() -> String {
+    let Ok(s) = DAMAGE_STATE.try_lock() else { return "Busy".into(); };
+    if s.record.is_none() && !damage_requested(LOOP_MASK.load(Ordering::Acquire)) { return "Idle".into(); }
+    if let Some(reason) = s.error { return reason.into(); }
+    if s.record.is_some() { "Baseline tracked".into() } else { "Waiting for player".into() }
+}
+
+fn damage_component(base: u64, rvas: &RvaTable, actor: TrackedActor) -> Result<u64, &'static str> {
+    if actor.identity.kind != 3 || !actor.is_live(base, rvas) { return Err("Damage actor unavailable"); }
+    let addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_get_ped_damage_comp)
+        .ok_or("Damage component getter unavailable")?;
+    let get: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(addr) };
+    Ok(get(actor.identity.ptr))
+}
+
+fn checked_damage_offsets(rvas: &RvaTable) -> Option<[u64; 2]> {
+    let offsets = [rvas.ped_damage_mult_off, rvas.ped_veh_damage_mult_off];
+    (offsets[0] != offsets[1] && offsets.iter().all(|&o| o != 0 && o % 4 == 0 && o < 0x10000))
+        .then_some(offsets)
+}
+
+fn read_damage_words(comp: u64, offsets: [u64; 2]) -> Option<[u32; 2]> {
+    if comp <= 0x10000 { return None; }
+    Some([
+        trainer::safe_read::<u32>(comp.checked_add(offsets[0])? as usize)?,
+        trainer::safe_read::<u32>(comp.checked_add(offsets[1])? as usize)?,
+    ])
+}
+
+fn write_damage_words(base: u64, rvas: &RvaTable, record: DamageOverride, wanted: [u32; 2])
+    -> Result<(), &'static str>
+{
+    if checked_damage_offsets(rvas) != Some(record.offsets)
+        || damage_component(base, rvas, record.actor)? != record.component
+    { return Err("Damage component changed"); }
+    let current = read_damage_words(record.component, record.offsets).ok_or("Damage fields unreadable")?;
+    for (i, &word) in wanted.iter().enumerate() {
+        if current[i] == word { continue; }
+        if damage_component(base, rvas, record.actor)? != record.component {
+            return Err("Damage component changed during write");
+        }
+        let addr = record.component.checked_add(record.offsets[i]).ok_or("Damage address overflow")? as usize;
+        if !trainer::safe_write::<u32>(addr, word) { return Err("Damage write failed"); }
     }
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let get_comp: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_damage_comp) as usize) };
-    let comp = get_comp(ped);
-    if comp < 0x10000 {
-        return;
+    if damage_component(base, rvas, record.actor)? != record.component
+        || read_damage_words(record.component, record.offsets) != Some(wanted)
+    { return Err("Damage readback mismatch"); }
+    Ok(())
+}
+
+fn reconcile_damage(base: u64, rvas: &RvaTable, slot: &mut Option<DamageOverride>,
+    target: Option<TrackedActor>, desired: Option<f32>) -> Result<(), &'static str>
+{
+    if let Some(old) = *slot {
+        if !old.actor.is_live(base, rvas) {
+            *slot = None;
+        } else {
+            let comp = damage_component(base, rvas, old.actor)?;
+            if comp != old.component {
+                // A new component must never inherit the old baseline.
+                *slot = None;
+            } else if target != Some(old.actor) || desired.is_none() {
+                write_damage_words(base, rvas, old, old.original)?;
+                *slot = None;
+            }
+        }
     }
-    DIAG_DAMAGE_COMP.store(comp, Ordering::Relaxed);
-    let v = mult.clamp(0.1, 100.0);
-    let _ = trainer::safe_write::<f32>((comp + rvas.ped_damage_mult_off) as usize, v);
-    let _ = trainer::safe_write::<f32>((comp + rvas.ped_veh_damage_mult_off) as usize, v);
+    let (Some(actor), Some(mult)) = (target, desired) else { return Ok(()); };
+    if slot.is_none() {
+        let offsets = checked_damage_offsets(rvas).ok_or("Damage offsets missing or invalid")?;
+        let component = damage_component(base, rvas, actor)?;
+        let original = read_damage_words(component, offsets).ok_or("Damage baseline unavailable")?;
+        if !original.iter().all(|&b| f32::from_bits(b).is_finite()) {
+            return Err("Non-finite damage baseline");
+        }
+        *slot = Some(DamageOverride { actor, component, offsets, original });
+    }
+    let record = (*slot).ok_or("Damage baseline unavailable")?;
+    DIAG_DAMAGE_COMP.store(record.component, Ordering::Relaxed);
+    write_damage_words(base, rvas, record, [mult.to_bits(); 2])
+}
+
+fn step_owned_damage(base: u64, rvas: &RvaTable, loops: u64, epoch: u64) {
+    if !is_installed() || epoch != crate::native_fitness::configuration_epoch() { return; }
+    let Ok(mut state) = DAMAGE_STATE.try_lock() else { return; };
+    DAMAGE_TRACKED.store(true, Ordering::Release);
+    DAMAGE_DIRTY.store(false, Ordering::Release);
+    let desired = effective_damage_multiplier(loops, f32::from_bits(WEP_DAMAGE_MULT_BITS.load(Ordering::Acquire)));
+    let target = if desired.is_some() {
+        spawn_owner(base, rvas).map(|identity| TrackedActor { base, epoch, identity })
+    } else { None };
+    let error = reconcile_damage(base, rvas, &mut state.record, target, desired).err();
+    if error != state.error {
+        if let Some(reason) = error { report_trainer_notice("Weapon Damage", reason, false); }
+        state.error = error;
+    }
+    DAMAGE_TRACKED.store(state.record.is_some(), Ordering::Release);
 }
 
 fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
@@ -14375,6 +14503,15 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn one_hit_overrides_slider_without_changing_slider_request() {
+        assert_eq!(effective_damage_multiplier(LOOP_ONE_HIT_KILL | LOOP_DAMAGE_MULT, 3.5), Some(100.0));
+        assert_eq!(effective_damage_multiplier(LOOP_DAMAGE_MULT, 3.5), Some(3.5));
+        assert_eq!(effective_damage_multiplier(LOOP_DAMAGE_MULT, 1.0), None);
+        assert_eq!(effective_damage_multiplier(0, 3.5), None);
+        assert_eq!(effective_damage_multiplier(LOOP_DAMAGE_MULT, f32::NAN), None);
     }
 
     #[test]
