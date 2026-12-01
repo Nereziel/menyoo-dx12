@@ -2709,8 +2709,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
     let need_fuel_rate = FUEL_RATE_DIRTY.load(Ordering::Acquire)
         || (tick % 15 == 0 && (fuel_rate_requested() || FUEL_RATE_TRACKED.load(Ordering::Acquire)));
+    let armory_interval = if loops & LOOP_NO_RELOAD != 0 { 4 } else { 15 };
     let need_armory = ARMORY_DIRTY.load(Ordering::Acquire)
-        || (tick % 4 == 0 && (armory_requested(loops) != 0 || ARMORY_TRACKED.load(Ordering::Acquire)));
+        || (tick % armory_interval == 0 && (armory_requested(loops) != 0 || ARMORY_TRACKED.load(Ordering::Acquire)));
     let need_damage = DAMAGE_DIRTY.load(Ordering::Acquire)
         || (tick % 15 == 0 && (damage_requested(loops) || DAMAGE_TRACKED.load(Ordering::Acquire)));
     let need_protection = PROTECTION_DIRTY.load(Ordering::Acquire)
@@ -5123,7 +5124,10 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::RefillVehicleFuel => {
-            apply_refill_vehicle_fuel(base, rvas);
+            match refill_vehicle_fuel_verified(base, rvas) {
+                Ok(()) => report_trainer_notice("Vehicle Fuel", "All fuel tanks read back full.", true),
+                Err(reason) => report_trainer_notice("Vehicle Fuel", reason, false),
+            }
         }
         MainThreadCmd::SuperWashVehicle => {
             apply_super_wash_vehicle(base, rvas);
@@ -7086,8 +7090,17 @@ fn refill_owned_clip(base: u64, rvas: &RvaTable, actor: TrackedActor, active: Op
     let Some(key) = active else { return; };
     if !actor.is_live(base, rvas) || weapon_key(key.ptr) != Some(key) || rvas.wep_max_clip == 0 { return; }
     if !trainer::safe_read::<u8>((key.ptr + 0x11cb) as usize).is_some_and(|v| v & 2 != 0) { return; }
-    let (cur, max) = read_weapon_clip_counts(key.ptr, rvas);
-    if cur >= 0 && max > 0 && cur < max
+    let (Some(array), Some(count), Some(index), Some(max)) = (
+        trainer::safe_read::<u64>((key.ptr + 0x328) as usize),
+        trainer::safe_read::<u16>((key.ptr + 0x330) as usize),
+        trainer::safe_read::<u32>((key.ptr + 0x338) as usize),
+        trainer::safe_read::<i32>((key.ptr + rvas.wep_max_clip) as usize),
+    ) else { return; };
+    if array <= 0x10000 || index >= u32::from(count) || !(1..=999).contains(&max) { return; }
+    let Some(cur) = trainer::safe_read::<i32>((array + u64::from(index) * 20 + 0x0c) as usize) else { return; };
+    DIAG_CUR_CLIP.store(cur.max(0) as u32, Ordering::Relaxed);
+    DIAG_MAX_CLIP.store(max as u32, Ordering::Relaxed);
+    if cur >= 0 && cur < max
         && let Some(addr) = crate::native_fitness::checked_internal_rva(base, rvas.fn_set_ammo_in_clip)
         && weapon_key(key.ptr) == Some(key)
     {
@@ -7103,17 +7116,43 @@ fn reconcile_armory(base: u64, rvas: &RvaTable, actor: TrackedActor, lease: &mut
     let ammo = desired & LOOP_INF_AMMO != 0;
     let clip = desired & LOOP_NO_RELOAD != 0;
     let wear = desired & LOOP_NO_WEP_DEGRADATION != 0;
-    // Capture bit 11 before the clip native can change it; restore it only
-    // after that native releases its own request.
+    // Capture the weapon and clip baselines before inventory-wide native
+    // calls. When releasing, issue native false first, then restore known bits.
     let mut error = None;
-    if clip && let Err(reason) = reconcile_ped_bits(base, rvas, actor, &mut lease.clip,
-        rvas.fn_get_ped_ammo_comp, &[0x15d4], NO_RELOAD_BIT, true)
-    { error = Some(reason); }
-    let inv_result = reconcile_inventory_ammo(base, rvas, actor, &mut lease.inventory, ammo, clip);
+    let set = if ammo || clip || wear || !lease.weapons.is_empty() || !lease.wear.is_empty() {
+        match weapon_set_for_actor(base, rvas, actor) {
+            Ok(set) => Some(set),
+            Err(reason) => { error = Some(reason); None }
+        }
+    } else { None };
+    let mut ammo_ready = !ammo;
+    if ammo && let Some(set) = set.as_ref() {
+        match reconcile_weapon_ammo(base, rvas, actor, set, &mut lease.weapons, true) {
+            Ok(()) => ammo_ready = true,
+            Err(reason) => error = error.or(Some(reason)),
+        }
+    }
+    let mut clip_ready = !clip;
+    if clip {
+        match reconcile_ped_bits(base, rvas, actor, &mut lease.clip,
+            rvas.fn_get_ped_ammo_comp, &[0x15d4], NO_RELOAD_BIT, true)
+        {
+            Ok(()) => clip_ready = true,
+            Err(reason) => error = error.or(Some(reason)),
+        }
+    }
+    // If a baseline becomes temporarily unreadable, do not acquire a new
+    // native flag; retain a previously issued request until cleanup can run.
+    let old_ammo = lease.inventory.is_some_and(|r| r.ammo);
+    let old_clip = lease.inventory.is_some_and(|r| r.clip);
+    let inv_result = reconcile_inventory_ammo(base, rvas, actor, &mut lease.inventory,
+        ammo && (ammo_ready || old_ammo), clip && (clip_ready || old_clip));
     if let Err(reason) = inv_result { error = error.or(Some(reason)); }
-    if (clip || inv_result.is_ok()) && let Err(reason) = reconcile_ped_bits(base, rvas, actor, &mut lease.clip,
-        rvas.fn_get_ped_ammo_comp, &[0x15d4], NO_RELOAD_BIT, clip)
-    { error = error.or(Some(reason)); }
+    if (!clip && inv_result.is_ok()) || (clip && clip_ready) {
+        if let Err(reason) = reconcile_ped_bits(base, rvas, actor, &mut lease.clip,
+            rvas.fn_get_ped_ammo_comp, &[0x15d4], NO_RELOAD_BIT, clip)
+        { error = error.or(Some(reason)); }
+    }
     let word = u64::from(294u32 >> 5) * 4;
     if wear || lease.wear_config.is_some() {
         if rvas.ped_config_flags_base == 0 || rvas.ped_config_flags_override == 0 {
@@ -7123,19 +7162,16 @@ fn reconcile_armory(base: u64, rvas: &RvaTable, actor: TrackedActor, lease: &mut
             1u32 << (294 & 31), wear)
         { error = error.or(Some(reason)); }
     }
-    if ammo || clip || wear || !lease.weapons.is_empty() || !lease.wear.is_empty() {
-        match weapon_set_for_actor(base, rvas, actor) {
-            Ok(set) => {
-                if let Err(reason) = reconcile_weapon_ammo(base, rvas, actor, &set, &mut lease.weapons, ammo) {
-                    error = error.or(Some(reason));
-                }
-                if let Err(reason) = reconcile_weapon_wear(base, rvas, actor, &set, &mut lease.wear, wear) {
-                    error = error.or(Some(reason));
-                }
-                if clip { refill_owned_clip(base, rvas, actor, set.active); }
+    if let Some(set) = set.as_ref() {
+        if !ammo && inv_result.is_ok() {
+            if let Err(reason) = reconcile_weapon_ammo(base, rvas, actor, set, &mut lease.weapons, false) {
+                error = error.or(Some(reason));
             }
-            Err(reason) => { error = error.or(Some(reason)); }
         }
+        if let Err(reason) = reconcile_weapon_wear(base, rvas, actor, set, &mut lease.wear, wear) {
+            error = error.or(Some(reason));
+        }
+        if clip { refill_owned_clip(base, rvas, actor, set.active); }
     }
     error.map_or(Ok(()), Err)
 }
