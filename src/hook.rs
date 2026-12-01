@@ -2684,7 +2684,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
-    let need_visibility = visibility_requested(loops, loops_ex) || VISIBILITY_TRACKED.load(Ordering::Acquire);
+    let need_visibility = tick % 5 == 0 && (visibility_requested(loops, loops_ex) || VISIBILITY_TRACKED.load(Ordering::Acquire));
     let need_local_freeze = local_freeze_requested(loops) || LOCAL_FREEZE_TRACKED.load(Ordering::Acquire);
 
     let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip || need_visibility || need_local_freeze
@@ -2941,7 +2941,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
 
     // 5c. First-Person ped visibility hygiene, Detached Photo/Drone Cam, & Extra Chaos/Powers/Photo Freeze.
-    if visibility_requested(loops, loops_ex) || VISIBILITY_TRACKED.load(Ordering::Acquire) {
+    if (tick % 5 == 0 || batch_len != 0)
+        && (visibility_requested(loops, loops_ex) || VISIBILITY_TRACKED.load(Ordering::Acquire))
+    {
         step_visibility(base, &rvas, loops, loops_ex, native_epoch, tick);
     }
     step_first_person_and_detached_cam(base, &rvas, loops_ex, menu_open);
@@ -3512,6 +3514,7 @@ pub fn local_freeze_teardown_pending() -> bool {
 
 pub fn local_freeze_status() -> String {
     let Ok(s) = LOCAL_FREEZE_STATE.try_lock() else { return "Busy".into(); };
+    if s.actors.is_empty() && !local_freeze_requested(LOOP_MASK.load(Ordering::Acquire)) { return "Idle".into(); }
     if let Some(reason) = s.error { return reason.into(); }
     format!("{} freeze request(s) owned", s.actors.len())
 }
@@ -3783,7 +3786,7 @@ fn begin_waypoint_teleport(
     if !teleport_entity_native_impl(base, rvas, entity, target, None, true, false, false) {
         return Err("Engine teleport unavailable; no raw position write attempted.");
     }
-    if in_vehicle && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) == 0 {
+    if in_vehicle && !local_freeze_teardown_pending() && !photo_freeze_active() {
         if rvas.fn_phys_unfreeze != 0 {
             let unfreeze: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
@@ -3963,7 +3966,7 @@ fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) 
         report_trainer_notice("Menyoo Teleport", "Engine warp unavailable; no raw position write attempted.", false);
         return;
     }
-    if in_vehicle && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) == 0 {
+    if in_vehicle && !local_freeze_teardown_pending() && !photo_freeze_active() {
         if rvas.fn_phys_unfreeze != 0 {
             let unfreeze: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
@@ -4396,7 +4399,8 @@ fn apply_orbital_strike_at_crosshair(base: u64, rvas: &RvaTable) {
 }
 
 fn step_veh_fly(base: u64, rvas: &RvaTable) {
-    if LOOP_MASK.load(Ordering::Acquire) & LOOP_VEH_FREEZE != 0 || photo_freeze_active() { return; }
+    if local_freeze_teardown_pending() || photo_freeze_active()
+        || LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_FREEZE_WORLD != 0 { return; }
     let Some(id) = read_current_vehicle(base, rvas).and_then(|ptr| EntityIdentity::capture(base, rvas, ptr)).filter(|id| id.kind == 2) else { return; };
     let veh = id.ptr;
     let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
@@ -5837,6 +5841,9 @@ pub fn visibility_teardown_pending() -> bool {
 
 pub fn visibility_status() -> String {
     let Ok(s) = VISIBILITY_STATE.try_lock() else { return "Busy".into(); };
+    if s.player.is_none() && s.vehicle.is_none()
+        && !visibility_requested(LOOP_MASK.load(Ordering::Acquire), LOOP_MASK_EX.load(Ordering::Acquire))
+    { return "Idle".into(); }
     if let Some(reason) = s.error { return reason.into(); }
     format!("Player: {} | Vehicle: {}", if s.player.is_some() { "hidden issued" } else { "-" },
         if s.vehicle.is_some() { "hidden issued" } else { "-" })
@@ -7831,6 +7838,10 @@ fn apply_launch_nearby_peds(base: u64, rvas: &RvaTable, radius: f32) {
 }
 
 fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
+    if local_freeze_teardown_pending() || photo_freeze_active() {
+        report_trainer_notice("Vehicle", "Release active freeze modes before flipping the vehicle.", false);
+        return;
+    }
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
@@ -8408,6 +8419,10 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_player_skyfall(base: u64, rvas: &RvaTable) {
+    if local_freeze_teardown_pending() || photo_freeze_active() {
+        report_trainer_notice("Skyfall", "Release active freeze modes before launching.", false);
+        return;
+    }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -11705,6 +11720,7 @@ fn apply_vehicle_stunt(base: u64, rvas: &RvaTable, kind: u8) {
 }
 
 fn step_veh_auto_flip(base: u64, rvas: &RvaTable) {
+    if local_freeze_teardown_pending() || photo_freeze_active() { return; }
     let Some(veh) = read_current_vehicle(base, rvas) else {
         return;
     };
