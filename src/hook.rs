@@ -710,11 +710,12 @@ struct PendingSpawn {
     started: Instant,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct PendingVehDrop {
     request: VehicleSpawnRequest,
     model_id: u32,
     prev_handle: u32,
+    pre_existing: Vec<EntityIdentity>,
     token: u32,
     started: Instant,
 }
@@ -4589,14 +4590,15 @@ pub fn saved_vehicle_effects_active() -> bool {
 }
 
 fn saved_runtime() -> Option<SavedRuntimeScope> {
+    if !saved_vehicle_effects_active() { return None; }
     *SAVED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn clear_saved_vehicle_effects() {
     *SAVED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    SAVED_RUNTIME_ACTIVE.store(false, Ordering::Release);
     PROTECTION_DIRTY.store(true, Ordering::Release);
     FUEL_RATE_DIRTY.store(true, Ordering::Release);
+    SAVED_RUNTIME_ACTIVE.store(false, Ordering::Release);
 }
 
 fn manual_vehicle_effects_requested() -> bool {
@@ -4838,6 +4840,46 @@ fn finish_saved_vehicle_build(base: u64, rvas: &RvaTable, request: VehicleSpawnR
     report_trainer_notice("Saved Vehicle", "Verified spawn; see Saved Build State for issued, verified and skipped operations.", report.skipped == 0);
 }
 
+fn snapshot_live_vehicle_identities(base: u64, rvas: &RvaTable) -> Option<Vec<EntityIdentity>> {
+    if rvas.vehicle_pool == 0 { return None; }
+    let mut reader = trainer::FastSafeReader::new();
+    let pool = reader.read::<u64>((base + rvas.vehicle_pool) as usize)?;
+    if pool <= 0x10000 { return None; }
+    let storage = reader.read::<u64>((pool + rvas.pool_storage) as usize)?;
+    let size = reader.read::<u32>((pool + rvas.pool_elem_size) as usize)?;
+    let count = reader.read::<u32>((pool + rvas.pool_max_count) as usize)?;
+    let flags = reader.read::<u64>((pool + rvas.pool_flags) as usize)?;
+    let mask = reader.read::<u32>((pool + 0x30) as usize)?;
+    if storage <= 0x10000 || flags <= 0x10000 || !(64..=32768).contains(&size)
+        || !(1..=32768).contains(&count) || rvas.entity_type == 0 || rvas.ped_entity_id == 0
+    { return None; }
+    let mut out = Vec::new();
+    for i in 0..u64::from(count) {
+        let flag = reader.read::<u32>(flags.checked_add(i * 4)? as usize)?;
+        let live = if mask != 0 { flag & mask == mask } else { flag != 0 };
+        if !live { continue; }
+        let ptr = storage.checked_add(i * u64::from(size))?;
+        let kind = reader.read::<u8>(ptr.checked_add(rvas.entity_type)? as usize)?;
+        let entity_id = reader.read::<u32>(ptr.checked_add(rvas.ped_entity_id)? as usize)?;
+        let vtable = reader.read::<u64>(ptr as usize)?;
+        // An unreadable/initializing slot is not reliable absence evidence.
+        if kind != 2 || vtable <= 0x10000 { return None; }
+        out.push(EntityIdentity { ptr, entity_id, vtable, kind });
+    }
+    if trainer::safe_read::<u64>((base + rvas.vehicle_pool) as usize) != Some(pool)
+        || trainer::safe_read::<u64>((pool + rvas.pool_storage) as usize) != Some(storage)
+        || trainer::safe_read::<u64>((pool + rvas.pool_flags) as usize) != Some(flags)
+        || trainer::safe_read::<u32>((pool + rvas.pool_elem_size) as usize) != Some(size)
+        || trainer::safe_read::<u32>((pool + rvas.pool_max_count) as usize) != Some(count)
+        || trainer::safe_read::<u32>((pool + 0x30) as usize) != Some(mask)
+    { return None; }
+    Some(out)
+}
+
+fn saved_vehicle_is_new(pre_existing: &[EntityIdentity], candidate: EntityIdentity) -> bool {
+    candidate.kind == 2 && !pre_existing.contains(&candidate)
+}
+
 fn valid_new_vehicle_handle(previous: u32, current: u32) -> bool {
     current != 0 && (current & 0x1_FFFF) != 0x1_FFFF && current != previous
 }
@@ -4865,6 +4907,7 @@ fn try_complete_veh_drop(base: u64, rvas: &RvaTable, job: &PendingVehDrop) -> bo
     let Some(id) = EntityIdentity::capture(base, rvas, veh).filter(|id| id.kind == 2) else {
         return false;
     };
+    if job.request.saved.is_some() && !saved_vehicle_is_new(&job.pre_existing, id) { return false; }
     let Some(info) = trainer::safe_read::<u64>((veh + 0x20) as usize).filter(|&p| p > 0x10000) else {
         return false;
     };
@@ -5021,18 +5064,21 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
     let Ok(mut drop_slot) = PENDING_VEH_DROP.try_lock() else { return; };
     if drop_slot.is_some() || HAS_PENDING_VEH_DROP.load(Ordering::Acquire) { return; }
     let handle_addr = (base + rvas.cheat_vehicle_handle) as usize;
-    let issue = (|| -> Result<u32, &'static str> {
+    let issue = (|| -> Result<(u32, Vec<EntityIdentity>), &'static str> {
         let prev = trainer::safe_read::<u32>(handle_addr).ok_or("Vehicle handle unreadable.")?;
+        let pre_existing = if job.request.saved.is_some() {
+            snapshot_live_vehicle_identities(base, rvas).ok_or("Saved build needs a readable vehicle pool before submission.")?
+        } else { Vec::new() };
         if job.request.keep_prev {
             trainer::detach_last_spawned_vehicle(base, rvas)?;
             if !trainer::safe_read::<u32>(handle_addr).is_some_and(|h| h & 0x1_FFFF == 0x1_FFFF) {
                 return Err("Previous vehicle detach could not be verified.");
             }
         }
-        Ok(prev)
+        Ok((prev, pre_existing))
     })();
-    let prev_handle = match issue {
-        Ok(prev) => prev,
+    let (prev_handle, pre_existing) = match issue {
+        Ok(value) => value,
         Err(reason) => {
             if job.request.saved.is_some() { SAVED_BUILD_STATUS.store(3, Ordering::Release); }
             release_str_request(base, rvas, &mut job.token);
@@ -5046,7 +5092,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
     // Transfer the streaming token into the accepted callback job. The model
     // stays pinned until verification or timeout.
     *drop_slot = Some(PendingVehDrop {
-        request: job.request, model_id: job.model_id, prev_handle, token: job.token, started: Instant::now(),
+        request: job.request, model_id: job.model_id, prev_handle, pre_existing, token: job.token, started: Instant::now(),
     });
     HAS_PENDING_VEH_DROP.store(true, Ordering::Release);
     let spawn: extern "system" fn(u64) =
@@ -5058,13 +5104,13 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
 
 fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
     let Ok(mut slot) = PENDING_VEH_DROP.try_lock() else { return; };
-    let Some(mut job) = *slot else {
+    let Some(job) = slot.as_mut() else {
         HAS_PENDING_VEH_DROP.store(false, Ordering::Release);
         return;
     };
     let same_config = is_installed() && job.request.epoch == crate::native_fitness::configuration_epoch();
     // Read the callback once more at the deadline before declaring uncertainty.
-    let complete = same_config && try_complete_veh_drop(base, rvas, &job);
+    let complete = same_config && try_complete_veh_drop(base, rvas, job);
     if !complete && same_config && job.started.elapsed() < VEH_CALLBACK_TIMEOUT { return; }
     if same_config { release_str_request(base, rvas, &mut job.token); }
     if !complete {
@@ -5171,8 +5217,14 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             start_saved_vehicle(base, rvas, build, keep_prev, warp_inside);
         }
         MainThreadCmd::ReleaseSavedVehicleEffects => {
-            if saved_vehicle_effects_active() { clear_saved_vehicle_effects(); }
-            report_trainer_notice("Saved Vehicle", "Scoped runtime requests released; resume gameplay for baseline restoration.", false);
+            if has_pending_spawn() {
+                report_trainer_notice("Saved Vehicle", "Wait for the pending vehicle request before releasing scoped effects.", false);
+            } else if saved_vehicle_effects_active() {
+                clear_saved_vehicle_effects();
+                report_trainer_notice("Saved Vehicle", "Scoped runtime requests released; resume gameplay for baseline restoration.", false);
+            } else {
+                report_trainer_notice("Saved Vehicle", "No scoped runtime request remains.", false);
+            }
         }
         MainThreadCmd::SetClockTime { hour, minute, second } => {
             if rvas.fn_clock_set_time != 0 {
@@ -13096,7 +13148,7 @@ fn fuel_rate_requested() -> bool {
 
 pub fn fuel_rate_teardown_pending() -> bool {
     is_installed() && (fuel_rate_requested() || FUEL_RATE_TRACKED.load(Ordering::Acquire)
-        || FUEL_RATE_STATE.try_lock().is_err())
+        || FUEL_RATE_DIRTY.load(Ordering::Acquire) || FUEL_RATE_STATE.try_lock().is_err())
 }
 
 pub fn fuel_rate_status() -> String {
@@ -15321,6 +15373,14 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn saved_spawn_rejects_preexisting_vehicle_identity() {
+        let id = EntityIdentity { ptr: 0x20000, entity_id: 7, vtable: 0x40000, kind: 2 };
+        assert!(!saved_vehicle_is_new(&[id], id));
+        assert!(saved_vehicle_is_new(&[id], EntityIdentity { entity_id: 8, ..id }));
+        assert!(!saved_vehicle_is_new(&[], EntityIdentity { kind: 3, ..id }));
     }
 
     #[test]
