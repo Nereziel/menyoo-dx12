@@ -309,7 +309,7 @@ pub struct TextPrompt {
     pub buffer: String,
 }
 
-const CASH_AMOUNTS: [i64; 6] = [100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+const CASH_AMOUNTS: [i64; 6] = [100, 1_000, 10_000, 100_000, 1_000_000];
 
 /// Action identifier executed when the user presses Select / Left / Right.
 #[derive(Clone, Copy, Debug)]
