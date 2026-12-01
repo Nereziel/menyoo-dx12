@@ -587,6 +587,35 @@ struct PendingPropLocate {
     retries_left: u32,
 }
 
+// A scene entry owns its metadata until the corresponding object is located.
+const MAX_SCENE_ENTITIES: usize = 128;
+const SCENE_LOCATE_TIMEOUT: Duration = Duration::from_secs(8);
+
+struct ScenePropPending {
+    saved: trainer::SavedSpoonerEntity,
+    pre_existing: Vec<u64>,
+    started: Instant,
+    candidate: Option<EntityIdentity>,
+}
+
+#[derive(Default)]
+struct SceneLoadState {
+    epoch: u64,
+    base: u64,
+    queue: VecDeque<trainer::SavedSpoonerEntity>,
+    pending: Option<ScenePropPending>,
+    complete: usize,
+    partial: usize,
+    failed: usize,
+    skipped: usize,
+    total: usize,
+    uncertain: bool,
+}
+
+static SCENE_LOAD: std::sync::LazyLock<Mutex<SceneLoadState>> =
+    std::sync::LazyLock::new(|| Mutex::new(SceneLoadState::default()));
+static SCENE_LOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 struct ActiveHook {
     callsite: usize,
     orig_rel32: i32,
@@ -1690,6 +1719,7 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
+    cancel_scene_load();
     clear_physique_state();
     set_lod_scale(1.0);
     *CARRIED_PED.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2358,6 +2388,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if crate::native_fitness::skin_busy() {
         return Err("Model streaming or swap pending; resume gameplay before disabling the hook.");
     }
+    if scene_load_busy() {
+        return Err("Spooner scene loading; resume gameplay until the pending request finishes.");
+    }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ch) = cam_guard.as_mut() {
@@ -2564,6 +2597,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed);
     let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
     let pending_waypoint = HAS_PENDING_WAYPOINT.load(Ordering::Acquire);
+    let need_scene = scene_load_busy() && tick % 4 == 0;
 
     // Do not remove any commands until a usable hook snapshot has been acquired.
     let commands_pending = CMD_QUEUE.has_pending();
@@ -2668,6 +2702,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !pending_weps
         && !pending_text
         && !pending_waypoint
+        && !need_scene
     {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
@@ -2771,6 +2806,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
     if need_prop_locate {
         step_pending_prop_locate(base, &rvas);
+    }
+    if need_scene {
+        step_scene_load(base, &rvas, native_epoch);
     }
     if need_ped_retry {
         step_pending_ped_spawn(base, &rvas);
@@ -4773,22 +4811,13 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             scale,
             collision,
         } => {
-            let _ = (right, forward, up);
-            spawn_placed_prop_ex(
-                base,
-                rvas,
-                hash64,
-                pos,
-                !frozen,
-                invincible,
-                attach_target,
-                attach_bone,
-                attach_offset,
-                attach_rot,
-                alpha,
-                scale,
-                collision,
-            );
+            let saved = trainer::SavedSpoonerEntity {
+                kind: 0, hash64, pos, right, forward, up, frozen, invincible,
+                attach_target, attach_bone, attach_offset, attach_rot, alpha, scale, collision,
+            };
+            if let Err(reason) = begin_scene_load(base, rvas, vec![saved]) {
+                report_trainer_notice("Object Spooner", reason, false);
+            }
         }
         MainThreadCmd::RefreshCashBalancesQuiet => {
             refresh_cash_balances(base, rvas);
@@ -6525,12 +6554,12 @@ fn start_prop_spawn(
     {
         return;
     }
-    // Release any previous pending prop streaming handle before issuing a new request.
-    if let Ok(mut p) = PENDING_PROP_SPAWN.try_lock()
-        && let Some(mut old) = p.take()
+    // Never replace an accepted streaming/locate request with another prop.
+    if scene_load_busy() || HAS_PENDING_PROP.load(Ordering::Acquire)
+        || HAS_PENDING_PROP_LOCATE.load(Ordering::Acquire)
     {
-        release_str_request(base, rvas, &mut old.token);
-        HAS_PENDING_PROP.store(false, Ordering::Relaxed);
+        report_trainer_notice("Object Spooner", "A prop or scene request is already pending.", false);
+        return;
     }
 
     let model_id = resolve_model_id_any(base, rvas, hash64);
@@ -10112,65 +10141,329 @@ fn apply_photobooth_stage(
     }
 }
 
-fn spawn_placed_prop(
-    base: u64,
-    rvas: &RvaTable,
-    hash64: u64,
-    spawn_pos: [f32; 3],
-    dynamic: bool,
-    invincible: bool,
-) -> bool {
-    if hash64 == 0 || rvas.fn_object_params_init == 0 || rvas.fn_create_object_direct == 0 {
-        return false;
+pub fn scene_load_busy() -> bool {
+    SCENE_LOAD_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn scene_load_status() -> String {
+    let Ok(s) = SCENE_LOAD.try_lock() else { return "Loading".into(); };
+    if s.total == 0 { return "No scene requested".into(); }
+    let done = s.complete + s.partial + s.failed + s.skipped;
+    format!("{done}/{} | {} placed, {} partial, {} failed, {} skipped{}",
+        s.total, s.complete, s.partial, s.failed, s.skipped,
+        if s.uncertain { " | unresolved request" } else { "" })
+}
+
+pub fn request_spooner_scene(scene: trainer::SavedSpoonerScene) -> Result<(), &'static str> {
+    let hook = HOOK_STATE.try_lock().map_err(|_| "Main-thread hook busy.")?;
+    let hook = hook.as_ref().filter(|_| is_installed()).ok_or("Main-thread hook unavailable.")?;
+    begin_scene_load(hook.base, &hook.rvas, scene.entities)
+}
+
+fn normalize_scene_basis(v: [f32; 3]) -> Option<[f32; 3]> {
+    if !v.iter().all(|n| n.is_finite()) { return None; }
+    let norm = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt();
+    if !(0.001..=10.0).contains(&norm) { return None; }
+    Some(v.map(|n| n / norm))
+}
+
+fn scene_basis(saved: &trainer::SavedSpoonerEntity) -> Option<[[f32; 3]; 3]> {
+    let r = normalize_scene_basis(saved.right)?;
+    let f = normalize_scene_basis(saved.forward)?;
+    let u = normalize_scene_basis(saved.up)?;
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+    let cross = [r[1]*f[2]-r[2]*f[1], r[2]*f[0]-r[0]*f[2], r[0]*f[1]-r[1]*f[0]];
+    if dot(r,f).abs() > 0.1 || dot(r,u).abs() > 0.1 || dot(f,u).abs() > 0.1
+        || dot(cross,u) < 0.9 { return None; }
+    Some([r,f,u])
+}
+
+fn valid_scene_prop(saved: &trainer::SavedSpoonerEntity) -> bool {
+    saved.kind == 0 && saved.hash64 != 0 && saved.hash64 != u64::MAX
+        && saved.pos.iter().all(|v| v.is_finite() && v.abs() < 80_000.0)
+        && saved.scale.is_finite() && scene_basis(saved).is_some()
+}
+
+fn begin_scene_load(base: u64, rvas: &RvaTable, entities: Vec<trainer::SavedSpoonerEntity>)
+    -> Result<(), &'static str>
+{
+    if !is_installed() || !trainer::known_waypoint_build(base) {
+        return Err("Scene loader requires the supported title and main-thread hook.");
     }
-    let model_id = resolve_model_id_any(base, rvas, hash64);
+    if entities.is_empty() || entities.len() > MAX_SCENE_ENTITIES {
+        return Err("Scene must contain 1..128 saved entities.");
+    }
+    if [rvas.object_pool, rvas.pool_storage, rvas.pool_elem_size, rvas.pool_max_count,
+        rvas.pool_flags, rvas.ped_pos_packed, rvas.ped_entity_id, rvas.entity_type,
+        rvas.ped_right_vec, rvas.ped_forward_vec, rvas.ped_up_vec].contains(&0)
+        || [rvas.fn_get_model_id_from_hash64, rvas.fn_object_params_init, rvas.fn_create_object_direct]
+            .iter().any(|&rva| crate::native_fitness::checked_internal_rva(base,rva).is_none())
+    {
+        return Err("Required scene spawn/pool/transform RVAs unavailable.");
+    }
+    let mut s = SCENE_LOAD.try_lock().map_err(|_| "Scene loader busy.")?;
+    if scene_load_busy() { return Err("A scene load is already pending."); }
+    if s.uncertain {
+        return Err("Previous object request unresolved; restart game before another scene load.");
+    }
+    let total = entities.len();
+    let queue: VecDeque<_> = entities.into_iter().filter(valid_scene_prop).collect();
+    if queue.is_empty() { return Err("Scene contains no valid supported props; vehicles/peds are not restored."); }
+    let skipped = total - queue.len();
+    *s = SceneLoadState {
+        base, epoch: crate::native_fitness::configuration_epoch(), queue,
+        skipped, total, ..SceneLoadState::default()
+    };
+    SCENE_LOAD_ACTIVE.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn cancel_scene_load() {
+    let mut s = SCENE_LOAD.lock().unwrap_or_else(|e| e.into_inner());
+    if !scene_load_busy() { return; }
+    if s.pending.take().is_some() {
+        s.failed += 1;
+        s.uncertain = true;
+    }
+    s.skipped += s.queue.len();
+    s.queue.clear();
+    SCENE_LOAD_ACTIVE.store(false, Ordering::Release);
+}
+
+// Snapshot every occupied object slot before creating the next scene prop.
+// A failed/partial pool scan is not an empty pool and must not be used.
+fn scene_object_snapshot(base: u64, rvas: &RvaTable) -> Option<Vec<u64>> {
+    let mut reader = trainer::FastSafeReader::new();
+    let pool = reader.read::<u64>((base + rvas.object_pool) as usize)?;
+    if pool <= 0x10000 { return None; }
+    let storage = reader.read::<u64>((pool + rvas.pool_storage) as usize)?;
+    let size = reader.read::<u32>((pool + rvas.pool_elem_size) as usize)?;
+    let count = reader.read::<u32>((pool + rvas.pool_max_count) as usize)?;
+    let flags = reader.read::<u64>((pool + rvas.pool_flags) as usize)?;
+    let mask = reader.read::<u32>((pool + 0x30) as usize)?;
+    if storage <= 0x10000 || flags <= 0x10000 || !(64..=8192).contains(&size)
+        || !(1..=32768).contains(&count) { return None; }
+    let mut out = Vec::new();
+    for i in 0..u64::from(count) {
+        let flag = reader.read::<u32>((flags+i*4) as usize)?;
+        if if mask != 0 { flag & mask == mask } else { flag != 0 } {
+            out.push(storage + i*u64::from(size));
+        }
+    }
+    Some(out)
+}
+
+fn issue_scene_prop(base: u64, rvas: &RvaTable, saved: &trainer::SavedSpoonerEntity)
+    -> Result<(), &'static str>
+{
+    let basis = scene_basis(saved).ok_or("Invalid saved basis.")?;
+    let init_addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_object_params_init)
+        .ok_or("Object params RVA unavailable.")?;
+    let create_addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_create_object_direct)
+        .ok_or("Object creation RVA unavailable.")?;
+    if crate::native_fitness::checked_internal_rva(base,rvas.fn_get_model_id_from_hash64).is_none() {
+        return Err("Model resolution RVA unavailable.");
+    }
+    let model_id = resolve_model_id_any(base, rvas, saved.hash64);
+    if model_id & 0x3F_FFFF == 0x3F_FFFF { return Err("Saved model unavailable."); }
     let mut params = trainer::ObjectCreationParams::default();
-    let init_params: extern "system" fn(*mut trainer::ObjectCreationParams, u64, u32) -> *mut u8 =
-        unsafe { std::mem::transmute((base + rvas.fn_object_params_init) as usize) };
-    let _ = init_params(&mut params, hash64, 5);
-    let one_b = 1.0f32.to_le_bytes();
-    params.raw[0x00..0x30].fill(0);
-    params.raw[0x00..0x04].copy_from_slice(&one_b);
-    params.raw[0x14..0x18].copy_from_slice(&one_b);
-    params.raw[0x28..0x2c].copy_from_slice(&one_b);
-    params.raw[0x30..0x34].copy_from_slice(&spawn_pos[0].to_le_bytes());
-    params.raw[0x34..0x38].copy_from_slice(&spawn_pos[1].to_le_bytes());
-    params.raw[0x38..0x3c].copy_from_slice(&spawn_pos[2].to_le_bytes());
-    params.raw[0x40] = 2;
-    if (model_id & 0x3F_FFFF) != 0x3F_FFFF {
-        params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
+    let init: extern "system" fn(*mut trainer::ObjectCreationParams,u64,u32)->*mut u8 =
+        unsafe { std::mem::transmute(init_addr) };
+    let _ = init(&mut params, saved.hash64, 5);
+    params.raw[..0x40].fill(0);
+    for (row, axis) in basis.into_iter().chain(std::iter::once(saved.pos)).enumerate() {
+        for (col, value) in axis.into_iter().enumerate() {
+            let at = row*16 + col*4;
+            params.raw[at..at+4].copy_from_slice(&value.to_le_bytes());
+        }
     }
-    // Keep owning `scrThreadId` at `+0x6c..+0x70` zeroed (`0` = non-script world object).
+    params.raw[0x40] = 2;
+    params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
     params.raw[0x6c..0x70].fill(0);
     params.raw[0x91] |= 1;
-    let mut b92 = params.raw[0x92] & 0xf6;
-    if dynamic {
-        b92 |= 1;
+    params.raw[0x92] = (params.raw[0x92] & 0xf6) | u8::from(!saved.frozen);
+    let z = [0u64;4];
+    let create: extern "system" fn(*mut trainer::ObjectCreationParams,*const [u64;4],
+        *const [u64;4],*const [u64;4],*const [u64;4])->i32 = unsafe { std::mem::transmute(create_addr) };
+    let req = create(&mut params,&z,&z,&z,&z);
+    DIAG_LAST_PROP_REQ.store(req as u32, Ordering::Relaxed);
+    if req == -1 { Err("Engine rejected saved prop.") } else { Ok(()) }
+}
+
+fn scene_candidate(base: u64, rvas: &RvaTable, job: &ScenePropPending, tracked: &[SpoonerEntity])
+    -> Option<EntityIdentity>
+{
+    let current = scene_object_snapshot(base,rvas)?;
+    let mut matches = current.into_iter().filter_map(|ptr| {
+        if job.pre_existing.binary_search(&ptr).is_ok() || tracked.iter().any(|e| e.ptr == ptr) {
+            return None;
+        }
+        let info = trainer::safe_read::<u64>((ptr+0x20) as usize).filter(|&p|p>0x10000)?;
+        if trainer::safe_read::<u64>((info+0x60) as usize)? != job.saved.hash64 { return None; }
+        let pos = trainer::unpack_sector_pos(trainer::safe_read::<[u32;4]>((ptr+rvas.ped_pos_packed) as usize)?);
+        if !pos.iter().all(|v| v.is_finite()) { return None; }
+        let dist2: f32 = pos.iter().zip(job.saved.pos).map(|(a,b)|(*a-b).powi(2)).sum();
+        if dist2 > 4.0 { return None; }
+        EntityIdentity::capture(base,rvas,ptr).filter(|id| id.kind == 4)
+    });
+    let candidate = matches.next()?;
+    // Never guess between two same-model candidates.
+    if matches.next().is_some() { None } else { Some(candidate) }
+}
+
+fn restore_scene_prop(base: u64, rvas: &RvaTable, id: EntityIdentity,
+    saved: &trainer::SavedSpoonerEntity) -> Option<(SpoonerEntity,bool)>
+{
+    if !id.is_live(base,rvas) { return None; }
+    let basis = scene_basis(saved)?;
+    let sc = saved.scale.clamp(0.35,3.0);
+    let mut partial = saved.attach_target != 0 || !saved.collision || sc != saved.scale;
+    let mut applied_scale = 1.0;
+    let mat = trainer::Mat34V {
+        right: [basis[0][0]*sc,basis[0][1]*sc,basis[0][2]*sc,0.0],
+        forward: [basis[1][0]*sc,basis[1][1]*sc,basis[1][2]*sc,0.0],
+        up: [basis[2][0]*sc,basis[2][1]*sc,basis[2][2]*sc,0.0],
+        pos_packed: trainer::pack_sector_pos(saved.pos),
+    };
+    if let Some(address) = trainer::safe_read::<u64>((id.vtable+0x170) as usize)
+        .and_then(|addr|addr.checked_sub(base))
+        .and_then(|rva|crate::native_fitness::checked_internal_rva(base,rva))
+    {
+        let set: extern "system" fn(u64,*const trainer::Mat34V,u8,u8,u8) =
+            unsafe { std::mem::transmute(address) };
+        set(id.ptr,&mat,1,1,1);
+        applied_scale = sc;
+    } else {
+        partial = true;
     }
-    params.raw[0x92] = b92;
-    let z = [0u64; 4];
-    let create_direct: extern "system" fn(
-        *mut trainer::ObjectCreationParams,
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
-    ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
-    let pre_existing =
-        trainer::collect_objects_in_pool_by_hash(base, rvas, spawn_pos, 8.5, hash64);
-    let req_id = create_direct(&mut params, &z, &z, &z, &z);
-    if req_id != -1 {
-        return try_attach_spawned_prop(
-            base,
-            rvas,
-            hash64,
-            spawn_pos,
-            dynamic,
-            invincible,
-            &pre_existing,
-        );
+    // Read back transform before counting a completely placed prop.
+    let actual = [rvas.ped_right_vec,rvas.ped_forward_vec,rvas.ped_up_vec]
+        .map(|off|trainer::safe_read::<[f32;3]>((id.ptr+off) as usize));
+    for (i,axis) in actual.into_iter().enumerate() {
+        if !axis.is_some_and(|v|v.iter().zip(basis[i]).all(|(a,b)|a.is_finite() && (*a-b*sc).abs()<0.08)) {
+            partial = true;
+        }
     }
-    false
+    let position_ok = trainer::safe_read::<[u32;4]>((id.ptr+rvas.ped_pos_packed) as usize)
+        .map(trainer::unpack_sector_pos).is_some_and(|pos|pos.iter().zip(saved.pos)
+            .all(|(a,b)|a.is_finite() && (*a-b).abs()<0.25));
+    if !position_ok { partial = true; }
+    let mut frozen = false;
+    if saved.frozen {
+        if let Some(addr) = crate::native_fitness::checked_internal_rva(base,rvas.fn_phys_freeze) {
+            let freeze: extern "system" fn(u64) = unsafe { std::mem::transmute(addr) };
+            freeze(id.ptr);
+            frozen = true;
+        } else { partial = true; }
+    }
+    let mut invincible = false;
+    if saved.invincible {
+        let check = |rva|crate::native_fitness::checked_internal_rva(base,rva).is_some();
+        if [rvas.fn_set_damage_proof_comp_flag,rvas.fn_get_damage_proof_comp,rvas.fn_get_or_create_damage_proof_comp]
+            .into_iter().all(check)
+        {
+            invincible = call_damage_proof(base,rvas,id.ptr,true) > 0x10000;
+        } else if let Some(addr) = crate::native_fitness::checked_internal_rva(base,rvas.fn_set_entity_damage_proof) {
+            let set: extern "system" fn(u64,u32,u8) = unsafe { std::mem::transmute(addr) };
+            for flag in GOD_PROOF_FLAGS { set(id.ptr,flag,1); }
+            invincible = true;
+        }
+        if !invincible { partial = true; }
+    }
+    let mut alpha = 255;
+    if saved.alpha != 255 {
+        if let Some(addr) = crate::native_fitness::checked_internal_rva(base,rvas.fn_set_entity_alpha) {
+            let set: extern "system" fn(u64,u32,u8) = unsafe { std::mem::transmute(addr) };
+            set(id.ptr,u32::from(saved.alpha),0);
+            alpha = saved.alpha;
+        } else { partial = true; }
+    }
+    if !id.is_live(base,rvas) { return None; }
+    Some((SpoonerEntity {
+        kind:0, ptr:id.ptr, identity:Some(id), hash64:saved.hash64, frozen, invincible,
+        attached:false, attach_target:0, attach_bone:0, attach_offset:[0.0,2.2,0.6],
+        attach_rot:[0.0;3], alpha, scale:applied_scale, collision:true,
+    },partial))
+}
+
+fn finish_scene_load(s: &SceneLoadState) {
+    SCENE_LOAD_ACTIVE.store(false,Ordering::Release);
+    let clean = s.partial == 0 && s.failed == 0 && s.skipped == 0;
+    tracing::info!(placed=s.complete,partial=s.partial,failed=s.failed,skipped=s.skipped,
+        uncertain=s.uncertain,"Spooner scene result");
+    report_trainer_notice("Object Spooner", if clean {
+        "Scene props placed; see Scene Load status."
+    } else {
+        "Scene finished with incomplete entries; see Scene Load status."
+    }, clean);
+}
+
+fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
+    if !scene_load_busy() { return; }
+    let Ok(mut s) = SCENE_LOAD.try_lock() else { return; };
+    if !scene_load_busy() { return; }
+    if s.base != base || s.epoch != epoch || epoch != crate::native_fitness::configuration_epoch() || !is_installed() {
+        if s.pending.take().is_some() { s.failed += 1; s.uncertain = true; }
+        s.skipped += s.queue.len();
+        s.queue.clear();
+        finish_scene_load(&s);
+        return;
+    }
+    // Do not race an ordinary prop job already accepted by the engine.
+    if HAS_PENDING_PROP.load(Ordering::Acquire) || HAS_PENDING_PROP_LOCATE.load(Ordering::Acquire) { return; }
+    if let Some(mut job) = s.pending.take() {
+        if job.started.elapsed() >= SCENE_LOCATE_TIMEOUT {
+            s.failed += 1;
+            s.uncertain = true;
+            s.skipped += s.queue.len();
+            s.queue.clear();
+            finish_scene_load(&s);
+            return;
+        }
+        let Ok(mut tracked) = SPOONER_STATE.try_lock() else { s.pending = Some(job); return; };
+        let candidate = scene_candidate(base,rvas,&job,&tracked.entities);
+        // Require the same unique pool identity in two consecutive polls.
+        if candidate.is_some() && candidate == job.candidate {
+            let id = candidate.unwrap();
+            if let Some((entity,partial)) = restore_scene_prop(base,rvas,id,&job.saved) {
+                tracked.entities.push(entity);
+                tracked.selected = tracked.entities.len()-1;
+                sync_spooner_hud_locked(&mut tracked,base,rvas);
+                PROP_SPAWN_SUCCESSES.fetch_add(1,Ordering::Relaxed);
+                if partial { s.partial += 1; } else { s.complete += 1; }
+            } else {
+                s.failed += 1;
+                s.uncertain = true;
+                s.skipped += s.queue.len();
+                s.queue.clear();
+            }
+        } else {
+            job.candidate = candidate;
+            s.pending = Some(job);
+            return;
+        }
+    } else if let Some(saved) = s.queue.pop_front() {
+        let Some(mut pre_existing) = scene_object_snapshot(base,rvas) else {
+            // No object was submitted; fail rather than adopting a world prop.
+            s.failed += 1;
+            s.skipped += s.queue.len();
+            s.queue.clear();
+            finish_scene_load(&s);
+            return;
+        };
+        pre_existing.sort_unstable();
+        match issue_scene_prop(base,rvas,&saved) {
+            Ok(()) => {
+                s.pending = Some(ScenePropPending { saved,pre_existing,started:Instant::now(),candidate:None });
+                return;
+            }
+            Err(reason) => {
+                s.failed += 1;
+                tracing::warn!(reason,hash=saved.hash64,"Saved prop creation rejected");
+            }
+        }
+    }
+    if s.queue.is_empty() && s.pending.is_none() { finish_scene_load(&s); }
 }
 
 // ---------------------------------------------------------------------------
@@ -13563,60 +13856,6 @@ fn spooner_start_ped_task_seq(seq: u8) {
         cur & !LOOP_EX_SPOONER_TASK_SEQ
     };
     LOOP_MASK_EX.store(next, Ordering::Release);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_placed_prop_ex(
-    base: u64,
-    rvas: &RvaTable,
-    hash64: u64,
-    spawn_pos: [f32; 3],
-    dynamic: bool,
-    invincible: bool,
-    attach_target: u32,
-    attach_bone: u8,
-    attach_offset: [f32; 3],
-    attach_rot: [f32; 3],
-    alpha: u8,
-    scale: f32,
-    collision: bool,
-) {
-    if !spawn_placed_prop(base, rvas, hash64, spawn_pos, dynamic, invincible) {
-        tracing::warn!(hash64, "Placed prop not yet resolved; refusing to alter the previous Spooner selection");
-        return;
-    }
-    // Apply saved Menya-Car 6-DOF attachment, bone, alpha & scale onto the freshly spawned Spooner entity!
-    if let Ok(mut s) = SPOONER_STATE.try_lock() {
-        let sel = s.selected;
-        if let Some(ent) = s.entities.get_mut(sel) {
-            ent.attach_target = attach_target;
-            ent.attach_bone = attach_bone;
-            ent.attach_offset = attach_offset;
-            ent.attach_rot = attach_rot;
-            ent.attached = attach_target != 0;
-            ent.alpha = alpha;
-            ent.scale = scale.clamp(0.25, 4.0);
-            if !ent.is_live(base, rvas) {
-                return;
-            }
-            // Preserve scene data compatibility, but never claim collision was changed.
-            if !collision {
-                tracing::warn!("Saved prop collision override unavailable");
-            }
-            let ptr = ent.ptr;
-            if attach_target != 0 {
-                let cur = LOOP_MASK.load(Ordering::Relaxed);
-                LOOP_MASK.store(cur | LOOP_SPOONER_ATTACH, Ordering::Release);
-            }
-            drop(s);
-            if alpha < 250 {
-                apply_entity_alpha_value(base, rvas, ptr, alpha);
-            }
-            if (scale - 1.0).abs() > 0.02 {
-                apply_entity_basis_scale(ptr, rvas, scale);
-            }
-        }
-    }
 }
 
 /// Runs all active Schema v11.0 extended continuous loops cleanly on the main simulation thread!

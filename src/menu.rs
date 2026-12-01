@@ -806,6 +806,7 @@ fn gate_schema13_item(item: &mut MenuItem, rvas: &trainer::RvaTable) {
             ].into_iter().any(|rva| rva != 0)),
         Action::AdjustVehDensity | Action::ToggleDisableAllTraffic | Action::ToggleDecreaseVehs =>
             rvas.loaded && (native_population || rvas.veh_density_mult_1 != 0 || rvas.veh_density_mult_2 != 0),
+        Action::LoadSpoonerScene(_) => !hook::scene_load_busy() && hook::is_installed(),
         Action::AdjustBodyFat | Action::AdjustBodyMuscle | Action::AdjustBodyPhysiqueScale
         | Action::ToggleLockPhysique | Action::ApplyPhysiqueQuickPreset(_)
         | Action::CycleNativeBodyPreset | Action::ApplyNativeBodyPreset | Action::ResetBodyPhysique
@@ -1972,6 +1973,10 @@ impl MenyooState {
         }
         if crate::native_fitness::skin_busy() {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Model streaming or swap pending; resume gameplay.", Duration::from_secs(4), false);
+            return;
+        }
+        if hook::scene_load_busy() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Spooner scene loading; resume gameplay.", Duration::from_secs(4), false);
             return;
         }
         self.cfg = MenyooConfig::load(&self.stuff_dir);
@@ -5069,6 +5074,8 @@ impl MenyooState {
 
             SubmenuId::SpoonerScenes => {
                 items.push(MenuItem::option("Save Current Spooner Scene...", Action::OpenTextPrompt(TextPromptKind::SaveSpoonerScene), "Saves all tracked props/vehicles/peds to menyooStuff/Spooner/<name>.json", true));
+                items.push(MenuItem::tag("Scene Load", hook::scene_load_status(),
+                    "Placed/partial/failed/skipped counts. Prop-only restoration; attachments and collision overrides are not restored.", true));
                 items.push(MenuItem::sep(&format!("---Saved Scenes ({})---", self.spooner_scenes.len())));
                 if self.spooner_scenes.is_empty() {
                     items.push(MenuItem::tag("No Saved Scenes Yet", "Empty".into(), "Spawn or grab props then choose 'Save Current Spooner Scene...' above!", true));
@@ -5077,8 +5084,8 @@ impl MenyooState {
                         items.push(MenuItem::option(
                             name,
                             Action::LoadSpoonerScene(idx),
-                            "Streams & rebuilds every entity in this saved Spooner map!",
-                            true,
+                            "Queue valid saved props one at a time; vehicles/peds are skipped.",
+                            !hook::scene_load_busy() && hook::is_installed(),
                         ));
                     }
                 }
@@ -6990,47 +6997,16 @@ impl MenyooState {
                 self.sync_hook_loops();
             }
             Action::LoadSpoonerScene(idx) => {
-                if let Some(name) = self.spooner_scenes.get(idx).cloned()
-                    && let Some(scene) = trainer::load_spooner_scene(&self.stuff_dir, &name)
-                {
-                    let n = scene.entities.len();
-                    for ent in scene.entities {
-                        match ent.kind {
-                            1 => {
-                                let _ = hook::enqueue(MainThreadCmd::SpawnVehicleHash64 {
-                                    hash64: ent.hash64,
-                                    keep_prev: true,
-                                    warp_inside: false,
-                                });
-                            }
-                            2 => {
-                                let _ = hook::enqueue(MainThreadCmd::SpawnPed {
-                                    hash64: ent.hash64,
-                                    bodyguard: ent.invincible,
-                                    add_to_spooner: true,
-                                });
-                            }
-                            _ => {
-                                let _ = hook::enqueue(MainThreadCmd::SpoonerSpawnPlacedProp {
-                                    hash64: ent.hash64,
-                                    pos: ent.pos,
-                                    right: ent.right,
-                                    forward: ent.forward,
-                                    up: ent.up,
-                                    frozen: ent.frozen,
-                                    invincible: ent.invincible,
-                                    attach_target: ent.attach_target,
-                                    attach_bone: ent.attach_bone,
-                                    attach_offset: ent.attach_offset,
-                                    attach_rot: ent.attach_rot,
-                                    alpha: ent.alpha,
-                                    scale: ent.scale,
-                                    collision: ent.collision,
-                                });
-                            }
-                        }
+                if let Some(name) = self.spooner_scenes.get(idx).cloned() {
+                    let result = trainer::load_spooner_scene(&self.stuff_dir,&name)
+                        .ok_or("Saved scene could not be read.")
+                        .and_then(hook::request_spooner_scene);
+                    match result {
+                        Ok(()) => self.push_toast("Object Spooner", "Scene Queued",
+                            "Loading props sequentially; see Scene Load status.", Duration::from_secs(4), false),
+                        Err(reason) => self.push_toast("Object Spooner", "Scene Unavailable",
+                            reason, Duration::from_secs(5), false),
                     }
-                    self.push_toast("Object Spooner", "Scene Loaded", &format!("Spawning {n} entities from \"{}\"", scene.name), Duration::from_secs(4), true);
                 }
             }
             Action::ToggleMoonGravity => {
