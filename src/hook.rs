@@ -181,6 +181,8 @@ pub enum MainThreadCmd {
     CycleWeather,
     ForceWeather { prev: i32, next: i32, interp: f32, lock: bool },
     SpawnVehicleHash64 { hash64: u64, keep_prev: bool, warp_inside: bool },
+    SpawnSavedVehicle { build: SavedVehicleBuild, keep_prev: bool, warp_inside: bool },
+    ReleaseSavedVehicleEffects,
     SetClockTime { hour: i32, minute: i32, second: i32 },
     SetClockPaused(bool),
     SetClockMsPerMinute(u32),
@@ -645,6 +647,50 @@ unsafe impl Send for ActiveCamHook {}
 const VEH_MODEL_STREAM_TIMEOUT: Duration = Duration::from_secs(20);
 const VEH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Immutable, allocation-free payload carried by the same streaming and
+/// callback request as the model. Never enqueue generic tuning commands for it.
+#[derive(Clone, Copy, Debug)]
+pub struct SavedVehicleBuild {
+    pub hash64: u64,
+    pub primary_rgb: [u8; 3],
+    pub secondary_rgb: [u8; 3],
+    pub mod_kit: u32,
+    pub dirt_level: f32,
+    pub invincible: bool,
+    pub power_mult: f32,
+    pub neon_channels: u8,
+    pub extras_mask: u32,
+    pub gloss: f32,
+    pub livery: u8,
+    pub fuel_rate: f32,
+}
+
+impl SavedVehicleBuild {
+    pub fn from_preset(v: &trainer::SavedCustomVehicle) -> Option<Self> {
+        let build = Self {
+            hash64: v.hash64, primary_rgb: v.primary_rgb, secondary_rgb: v.secondary_rgb,
+            mod_kit: v.mod_kit, dirt_level: v.dirt_level, invincible: v.invincible,
+            power_mult: v.power_mult, neon_channels: v.neon_channels, extras_mask: v.extras_mask,
+            gloss: v.gloss, livery: v.livery, fuel_rate: v.fuel_rate,
+        };
+        build.valid().then_some(build)
+    }
+
+    fn valid(self) -> bool {
+        self.hash64 != 0 && self.hash64 != u64::MAX
+            && self.mod_kit <= 32 && self.livery <= 31
+            && self.neon_channels & !0x0f == 0 && self.extras_mask & !0x3fff == 0
+            && (0.0..=1.0).contains(&self.dirt_level)
+            && (0.0..=1.0).contains(&self.gloss)
+            && (0.5..=10.0).contains(&self.power_mult)
+            && (0.0..=5.0).contains(&self.fuel_rate)
+    }
+
+    fn has_runtime_effects(self) -> bool {
+        self.invincible || self.power_mult > 1.05 || self.fuel_rate != 1.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct VehicleSpawnRequest {
     owner: EntityIdentity,
@@ -653,6 +699,7 @@ struct VehicleSpawnRequest {
     keep_prev: bool,
     warp_inside: bool,
     escort: Option<(u64, u32)>,
+    saved: Option<SavedVehicleBuild>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2415,6 +2462,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if actor_spawn_busy() {
         return Err("Vehicle/NPC spawn pending; resume gameplay before disabling the hook.");
     }
+    if saved_vehicle_effects_active() {
+        return Err("Release Saved Vehicle Effects before disabling the hook.");
+    }
     if protection_teardown_pending() {
         return Err("Turn off God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.");
     }
@@ -2704,7 +2754,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_local_freeze = local_freeze_requested(loops) || LOCAL_FREEZE_TRACKED.load(Ordering::Acquire);
 
     let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip || need_visibility || need_local_freeze
-        || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
+        || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed) || saved_vehicle_effects_active();
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
     let need_fuel_rate = FUEL_RATE_DIRTY.load(Ordering::Acquire)
@@ -2852,6 +2902,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         step_ped_spawn_queue(base, &rvas);
     }
 
+    if saved_vehicle_effects_active() { step_saved_vehicle_scope(base, &rvas); }
+
     // 3. Per-tick `CPlayerInfo + 0x14` reset flags (Explosive Ammo / Fire Ammo / Explosive Melee / Super Jump).
     let mut reset_bits = 0u8;
     if (loops & LOOP_EXPLOSIVE_AMMO) != 0 {
@@ -2887,7 +2939,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if (loops & LOOP_VEH_FLY) != 0 {
             step_veh_fly(base, &rvas);
         }
-        if (loops & LOOP_VEH_POWER) != 0 {
+        if (loops & LOOP_VEH_POWER) != 0 || saved_vehicle_effects_active() {
             step_veh_power_boost(base, &rvas);
         }
         if (loops & LOOP_VEH_WEAPONS) != 0 {
@@ -3196,6 +3248,7 @@ static PROTECTION_DIRTY: AtomicBool = AtomicBool::new(false);
 fn protection_requested(loops: u64) -> bool {
     loops & (PROTECTION_LOOP_MASK | LOOP_SEATBELT) != 0
         || PLAYER_INDIVIDUAL_PROOFS.load(Ordering::Acquire) != 0
+        || saved_vehicle_effects_active()
 }
 
 pub fn protection_teardown_pending() -> bool {
@@ -3430,10 +3483,12 @@ fn step_owned_protection(base: u64, rvas: &RvaTable, loops: u64, epoch: u64) {
         active_or_last_vehicle(base, rvas)
             .and_then(|ptr| EntityIdentity::capture(base, rvas, ptr))
             .filter(|id| id.kind == 2).map(|id| TrackedActor { base, epoch, identity: id })
-    } else { None };
+    } else {
+        saved_runtime().filter(|s| s.invincible && s.actor.is_live(base, rvas)).map(|s| s.actor)
+    };
     let god = loops & LOOP_PLAYER_GOD != 0;
     let player_mask = PLAYER_INDIVIDUAL_PROOFS.load(Ordering::Acquire) | if god { GOD_PROOF_MASK } else { 0 };
-    let vehicle_mask = if loops & LOOP_VEH_GOD != 0 { GOD_PROOF_MASK } else { 0 };
+    let vehicle_mask = if vehicle.is_some() { GOD_PROOF_MASK } else { 0 };
     let want_ragdoll = loops & LOOP_NO_RAGDOLL != 0
         || (loops & LOOP_SEATBELT != 0 && read_current_vehicle(base, rvas).is_some());
     let p = update_proof_override(base, rvas, &mut state.player, player, player_mask, &DIAG_PED_PROOF_COMP);
@@ -4512,6 +4567,277 @@ fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64) {
     set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -1.5]);
 }
 
+// Result counts distinguish void native calls from actual readback.
+static SAVED_BUILD_STATUS: AtomicU32 = AtomicU32::new(0);
+static SAVED_BUILD_ISSUED: AtomicU32 = AtomicU32::new(0);
+static SAVED_BUILD_VERIFIED: AtomicU32 = AtomicU32::new(0);
+static SAVED_BUILD_SKIPPED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug)]
+struct SavedRuntimeScope {
+    actor: TrackedActor,
+    invincible: bool,
+    power: f32,
+    fuel: f32,
+}
+
+static SAVED_RUNTIME: Mutex<Option<SavedRuntimeScope>> = Mutex::new(None);
+static SAVED_RUNTIME_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn saved_vehicle_effects_active() -> bool {
+    SAVED_RUNTIME_ACTIVE.load(Ordering::Acquire)
+}
+
+fn saved_runtime() -> Option<SavedRuntimeScope> {
+    *SAVED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_saved_vehicle_effects() {
+    *SAVED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    SAVED_RUNTIME_ACTIVE.store(false, Ordering::Release);
+    PROTECTION_DIRTY.store(true, Ordering::Release);
+    FUEL_RATE_DIRTY.store(true, Ordering::Release);
+}
+
+fn manual_vehicle_effects_requested() -> bool {
+    LOOP_MASK.load(Ordering::Acquire) & (LOOP_VEH_GOD | LOOP_VEH_POWER) != 0
+        || FUEL_RATE_REQUEST_BITS.load(Ordering::Acquire) != 1.0f32.to_bits()
+}
+
+fn step_saved_vehicle_scope(base: u64, rvas: &RvaTable) {
+    if let Some(scope) = saved_runtime() {
+        if !scope.actor.is_live(base, rvas) || manual_vehicle_effects_requested() {
+            clear_saved_vehicle_effects();
+            report_trainer_notice("Saved Vehicle", "Scoped effects released after target loss or manual vehicle effect request.", false);
+        }
+    }
+}
+
+pub fn saved_vehicle_status() -> String {
+    match SAVED_BUILD_STATUS.load(Ordering::Acquire) {
+        1 => "Streaming / waiting for vehicle".into(),
+        2 => format!("{} verified, {} issued, {} skipped/failed{}",
+            SAVED_BUILD_VERIFIED.load(Ordering::Relaxed), SAVED_BUILD_ISSUED.load(Ordering::Relaxed),
+            SAVED_BUILD_SKIPPED.load(Ordering::Relaxed),
+            if saved_vehicle_effects_active() { "; scoped effects" } else { "" }),
+        3 => "Request failed or target lost".into(),
+        _ => "No saved build requested".into(),
+    }
+}
+
+/// Read-only save model lookup; never invent a model from the catalog.
+pub fn current_vehicle_model_for_save() -> Option<u64> {
+    let guard = HOOK_STATE.try_lock().ok()?;
+    let hook = guard.as_ref()?;
+    let id = EntityIdentity::capture(hook.base, &hook.rvas, read_current_vehicle(hook.base, &hook.rvas)?)
+        .filter(|id| id.kind == 2)?;
+    let info = trainer::safe_read::<u64>((id.ptr + 0x20) as usize).filter(|&p| p > 0x10000)?;
+    let hash = trainer::safe_read::<u64>((info + 0x60) as usize)?;
+    (hash != 0 && hash != u64::MAX && id.is_live(hook.base, &hook.rvas)
+        && read_current_vehicle(hook.base, &hook.rvas) == Some(id.ptr)).then_some(hash)
+}
+
+fn start_saved_vehicle(base: u64, rvas: &RvaTable, build: SavedVehicleBuild, keep_prev: bool, warp_inside: bool) {
+    if has_pending_spawn() {
+        report_trainer_notice("Saved Vehicle", "Another vehicle request is pending.", false);
+        return;
+    }
+    SAVED_BUILD_STATUS.store(3, Ordering::Release); // Fail closed until streaming is accepted.
+    if !build.valid() {
+        report_trainer_notice("Saved Vehicle", "Invalid saved model or tuning fields.", false);
+        return;
+    }
+    if saved_vehicle_effects_active() {
+        report_trainer_notice("Saved Vehicle", "Release the previous saved build's runtime effects first.", false);
+        return;
+    }
+    if build.has_runtime_effects() && manual_vehicle_effects_requested() {
+        report_trainer_notice("Saved Vehicle", "Reset manual vehicle God Mode, Power and Fuel Burn Rate before loading scoped effects.", false);
+        return;
+    }
+    start_vehicle_spawn_request(base, rvas, build.hash64, keep_prev, warp_inside, None, Some(build));
+}
+
+#[derive(Clone, Copy)]
+enum BuildFieldResult { Verified, Issued, Skipped }
+
+#[derive(Default)]
+struct BuildReport { verified: u32, issued: u32, skipped: u32 }
+
+impl BuildReport {
+    fn add(&mut self, result: BuildFieldResult) {
+        match result {
+            BuildFieldResult::Verified => self.verified += 1,
+            BuildFieldResult::Issued => self.issued += 1,
+            BuildFieldResult::Skipped => self.skipped += 1,
+        }
+    }
+}
+
+fn saved_extra_requested(mask: u32, id: u32) -> bool {
+    (1..=13).contains(&id) && mask & (1u32 << id) != 0
+}
+
+fn build_shader_rgb(base: u64, rvas: &RvaTable, actor: TrackedActor, rgb: [u8; 3], secondary: bool) -> BuildFieldResult {
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    if !actor.is_live(base, rvas) { return BuildFieldResult::Skipped; }
+    let off = if secondary { rvas.veh_shader_rgb2 } else { rvas.veh_shader_rgb };
+    if let (Some(get), Some(commit)) = (check(rvas.fn_get_veh_shader_effect), check(rvas.fn_commit_veh_color))
+        && rvas.entity_draw_handler != 0 && off != 0
+        && let Some(draw) = trainer::safe_read::<u64>((actor.identity.ptr + rvas.entity_draw_handler) as usize).filter(|&p| p > 0x10000)
+    {
+        let get: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(get) };
+        let commit: extern "system" fn(u64) = unsafe { std::mem::transmute(commit) };
+        let fx = get(draw);
+        let wanted = rgb.map(|v| f32::from(v) / 255.0);
+        if fx > 0x10000 && actor.is_live(base, rvas)
+            && trainer::safe_read::<u64>((actor.identity.ptr + rvas.entity_draw_handler) as usize) == Some(draw)
+            && get(draw) == fx && trainer::safe_write::<[f32; 3]>((fx + off) as usize, wanted)
+        {
+            commit(fx);
+            DIAG_VEH_FX_PTR.store(fx, Ordering::Relaxed);
+            if actor.is_live(base, rvas)
+                && trainer::safe_read::<u64>((actor.identity.ptr + rvas.entity_draw_handler) as usize) == Some(draw)
+                && get(draw) == fx && trainer::safe_read::<[f32; 3]>((fx + off) as usize) == Some(wanted)
+            { return BuildFieldResult::Verified; }
+            return BuildFieldResult::Skipped;
+        }
+    }
+    // A native primary setter is an optional fallback, not an implicit
+    // retarget to whatever car is currently occupied.
+    if !secondary && let Some(addr) = check(rvas.fn_veh_set_primary_rgb_native)
+        && let Some(h) = saved_vehicle_handle(base, rvas, actor)
+    {
+        let set: extern "system" fn(*const trainer::ScriptHandle, u32, u32, u32) = unsafe { std::mem::transmute(addr) };
+        set(&h, u32::from(rgb[0]), u32::from(rgb[1]), u32::from(rgb[2]));
+        return BuildFieldResult::Issued;
+    }
+    BuildFieldResult::Skipped
+}
+
+fn saved_vehicle_handle(base: u64, rvas: &RvaTable, actor: TrackedActor) -> Option<trainer::ScriptHandle> {
+    if !actor.is_live(base, rvas) || crate::native_fitness::checked_internal_rva(base, rvas.fn_get_script_handle_for_entity).is_none() {
+        return None;
+    }
+    let handle = get_entity_script_handle(base, rvas, actor.identity.ptr)?;
+    actor.is_live(base, rvas).then_some(handle)
+}
+
+fn build_mod_kit(base: u64, rvas: &RvaTable, actor: TrackedActor, kit: u32) -> BuildFieldResult {
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let (Some(get), Some(set), Some(apply)) = (check(rvas.fn_get_veh_variation_comp),
+        check(rvas.fn_veh_set_mod_kit), check(rvas.fn_veh_apply_variation)) else { return BuildFieldResult::Skipped; };
+    if !actor.is_live(base, rvas) || rvas.veh_mod_comp_off == 0 { return BuildFieldResult::Skipped; }
+    let get: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(get) };
+    let comp = get(actor.identity.ptr);
+    if comp <= 0x10000 || !actor.is_live(base, rvas) || get(actor.identity.ptr) != comp { return BuildFieldResult::Skipped; }
+    let Some(mod_comp) = comp.checked_add(rvas.veh_mod_comp_off) else { return BuildFieldResult::Skipped; };
+    let set: extern "system" fn(u64, u32, u8) = unsafe { std::mem::transmute(set) };
+    let apply: extern "system" fn(u64, u8) = unsafe { std::mem::transmute(apply) };
+    set(mod_comp, kit, 0);
+    if !actor.is_live(base, rvas) || get(actor.identity.ptr) != comp { return BuildFieldResult::Skipped; }
+    apply(comp, 1);
+    DIAG_VEH_VAR_COMP.store(comp, Ordering::Relaxed);
+    BuildFieldResult::Issued
+}
+
+fn build_dirt(base: u64, rvas: &RvaTable, actor: TrackedActor, dirt: f32) -> BuildFieldResult {
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let (Some(get), Some(set)) = (check(rvas.fn_get_veh_dirt_comp), check(rvas.fn_set_veh_dirt_level))
+        else { return BuildFieldResult::Skipped; };
+    if !actor.is_live(base, rvas) { return BuildFieldResult::Skipped; }
+    let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(get) };
+    let comp = get(actor.identity.entity_id);
+    if comp <= 0x10000 || !actor.is_live(base, rvas) || get(actor.identity.entity_id) != comp { return BuildFieldResult::Skipped; }
+    let set: extern "system" fn(u64, f32, u32, u32, u8, u64) = unsafe { std::mem::transmute(set) };
+    set(comp, dirt, 2, 0, 1, 0);
+    DIAG_VEH_DIRT_COMP.store(comp, Ordering::Relaxed);
+    BuildFieldResult::Issued
+}
+
+fn build_livery(base: u64, rvas: &RvaTable, actor: TrackedActor, idx: u8) -> BuildFieldResult {
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let (Some(addr), Some(h)) = (check(rvas.fn_veh_set_livery_byte), saved_vehicle_handle(base, rvas, actor))
+        else { return BuildFieldResult::Skipped; };
+    let set: extern "system" fn(*const trainer::ScriptHandle, u32) = unsafe { std::mem::transmute(addr) };
+    set(&h, u32::from(idx));
+    if let Some(addr) = check(rvas.fn_veh_get_livery_byte)
+        && let Some(h) = saved_vehicle_handle(base, rvas, actor)
+    {
+        let get: extern "system" fn(*const trainer::ScriptHandle) -> u8 = unsafe { std::mem::transmute(addr) };
+        let actual = get(&h);
+        DIAG_VEH_LIVERY_BYTE.store(u32::from(actual), Ordering::Relaxed);
+        return if actual == idx { BuildFieldResult::Verified } else { BuildFieldResult::Skipped };
+    }
+    BuildFieldResult::Issued
+}
+
+fn build_extra(base: u64, rvas: &RvaTable, actor: TrackedActor, id: u32, on: bool) -> BuildFieldResult {
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let handlers = if on { [rvas.fn_veh_set_toggle_mod_bit, 0] } else { [rvas.fn_veh_clear_toggle_mod_bit, rvas.fn_veh_clear_extra_bit2] };
+    let mut issued = false;
+    for rva in handlers {
+        if let Some(addr) = check(rva) {
+            let Some(h) = saved_vehicle_handle(base, rvas, actor) else { return BuildFieldResult::Skipped; };
+            let f: extern "system" fn(*const trainer::ScriptHandle, u32) = unsafe { std::mem::transmute(addr) };
+            f(&h, id);
+            issued = true;
+        }
+    }
+    if issued { BuildFieldResult::Issued } else { BuildFieldResult::Skipped }
+}
+
+fn finish_saved_vehicle_build(base: u64, rvas: &RvaTable, request: VehicleSpawnRequest, id: EntityIdentity, build: SavedVehicleBuild) {
+    let actor = TrackedActor { base, epoch: request.epoch, identity: id };
+    let valid = || actor.is_live(base, rvas) && spawn_owner_matches(base, rvas, request.owner, request.epoch);
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let mut report = BuildReport::default();
+    // Variation changes first, before paint and other appearance setters.
+    if valid() { report.add(build_mod_kit(base, rvas, actor, build.mod_kit)); } else { report.add(BuildFieldResult::Skipped); }
+    for (rgb, secondary) in [(build.primary_rgb, false), (build.secondary_rgb, true)] {
+        report.add(if valid() { build_shader_rgb(base, rvas, actor, rgb, secondary) } else { BuildFieldResult::Skipped });
+    }
+    report.add(if valid() { build_dirt(base, rvas, actor, build.dirt_level) } else { BuildFieldResult::Skipped });
+    report.add(if valid() { build_livery(base, rvas, actor, build.livery) } else { BuildFieldResult::Skipped });
+    if valid() && let (Some(addr), Some(h)) = (check(rvas.fn_veh_set_neon_channels), saved_vehicle_handle(base, rvas, actor)) {
+        let set: extern "system" fn(*const trainer::ScriptHandle, u8, u8, u8, u8) = unsafe { std::mem::transmute(addr) };
+        let n = build.neon_channels;
+        set(&h, n & 1, (n >> 1) & 1, (n >> 2) & 1, (n >> 3) & 1);
+        DIAG_NEON_CHANNELS_MASK.store(u32::from(n), Ordering::Relaxed);
+        report.add(BuildFieldResult::Issued);
+    } else { report.add(BuildFieldResult::Skipped); }
+    if valid() && let (Some(addr), Some(h)) = (check(rvas.fn_veh_set_shader_wetness), saved_vehicle_handle(base, rvas, actor)) {
+        let set: extern "system" fn(*const trainer::ScriptHandle, f32) = unsafe { std::mem::transmute(addr) };
+        set(&h, build.gloss);
+        report.add(BuildFieldResult::Issued);
+    } else { report.add(BuildFieldResult::Skipped); }
+    for extra in 1..=13 {
+        report.add(if valid() { build_extra(base, rvas, actor, extra, saved_extra_requested(build.extras_mask, extra)) }
+            else { BuildFieldResult::Skipped });
+    }
+    // These are vehicle-scoped requests, never writes to UI/global manual settings.
+    if build.has_runtime_effects() {
+        if valid() && !manual_vehicle_effects_requested() && !saved_vehicle_effects_active() {
+            *SAVED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(SavedRuntimeScope {
+                actor, invincible: build.invincible, power: build.power_mult, fuel: build.fuel_rate,
+            });
+            SAVED_RUNTIME_ACTIVE.store(true, Ordering::Release);
+            PROTECTION_DIRTY.store(true, Ordering::Release);
+            FUEL_RATE_DIRTY.store(true, Ordering::Release);
+            report.add(BuildFieldResult::Issued);
+        } else { report.add(BuildFieldResult::Skipped); }
+    }
+    if request.warp_inside {
+        report.add(if valid() && warp_local_ped_into_vehicle(base, rvas, id.ptr, 0) { BuildFieldResult::Issued }
+            else { BuildFieldResult::Skipped });
+    }
+    SAVED_BUILD_VERIFIED.store(report.verified, Ordering::Relaxed);
+    SAVED_BUILD_ISSUED.store(report.issued, Ordering::Relaxed);
+    SAVED_BUILD_SKIPPED.store(report.skipped, Ordering::Relaxed);
+    SAVED_BUILD_STATUS.store(2, Ordering::Release);
+    report_trainer_notice("Saved Vehicle", "Verified spawn; see Saved Build State for issued, verified and skipped operations.", report.skipped == 0);
+}
+
 fn valid_new_vehicle_handle(previous: u32, current: u32) -> bool {
     current != 0 && (current & 0x1_FFFF) != 0x1_FFFF && current != previous
 }
@@ -4554,16 +4880,20 @@ fn try_complete_veh_drop(base: u64, rvas: &RvaTable, job: &PendingVehDrop) -> bo
     // different player or create escort crew after a protagonist switch/loading.
     SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
     if !spawn_owner_matches(base, rvas, job.request.owner, job.request.epoch) {
-        report_trainer_notice("Vehicle Spawner", "Vehicle created; player changed, so placement/warp/escort skipped.", false);
+        if job.request.saved.is_some() { SAVED_BUILD_STATUS.store(3, Ordering::Release); }
+        report_trainer_notice("Vehicle Spawner", "Vehicle created; player changed, so placement/warp/escort/tuning skipped.", false);
         return true;
     }
     drop_vehicle_in_front_of_player(base, rvas, veh);
     if !id.is_live(base, rvas) || !spawn_owner_matches(base, rvas, job.request.owner, job.request.epoch) {
+        if job.request.saved.is_some() { SAVED_BUILD_STATUS.store(3, Ordering::Release); }
         report_trainer_notice("Vehicle Spawner", "Vehicle created, but identity changed during placement.", false);
         return true;
     }
     set_last_spawn(&LAST_SPAWNED_VEHICLE, &DIAG_LAST_SPAWNED_VEH, Some(TrackedActor { base, epoch: job.request.epoch, identity: id }));
-    if let Some((ped_hash, weapon)) = job.request.escort {
+    if let Some(build) = job.request.saved {
+        finish_saved_vehicle_build(base, rvas, job.request, id, build);
+    } else if let Some((ped_hash, weapon)) = job.request.escort {
         // Crew belongs to this exact verified vehicle, not a global last-spawn pointer.
         call_damage_proof(base, rvas, veh, true);
         if queue_escort_crew_for_vehicle(base, rvas, id, job.request.owner, job.request.epoch, ped_hash, weapon) {
@@ -4601,6 +4931,13 @@ fn start_vehicle_spawn_with_escort(
     warp_inside: bool,
     escort: Option<(u64, u32)>,
 ) {
+    start_vehicle_spawn_request(base, rvas, hash64, keep_prev, warp_inside, escort, None);
+}
+
+fn start_vehicle_spawn_request(
+    base: u64, rvas: &RvaTable, hash64: u64, keep_prev: bool, warp_inside: bool,
+    escort: Option<(u64, u32)>, saved: Option<SavedVehicleBuild>,
+) {
     if vehicle_spawn_uncertain() {
         report_trainer_notice("Vehicle Spawner", "Previous engine callback unresolved; restart before another vehicle spawn.", false);
         return;
@@ -4632,7 +4969,7 @@ fn start_vehicle_spawn_with_escort(
     if slot.is_some() || has_pending_spawn() { return; }
     HAS_PENDING_SPAWN.store(true, Ordering::Release);
     let request = VehicleSpawnRequest {
-        owner, epoch: crate::native_fitness::configuration_epoch(), hash64, keep_prev, warp_inside, escort,
+        owner, epoch: crate::native_fitness::configuration_epoch(), hash64, keep_prev, warp_inside, escort, saved,
     };
     DIAG_LAST_VEH_LOADED.store(0, Ordering::Relaxed);
     let model_id = resolve_model_id_any(base, rvas, hash64);
@@ -4647,6 +4984,7 @@ fn start_vehicle_spawn_with_escort(
         unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
     req(&mut token, model_id);
     *slot = Some(PendingSpawn { request, model_id, token, started: Instant::now() });
+    if saved.is_some() { SAVED_BUILD_STATUS.store(1, Ordering::Release); }
 }
 
 fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
@@ -4666,6 +5004,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
         None
     };
     if let Some(reason) = failure {
+        if job.request.saved.is_some() { SAVED_BUILD_STATUS.store(3, Ordering::Release); }
         if same_config { release_str_request(base, rvas, &mut job.token); }
         *slot = None;
         HAS_PENDING_SPAWN.store(false, Ordering::Release);
@@ -4695,6 +5034,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
     let prev_handle = match issue {
         Ok(prev) => prev,
         Err(reason) => {
+            if job.request.saved.is_some() { SAVED_BUILD_STATUS.store(3, Ordering::Release); }
             release_str_request(base, rvas, &mut job.token);
             *slot = None;
             HAS_PENDING_SPAWN.store(false, Ordering::Release);
@@ -4728,6 +5068,7 @@ fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
     if !complete && same_config && job.started.elapsed() < VEH_CALLBACK_TIMEOUT { return; }
     if same_config { release_str_request(base, rvas, &mut job.token); }
     if !complete {
+        if job.request.saved.is_some() { SAVED_BUILD_STATUS.store(3, Ordering::Release); }
         VEH_SPAWN_UNCERTAIN.store(true, Ordering::Release);
         report_trainer_notice("Vehicle Spawner", "Vehicle callback unresolved; no further spawn until game restart.", false);
     }
@@ -4825,6 +5166,13 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             warp_inside,
         } => {
             start_vehicle_spawn(base, rvas, hash64, keep_prev, warp_inside);
+        }
+        MainThreadCmd::SpawnSavedVehicle { build, keep_prev, warp_inside } => {
+            start_saved_vehicle(base, rvas, build, keep_prev, warp_inside);
+        }
+        MainThreadCmd::ReleaseSavedVehicleEffects => {
+            if saved_vehicle_effects_active() { clear_saved_vehicle_effects(); }
+            report_trainer_notice("Saved Vehicle", "Scoped runtime requests released; resume gameplay for baseline restoration.", false);
         }
         MainThreadCmd::SetClockTime { hour, minute, second } => {
             if rvas.fn_clock_set_time != 0 {
@@ -8483,14 +8831,15 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
 fn step_veh_power_boost(base: u64, rvas: &RvaTable) {
     if local_freeze_teardown_pending() || photo_freeze_active()
         || LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_FREEZE_WORLD != 0 { return; }
-    let mult = f32::from_bits(VEH_POWER_MULT_BITS.load(Ordering::Relaxed));
-    if mult <= 1.05 {
-        return;
-    }
+    let manual = f32::from_bits(VEH_POWER_MULT_BITS.load(Ordering::Acquire));
+    let scope = saved_runtime();
+    let mult = scope.map_or(manual, |s| s.power);
+    if !mult.is_finite() || mult <= 1.05 { return; }
     if !input_accel_held() {
         return; // W or Xbox RT
     }
     let Some(id) = read_current_vehicle(base, rvas).and_then(|ptr| EntityIdentity::capture(base, rvas, ptr)).filter(|id| id.kind == 2) else { return; };
+    if scope.is_some_and(|s| s.actor.identity != id || !s.actor.is_live(base, rvas)) { return; }
     let veh = id.ptr;
     let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
         return;
@@ -12742,7 +13091,7 @@ static FUEL_RATE_TRACKED: AtomicBool = AtomicBool::new(false);
 static FUEL_RATE_DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn fuel_rate_requested() -> bool {
-    FUEL_RATE_REQUEST_BITS.load(Ordering::Acquire) != 1.0f32.to_bits()
+    FUEL_RATE_REQUEST_BITS.load(Ordering::Acquire) != 1.0f32.to_bits() || saved_vehicle_effects_active()
 }
 
 pub fn fuel_rate_teardown_pending() -> bool {
@@ -12810,8 +13159,13 @@ fn step_owned_fuel_rate(base: u64, rvas: &RvaTable, epoch: u64) {
     let Ok(mut state) = FUEL_RATE_STATE.try_lock() else { return; };
     FUEL_RATE_TRACKED.store(true, Ordering::Release);
     FUEL_RATE_DIRTY.store(false, Ordering::Release);
-    let rate = f32::from_bits(FUEL_RATE_REQUEST_BITS.load(Ordering::Acquire));
-    let target = if rate != 1.0 { actor_alpha_target(base, rvas, 2, epoch) } else { None };
+    let manual = f32::from_bits(FUEL_RATE_REQUEST_BITS.load(Ordering::Acquire));
+    let scope = saved_runtime().filter(|s| s.actor.is_live(base, rvas));
+    let (rate, target) = if manual != 1.0 {
+        (manual, actor_alpha_target(base, rvas, 2, epoch))
+    } else if let Some(scope) = scope {
+        (scope.fuel, (scope.fuel != 1.0).then_some(scope.actor))
+    } else { (1.0, None) };
     let error = reconcile_fuel_rate(base, rvas, &mut state.lease, target, rate).err();
     if error != state.error {
         if let Some(reason) = error { report_trainer_notice("Fuel Burn Rate", reason, false); }
@@ -14967,6 +15321,25 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn saved_build_validates_values_and_restores_both_extra_states() {
+        let build = SavedVehicleBuild {
+            hash64: 0x1234, primary_rgb: [1,2,3], secondary_rgb: [4,5,6],
+            mod_kit: 2, dirt_level: 0.1, invincible: false, power_mult: 1.0,
+            neon_channels: 0, extras_mask: 0x2002, gloss: 0.5, livery: 3, fuel_rate: 1.0,
+        };
+        assert!(build.valid());
+        assert!(!build.has_runtime_effects());
+        assert!(SavedVehicleBuild { fuel_rate: 0.0, ..build }.has_runtime_effects());
+        assert!(!SavedVehicleBuild { hash64: 0, ..build }.valid());
+        assert!(!SavedVehicleBuild { fuel_rate: f32::NAN, ..build }.valid());
+        assert!(!SavedVehicleBuild { livery: 32, ..build }.valid());
+        assert!(saved_extra_requested(build.extras_mask, 1));
+        assert!(saved_extra_requested(build.extras_mask, 13));
+        assert!(!saved_extra_requested(build.extras_mask, 2));
+        assert!(!saved_extra_requested(u32::MAX, 32));
     }
 
     #[test]
