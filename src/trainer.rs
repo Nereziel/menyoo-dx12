@@ -65,6 +65,18 @@ pub struct SavedCustomVehicle {
     pub fuel_rate: f32,
 }
 
+impl SavedCustomVehicle {
+    pub fn valid(&self) -> bool {
+        self.hash64 != 0 && self.hash64 != u64::MAX
+            && self.mod_kit <= 32 && self.livery <= 31
+            && self.neon_channels & !0x0f == 0 && self.extras_mask & !0x3fff == 0
+            && (0.0..=1.0).contains(&self.dirt_level)
+            && (0.0..=1.0).contains(&self.gloss)
+            && (0.5..=10.0).contains(&self.power_mult)
+            && (0.0..=5.0).contains(&self.fuel_rate)
+    }
+}
+
 /// Persistent Spooner entity entry inside `menyooStuff/Spooner/<name>.json`.
 /// Supports full 6-DOF Menya-Car parent-child attachment persistence, bone selection, alpha & scale.
 #[derive(Clone, Debug, PartialEq)]
@@ -6023,12 +6035,49 @@ fn parse_json_vec3(body: &str, key: &str) -> Option<[f32; 3]> {
 }
 
 fn parse_json_rgb(body: &str, key: &str) -> Option<[u8; 3]> {
-    let v = parse_json_vec3(body, key)?;
-    Some([
-        v[0].clamp(0.0, 255.0).round() as u8,
-        v[1].clamp(0.0, 255.0).round() as u8,
-        v[2].clamp(0.0, 255.0).round() as u8,
-    ])
+    let needle = format!("\"{key}\"");
+    let start = body.find(&needle)? + needle.len();
+    let value = body[start..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('[')?;
+    let close = value.find(']')?;
+    let mut fields = value[..close].split(',');
+    let rgb = [
+        fields.next()?.trim().parse::<u8>().ok()?,
+        fields.next()?.trim().parse::<u8>().ok()?,
+        fields.next()?.trim().parse::<u8>().ok()?,
+    ];
+    fields.next().is_none().then_some(rgb)
+}
+
+// Missing fields in older presets may use legacy defaults; present but
+// malformed fields must not silently become defaults or narrow via `as`.
+fn vehicle_field<T>(text: &str, key: &str, default: T, parse: impl FnOnce(&str, &str) -> Option<T>) -> Option<T> {
+    if text.contains(&format!("\"{key}\"")) { parse(text, key) } else { Some(default) }
+}
+
+fn parse_saved_vehicle(text: &str, name: &str) -> Option<SavedCustomVehicle> {
+    if text.len() > 65_536 { return None; }
+    let text = text.trim();
+    if !text.starts_with('{') || !text.ends_with('}') { return None; }
+    let integer = |key, default| vehicle_field(text, key, default, parse_json_hex);
+    let float = |key, default| vehicle_field(text, key, default, parse_json_f32);
+    let vehicle = SavedCustomVehicle {
+        name: vehicle_field(text, "name", name.to_owned(), extract_json_str)?,
+        hash64: parse_json_hex(text, "hash64")?,
+        primary_rgb: vehicle_field(text, "primary_rgb", [0, 210, 255], parse_json_rgb)?,
+        secondary_rgb: vehicle_field(text, "secondary_rgb", [255, 68, 168], parse_json_rgb)?,
+        mod_kit: u32::try_from(integer("mod_kit", 0)?).ok()?,
+        dirt_level: float("dirt_level", 0.0)?,
+        invincible: vehicle_field(text, "invincible", false, parse_json_bool)?,
+        power_mult: float("power_mult", 1.0)?,
+        plate_text: vehicle_field(text, "plate_text", "MENYOO6".to_owned(), extract_json_str)?
+            .chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-').take(8).collect(),
+        neon_channels: u8::try_from(integer("neon_channels", 0)?).ok()?,
+        extras_mask: u32::try_from(integer("extras_mask", 0)?).ok()?,
+        gloss: float("gloss", 0.5)?,
+        livery: u8::try_from(integer("livery", 0)?).ok()?,
+        fuel_rate: float("fuel_rate", 1.0)?,
+    };
+    vehicle.valid().then_some(vehicle)
 }
 
 /// Lists saved custom vehicle preset names in `menyooStuff/Vehicles/*.json`.
@@ -6039,6 +6088,9 @@ pub fn list_saved_vehicles(stuff_dir: &Path) -> Vec<String> {
 /// Saves a custom vehicle preset cleanly to `menyooStuff/Vehicles/<name>.json`.
 pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::io::Result<()> {
     let stem = sanitize_filename(&veh.name);
+    if !veh.valid() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid vehicle model or tuning fields"));
+    }
     if stem.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -6079,23 +6131,13 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
 
 /// Loads a custom vehicle preset from `menyooStuff/Vehicles/<name>.json`.
 pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVehicle> {
-    let text = std::fs::read_to_string(stuff_dir.join("Vehicles").join(format!("{name}.json"))).ok()?;
-    Some(SavedCustomVehicle {
-        name: extract_json_str(&text, "name").unwrap_or_else(|| name.to_owned()),
-        hash64: parse_json_hex(&text, "hash64").unwrap_or(0),
-        primary_rgb: parse_json_rgb(&text, "primary_rgb").unwrap_or([0, 210, 255]),
-        secondary_rgb: parse_json_rgb(&text, "secondary_rgb").unwrap_or([255, 68, 168]),
-        mod_kit: parse_json_hex(&text, "mod_kit").unwrap_or(0) as u32,
-        dirt_level: parse_json_f32(&text, "dirt_level").unwrap_or(0.0).clamp(0.0, 1.0),
-        invincible: parse_json_bool(&text, "invincible").unwrap_or(false),
-        power_mult: parse_json_f32(&text, "power_mult").unwrap_or(1.0).clamp(0.5, 10.0),
-        plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "MENYOO6".into()),
-        neon_channels: parse_json_hex(&text, "neon_channels").unwrap_or(0x0F) as u8,
-        extras_mask: parse_json_hex(&text, "extras_mask").unwrap_or(0) as u32,
-        gloss: parse_json_f32(&text, "gloss").unwrap_or(0.5).clamp(0.0, 1.0),
-        livery: parse_json_hex(&text, "livery").unwrap_or(0) as u8,
-        fuel_rate: parse_json_f32(&text, "fuel_rate").unwrap_or(1.0).clamp(0.0, 5.0),
-    })
+    // All Menyoo-written stems are sanitized; never interpret a preset name
+    // as a directory or an arbitrary path.
+    if name.is_empty() || sanitize_filename(name) != name { return None; }
+    let path = stuff_dir.join("Vehicles").join(format!("{name}.json"));
+    if std::fs::metadata(&path).ok()?.len() > 65_536 { return None; }
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_saved_vehicle(&text, name)
 }
 
 /// Lists saved Object Spooner scene names in `menyooStuff/Spooner/*.json`.
@@ -6326,6 +6368,30 @@ mod tests {
     }
 
     #[test]
+    fn saved_vehicle_rejects_bad_hashes_overflow_and_malformed_present_fields() {
+        let good = r#"{"hash64":"0x12","primary_rgb":[1,2,3],"neon_channels":0,"fuel_rate":0.0}"#;
+        let v = parse_saved_vehicle(good, "Legacy").expect("valid legacy fields");
+        assert_eq!(v.hash64, 0x12);
+        assert_eq!(v.primary_rgb, [1,2,3]);
+        assert_eq!(v.neon_channels, 0);
+        assert_eq!(v.fuel_rate, 0.0);
+        for bad in [
+            r#"{"hash64":"0x0"}"#,
+            r#"{"hash64":"0xffffffffffffffff"}"#,
+            r#"{"hash64":"0x12","livery":256}"#,
+            r#"{"hash64":"0x12","mod_kit":4294967296}"#,
+            r#"{"hash64":"0x12","extras_mask":"0x80000000"}"#,
+            r#"{"hash64":"0x12","neon_channels":16}"#,
+            r#"{"hash64":"0x12","primary_rgb":[1,bad,2,3]}"#,
+            r#"{"hash64":"0x12","fuel_rate":NaN}"#,
+            r#"{"hash64":"0x12","power_mult":11.0}"#,
+            r#"{"hash64":"0x12","invincible":1}"#,
+        ] {
+            assert!(parse_saved_vehicle(bad, "Invalid").is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn custom_vehicle_and_spooner_scene_roundtrip() {
         let dir = std::env::temp_dir().join(format!("host_menyoo_v6_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6359,6 +6425,9 @@ mod tests {
         assert_eq!(loaded_v.plate_text, "VICE666");
         assert_eq!(loaded_v.neon_channels, 0x0F);
         assert_eq!(loaded_v.extras_mask, 0x05);
+        assert_eq!(loaded_v.livery, veh.livery);
+        assert!((loaded_v.gloss - veh.gloss).abs() < 0.01);
+        assert_eq!(loaded_v.fuel_rate, 0.0);
 
         let scene = SavedSpoonerScene {
             name: "Metro Stunt Park".into(),
