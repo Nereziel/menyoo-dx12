@@ -85,6 +85,7 @@ pub const LOOP_DRUNK_MODE: u64 = 1 << 51;
 pub const LOOP_SUPER_SWIM: u64 = 1 << 52;
 pub const LOOP_ANTI_GRAV_TRAFFIC: u64 = 1 << 53;
 pub const LOOP_RAINBOW_TRAFFIC: u64 = 1 << 54;
+pub const LOOP_VEH_FREEZE: u64 = 1 << 55;
 
 // Schema v11.0 Extended Loop Mask (`LOOP_MASK_EX`) — unlimited room for all remaining MenyooSP & GTA loops!
 pub const LOOP_EX_BREATHE_FIRE: u64 = 1 << 0;
@@ -2416,6 +2417,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if visibility_teardown_pending() {
         return Err("Turn off player/vehicle Invisible and First-Person hiding; resume gameplay for alpha release.");
     }
+    if local_freeze_teardown_pending() {
+        return Err("Turn off No-Clip and Vehicle Freeze; resume gameplay for release.");
+    }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ch) = cam_guard.as_mut() {
@@ -2681,8 +2685,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
     let need_visibility = visibility_requested(loops, loops_ex) || VISIBILITY_TRACKED.load(Ordering::Acquire);
+    let need_local_freeze = local_freeze_requested(loops) || LOCAL_FREEZE_TRACKED.load(Ordering::Acquire);
 
-    let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip || need_visibility
+    let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip || need_visibility || need_local_freeze
         || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
@@ -2841,8 +2846,11 @@ extern "system" fn menyoo_main_tick_trampoline() {
 
     // 4. Per-tick 3D physics, movement & Spooner keyboard manipulation (only when menu closed!).
     let menu_open = BRIDGE.menu_open.load(Ordering::Relaxed);
+    let noclip_target = if local_freeze_requested(loops) || LOCAL_FREEZE_TRACKED.load(Ordering::Acquire) {
+        step_local_freeze(base, &rvas, loops, loops_ex, native_epoch)
+    } else { None };
     if (loops & LOOP_FREECAM_NOCLIP) != 0 {
-        step_noclip_flight(base, &rvas, menu_open);
+        if let Some(actor) = noclip_target { step_noclip_flight(base, &rvas, actor, menu_open); }
     } else if !menu_open {
         if (loops & LOOP_SUPER_RUN) != 0 {
             step_super_run(base, &rvas);
@@ -3480,22 +3488,96 @@ fn apply_player_reset_flags(base: u64, rvas: &RvaTable, mask: u8) {
     }
 }
 
-fn apply_entity_freeze(base: u64, rvas: &RvaTable, freeze: bool) {
-    let fn_rva = if freeze {
-        rvas.fn_phys_freeze
-    } else {
-        rvas.fn_phys_unfreeze
-    };
-    if fn_rva == 0 {
-        return;
+// No verified freeze getter exists. A lease records exactly which actor
+// Menyoo froze; release is a native unfreeze request, not baseline readback.
+#[derive(Default)]
+struct LocalFreezeState {
+    actors: Vec<TrackedActor>,
+    error: Option<&'static str>,
+}
+
+static LOCAL_FREEZE_STATE: Mutex<LocalFreezeState> = Mutex::new(LocalFreezeState {
+    actors: Vec::new(), error: None,
+});
+static LOCAL_FREEZE_TRACKED: AtomicBool = AtomicBool::new(false);
+
+fn local_freeze_requested(loops: u64) -> bool {
+    loops & (LOOP_FREECAM_NOCLIP | LOOP_VEH_FREEZE) != 0
+}
+
+pub fn local_freeze_teardown_pending() -> bool {
+    is_installed() && (local_freeze_requested(LOOP_MASK.load(Ordering::Acquire))
+        || LOCAL_FREEZE_TRACKED.load(Ordering::Acquire) || LOCAL_FREEZE_STATE.try_lock().is_err())
+}
+
+pub fn local_freeze_status() -> String {
+    let Ok(s) = LOCAL_FREEZE_STATE.try_lock() else { return "Busy".into(); };
+    if let Some(reason) = s.error { return reason.into(); }
+    format!("{} freeze request(s) owned", s.actors.len())
+}
+
+fn noclip_mover(base: u64, rvas: &RvaTable, epoch: u64) -> Option<TrackedActor> {
+    // When the current-vehicle global is set but invalid, do not move the
+    // seated ped or a cached last vehicle instead.
+    let id = if let Some(ptr) = read_current_vehicle(base, rvas) {
+        EntityIdentity::capture(base, rvas, ptr).filter(|id| id.kind == 2)?
+    } else { spawn_owner(base, rvas)? };
+    Some(TrackedActor { base, epoch, identity: id })
+}
+
+fn local_freeze_targets(noclip: Option<TrackedActor>, vehicle: Option<TrackedActor>) -> [Option<TrackedActor>; 2] {
+    [noclip, vehicle.filter(|a| Some(*a) != noclip)]
+}
+
+fn issue_local_freeze(base: u64, rvas: &RvaTable, actor: TrackedActor, freeze: bool) -> Result<(), &'static str> {
+    if !actor.is_live(base, rvas) { return Err("Freeze actor identity changed"); }
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    // Require a release path before taking ownership.
+    let release = check(rvas.fn_phys_unfreeze).ok_or("Physics unfreeze RVA unavailable")?;
+    let addr = if freeze { check(rvas.fn_phys_freeze).ok_or("Physics freeze RVA unavailable")? } else { release };
+    let f: extern "system" fn(u64) = unsafe { std::mem::transmute(addr) };
+    f(actor.identity.ptr);
+    Ok(())
+}
+
+fn step_local_freeze(base: u64, rvas: &RvaTable, loops: u64, loops_ex: u64, epoch: u64) -> Option<TrackedActor> {
+    if !is_installed() || epoch != crate::native_fitness::configuration_epoch() { return None; }
+    let mut s = LOCAL_FREEZE_STATE.try_lock().ok()?;
+    LOCAL_FREEZE_TRACKED.store(true, Ordering::Release);
+    // World freeze has its own clock/entity lifetime. Suspend local leases
+    // until it has fully released. The menu also prevents simultaneous use.
+    let blocked = loops_ex & LOOP_EX_FREEZE_WORLD != 0 || photo_freeze_active();
+    let noclip = if !blocked && loops & LOOP_FREECAM_NOCLIP != 0 { noclip_mover(base, rvas, epoch) } else { None };
+    let vehicle = if !blocked && loops & LOOP_VEH_FREEZE != 0 { actor_alpha_target(base, rvas, 2, epoch) } else { None };
+    let desired = local_freeze_targets(noclip, vehicle);
+    let mut error = None;
+    // Release the previous identities before acquiring new ones.
+    s.actors.retain(|&actor| {
+        if !actor.is_live(base, rvas) { return false; }
+        if desired.contains(&Some(actor)) { return true; }
+        match issue_local_freeze(base, rvas, actor, false) {
+            Ok(()) => false,
+            Err(reason) => { error = Some(reason); true }
+        }
+    });
+    if error.is_none() {
+        for actor in desired.into_iter().flatten() {
+            if s.actors.contains(&actor) { continue; }
+            match issue_local_freeze(base, rvas, actor, true) {
+                Ok(()) => s.actors.push(actor),
+                Err(reason) => { error = Some(reason); break; }
+            }
+        }
     }
-    let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
-    if let Some(veh) = read_current_vehicle(base, rvas) {
-        f(veh);
+    if blocked && local_freeze_requested(loops) && error.is_none() {
+        error = Some("Local freeze suspended by Freeze World");
     }
-    if let Some(ped) = read_local_ped(base, rvas) {
-        f(ped);
+    if error != s.error {
+        if let Some(reason) = error { report_trainer_notice("Local Freeze", reason, false); }
+        s.error = error;
     }
+    LOCAL_FREEZE_TRACKED.store(!s.actors.is_empty(), Ordering::Release);
+    noclip.filter(|a| error.is_none() && s.actors.contains(a))
 }
 
 /// Sets an entity's 3D physics velocity via `CPhysical::SetVelocity`.
@@ -3893,9 +3975,9 @@ fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) 
     }
 }
 
-fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
-    let target = read_current_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas));
-    let Some(ent) = target else { return };
+fn step_noclip_flight(base: u64, rvas: &RvaTable, actor: TrackedActor, menu_open: bool) {
+    if !actor.is_live(base, rvas) || noclip_mover(base, rvas, actor.epoch) != Some(actor) { return; }
+    let ent = actor.identity.ptr;
     let Some((ent_r, ent_f, _up, mut pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
         return;
     };
@@ -3905,6 +3987,7 @@ fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
     } else {
         (ent_r, ent_f, false)
     };
+    if !pos.iter().chain(right.iter()).chain(fwd.iter()).all(|v| v.is_finite()) { return; }
     // Always kill gravity velocity while floating in No-Clip!
     set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
     if !menu_open {
@@ -3945,7 +4028,9 @@ fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
             pos[0] += dx;
             pos[1] += dy;
             pos[2] += dz;
-            let _ = teleport_entity_native(base, rvas, ent, pos, None, true);
+            if actor.is_live(base, rvas) && noclip_mover(base, rvas, actor.epoch) == Some(actor) {
+                let _ = teleport_entity_native(base, rvas, ent, pos, None, true);
+            }
         }
     }
 }
@@ -4081,6 +4166,8 @@ pub fn photo_freeze_active() -> bool {
 }
 
 fn step_photo_freeze(base: u64, rvas: &RvaTable, want: bool, tick: u64) {
+    // Do not take another freeze lease until the local actors were released.
+    if want && LOCAL_FREEZE_TRACKED.load(Ordering::Acquire) { return; }
     if !want && !photo_freeze_active() {
         return;
     }
@@ -4309,9 +4396,9 @@ fn apply_orbital_strike_at_crosshair(base: u64, rvas: &RvaTable) {
 }
 
 fn step_veh_fly(base: u64, rvas: &RvaTable) {
-    let Some(veh) = read_current_vehicle(base, rvas) else {
-        return;
-    };
+    if LOOP_MASK.load(Ordering::Acquire) & LOOP_VEH_FREEZE != 0 || photo_freeze_active() { return; }
+    let Some(id) = read_current_vehicle(base, rvas).and_then(|ptr| EntityIdentity::capture(base, rvas, ptr)).filter(|id| id.kind == 2) else { return; };
+    let veh = id.ptr;
     let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
         return;
     };
@@ -4341,7 +4428,7 @@ fn step_veh_fly(base: u64, rvas: &RvaTable) {
         pos[2] -= speed * 0.65;
         moved = true;
     }
-    if moved {
+    if moved && id.is_live(base, rvas) && read_current_vehicle(base, rvas) == Some(veh) {
         let _ = teleport_entity_native(base, rvas, veh, pos, None, true);
     }
 }
@@ -4682,7 +4769,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_vehicle_primary_rgb_native(base, rvas, [r, g, b]);
         }
         MainThreadCmd::SetPedNoRagdoll(on) => set_requested_loop(LOOP_NO_RAGDOLL, on),
-        MainThreadCmd::SetEntityFrozen(on) => apply_entity_freeze(base, rvas, on),
+        MainThreadCmd::SetEntityFrozen(on) => set_effect_request(LOOP_FREECAM_NOCLIP, on),
         MainThreadCmd::SetPedDensity(mult) => {
             let v = mult.clamp(0.0, 3.0);
             PED_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
@@ -4761,7 +4848,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::Teleport(pos) => write_entity_pos(base, rvas, pos, true),
-        MainThreadCmd::SetPlayerInvisible(on) => set_visibility_request(LOOP_INVISIBLE, on),
+        MainThreadCmd::SetPlayerInvisible(on) => set_effect_request(LOOP_INVISIBLE, on),
         MainThreadCmd::SetSeatbelt(on) => {
             set_requested_loop(LOOP_SEATBELT, on);
             apply_seatbelt(base, rvas, on);
@@ -4917,8 +5004,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::ClearAttackers => apply_clear_attackers(base, rvas),
         MainThreadCmd::ForcePlayerRagdoll => apply_force_player_ragdoll(base, rvas),
         MainThreadCmd::ClearPlayerTasks => apply_clear_player_tasks(base, rvas),
-        MainThreadCmd::SetVehicleInvisible(on) => set_visibility_request(LOOP_VEH_INVISIBLE, on),
-        MainThreadCmd::SetVehicleFrozen(on) => apply_vehicle_frozen(base, rvas, on),
+        MainThreadCmd::SetVehicleInvisible(on) => set_effect_request(LOOP_VEH_INVISIBLE, on),
+        MainThreadCmd::SetVehicleFrozen(on) => set_effect_request(LOOP_VEH_FREEZE, on),
         MainThreadCmd::SetVehicleBulletproofTires(on) => {
             apply_vehicle_bulletproof_tires(base, rvas, on);
         }
@@ -5352,8 +5439,8 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
     {
         return Err("Disable camera, freeze, noclip, invisibility and physique lock before swapping skin.");
     }
-    if visibility_teardown_pending() {
-        return Err("Disable Invisible/First-Person hiding and resume gameplay before changing skin.");
+    if visibility_teardown_pending() || local_freeze_teardown_pending() {
+        return Err("Disable Invisible, First-Person hiding, No-Clip and Vehicle Freeze; resume gameplay before changing skin.");
     }
     if actor_spawn_busy() {
         return Err("Another vehicle or NPC spawn is pending.");
@@ -5365,8 +5452,8 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
 }
 
 fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
-    let reason = if visibility_teardown_pending() {
-        Some("Disable Invisible/First-Person hiding and resume gameplay before changing skin.")
+    let reason = if visibility_teardown_pending() || local_freeze_teardown_pending() {
+        Some("Disable Invisible, First-Person hiding, No-Clip and Vehicle Freeze; resume gameplay before changing skin.")
     } else if protection_teardown_pending() {
         Some("Disable God Mode, individual proofs, No Ragdoll and Seatbelt before swapping skin.")
     } else if crate::native_fitness::skin_busy() || crate::native_fitness::native_original_skin() != 0 {
@@ -5865,7 +5952,7 @@ fn clear_visibility_history() {
     }
 }
 
-fn set_visibility_request(bit: u64, on: bool) {
+fn set_effect_request(bit: u64, on: bool) {
     if on { LOOP_MASK.fetch_or(bit, Ordering::AcqRel); }
     else { LOOP_MASK.fetch_and(!bit, Ordering::AcqRel); }
 }
@@ -11492,21 +11579,6 @@ fn apply_cycle_weapon_ammo_type(base: u64, rvas: &RvaTable) {
 // Schema v9.0 Classic Menyoo Vehicle Extras & World Chaos Helpers
 // ---------------------------------------------------------------------------
 
-fn apply_vehicle_frozen(base: u64, rvas: &RvaTable, freeze: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    let fn_rva = if freeze {
-        rvas.fn_phys_freeze
-    } else {
-        rvas.fn_phys_unfreeze
-    };
-    if fn_rva != 0 {
-        let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
-        f(veh);
-    }
-}
-
 fn record_veh_wheel_comp(base: u64, rvas: &RvaTable, veh: u64) -> u64 {
     if rvas.fn_get_veh_wheel_comp == 0 {
         return 0;
@@ -14287,6 +14359,17 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn local_freeze_deduplicates_shared_vehicle_but_not_recycled_slot() {
+        let identity = EntityIdentity { ptr: 0x20000, entity_id: 7, vtable: 0x40000, kind: 2 };
+        let actor = TrackedActor { base: 1, epoch: 2, identity };
+        let other = TrackedActor { identity: EntityIdentity { entity_id: 8, ..identity }, ..actor };
+        assert_eq!(local_freeze_targets(Some(actor), Some(actor)), [Some(actor), None]);
+        assert_eq!(local_freeze_targets(None, Some(actor)), [None, Some(actor)]);
+        assert_eq!(local_freeze_targets(Some(actor), Some(other)), [Some(actor), Some(other)]);
+        assert_eq!(local_freeze_targets(None, None), [None, None]);
     }
 
     #[test]
