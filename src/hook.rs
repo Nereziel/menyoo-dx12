@@ -116,6 +116,9 @@ pub const LOOP_EX_HULK_SLAM: u64 = 1 << 25;
 pub const LOOP_EX_GRAPPLE_PULL: u64 = 1 << 26;
 pub const LOOP_EX_FREEZE_WORLD: u64 = 1 << 27;
 pub const LOOP_EX_INF_ARMOR: u64 = 1 << 28;
+pub const LOOP_EX_DISABLE_NPCS: u64 = 1 << 29;
+pub const LOOP_EX_DISABLE_TRAFFIC: u64 = 1 << 30;
+pub const LOOP_EX_LOCK_PHYSIQUE: u64 = 1 << 31;
 
 pub const REFILL_HEALTH: u8 = 1 << 0;
 pub const REFILL_ARMOR: u8 = 1 << 1;
@@ -394,6 +397,21 @@ pub enum MainThreadCmd {
     HulkGroundSlam,
     GrapplePullNow,
     OrbitalStrikeAtCrosshair,
+    // Schema v13: Player Skin Changer, Live LOD Scale, Body Fat/Muscle Morphs
+    SetLodScale(f32),
+    SetPlayerSkinHash64(u64),
+    RestoreOriginalPlayerSkin,
+    SetPedBodyMorph {
+        key64: u64,
+        value: f32,
+    },
+    ApplyBodyFatMuscle {
+        fat: f32,
+        muscle: f32,
+    },
+    ApplyBodyPresetIdx(usize),
+    ResetBodyMorphs,
+    SetPedPhysiqueScale(f32),
 }
 
 /// Live Object Spooner HUD telemetry read by `render.rs` without stalling gameplay.
@@ -604,6 +622,44 @@ static FP_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Number of frames where First-Person Mode actively injected the eye position into `cam_mat_base`.
 pub fn first_person_write_count() -> u64 {
     FP_WRITE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Sets the live per-frame Level of Detail (LOD) scale override (`0.10..=3.00`, `1.0` = native default).
+pub fn set_lod_scale(scale: f32) {
+    LOD_SCALE_BITS.store(scale.clamp(0.10, 3.00).to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active live LOD scale multiplier (`1.0` = default).
+pub fn active_lod_scale() -> f32 {
+    f32::from_bits(LOD_SCALE_BITS.load(Ordering::Relaxed))
+}
+
+/// Sequence counter incremented whenever the local player skin/model finishes swapping cleanly.
+pub fn player_skin_swap_seq() -> u64 {
+    PLAYER_SKIN_SWAP_SEQ.load(Ordering::Acquire)
+}
+
+/// Returns the saved original player model hash64 (non-zero once swapped at least once).
+pub fn orig_player_skin_hash64() -> u64 {
+    ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed)
+}
+
+/// Returns the last read/applied MetaPed outfit handle hash (`0` if unknown).
+pub fn active_outfit_handle() -> u32 {
+    DIAG_PED_OUTFIT_HANDLE.load(Ordering::Relaxed)
+}
+
+/// Returns the cached live `CExpressionMap*` (`slot + 0xa8`) for the local player ped.
+pub fn ped_expr_map_ptr() -> u64 {
+    DIAG_PED_EXPR_MAP.load(Ordering::Relaxed)
+}
+
+/// Returns the last spawned/swapped ped's draw-handler pointer and applied outfit hash.
+pub fn last_ped_spawn_diag() -> (u64, u32) {
+    (
+        DIAG_LAST_PED_DRAW_HANDLER.load(Ordering::Relaxed),
+        DIAG_LAST_PED_OUTFIT.load(Ordering::Relaxed),
+    )
 }
 
 /// Updates live First-Person camera geometry & visibility settings atomically.
@@ -861,6 +917,15 @@ static VEH_POWER_MULT_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static FUN_GUN_MODE: AtomicU32 = AtomicU32::new(0);
 static PED_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static VEH_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static LOD_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static ORIG_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
+static PLAYER_SKIN_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
+static DIAG_PED_EXPR_MAP: AtomicU64 = AtomicU64::new(0);
+static BODY_FAT_BITS: AtomicU32 = AtomicU32::new(0);
+static BODY_MUSCLE_BITS: AtomicU32 = AtomicU32::new(0);
+static BODY_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+static CACHED_BODY_AXES: std::sync::OnceLock<Mutex<(u64, trainer::BodyMorphAxes)>> =
+    std::sync::OnceLock::new();
 static RAINBOW_HUE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static METEOR_SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 static MAIN_TICKS_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1511,6 +1576,10 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
+    if let Some(cache) = CACHED_BODY_AXES.get() {
+        let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *cached = (0, trainer::BodyMorphAxes::default());
+    }
 }
 
 /// Queue a waypoint job without a raw-memory fallback when the hook is off or busy.
@@ -2360,8 +2429,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
 
     let ped_dens_bits = PED_DENSITY_BITS.load(Ordering::Relaxed);
     let veh_dens_bits = VEH_DENSITY_BITS.load(Ordering::Relaxed);
+    let lod_scale_bits = LOD_SCALE_BITS.load(Ordering::Relaxed);
     let one_bits = 1.0f32.to_bits();
-    let need_density = ped_dens_bits != one_bits || veh_dens_bits != one_bits;
+    let need_density =
+        ped_dens_bits != one_bits || veh_dens_bits != one_bits || lod_scale_bits != one_bits;
     let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
     let need_ex_teardown = FP_PED_HIDDEN.load(Ordering::Relaxed)
         || DETACHED_CAM_SEEDED.load(Ordering::Relaxed)
@@ -2437,12 +2508,18 @@ extern "system" fn menyoo_main_tick_trampoline() {
         0
     };
 
-    // 0. Per-tick population density enforcement (GTA resets ped density globals every frame!).
+    // 0. Per-tick population density & LOD scale enforcement (engine resets these globals every frame!).
     if ped_dens_bits != one_bits {
         let _ = trainer::direct_set_ped_density(base, &rvas, f32::from_bits(ped_dens_bits));
     }
     if veh_dens_bits != one_bits {
         let _ = trainer::direct_set_veh_density(base, &rvas, f32::from_bits(veh_dens_bits));
+    }
+    if lod_scale_bits != one_bits && rvas.fn_override_lodscale_this_frame != 0 {
+        let scale = f32::from_bits(lod_scale_bits).clamp(0.10, 3.00);
+        let override_lod: extern "system" fn(f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize) };
+        override_lod(scale);
     }
 
     // 1. Drain one-shot queued commands first.
@@ -3633,6 +3710,21 @@ fn step_extra_powers_and_photo_freeze(
     step_photo_freeze(base, rvas, (loops_ex & LOOP_EX_FREEZE_WORLD) != 0, tick);
 
     // 2. Mayhem / Aggressive Traffic Loop: floors nearby NPC vehicles forward at high speed!
+    if (loops_ex & LOOP_EX_DISABLE_NPCS) != 0 {
+        let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
+    }
+    if (loops_ex & LOOP_EX_DISABLE_TRAFFIC) != 0 {
+        let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
+    }
+    if (loops_ex & LOOP_EX_LOCK_PHYSIQUE) != 0 && tick % 45 == 0 {
+        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+        let scale = f32::from_bits(BODY_SCALE_BITS.load(Ordering::Relaxed));
+        apply_body_fat_muscle(base, rvas, fat, muscle);
+        if (scale - 1.0).abs() > 0.01 {
+            apply_ped_physique_scale(base, rvas, scale);
+        }
+    }
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
             && let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -4170,12 +4262,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetPedNoRagdoll(on) => apply_ped_no_ragdoll(base, rvas, on),
         MainThreadCmd::SetEntityFrozen(on) => apply_entity_freeze(base, rvas, on),
         MainThreadCmd::SetPedDensity(mult) => {
-            let v = mult.clamp(0.0, 2.0);
+            let v = mult.clamp(0.0, 3.0);
             PED_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
             let _ = trainer::direct_set_ped_density(base, rvas, v);
         }
         MainThreadCmd::SetVehDensity(mult) => {
-            let v = mult.clamp(0.0, 2.0);
+            let v = mult.clamp(0.0, 3.0);
             VEH_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
             let _ = trainer::direct_set_veh_density(base, rvas, v);
         }
@@ -4769,6 +4861,232 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::HulkGroundSlam => apply_hulk_ground_slam(base, rvas),
         MainThreadCmd::GrapplePullNow => apply_grapple_pull_step(base, rvas),
         MainThreadCmd::OrbitalStrikeAtCrosshair => apply_orbital_strike_at_crosshair(base, rvas),
+        MainThreadCmd::SetLodScale(scale) => {
+            let v = scale.clamp(0.10, 3.00);
+            LOD_SCALE_BITS.store(v.to_bits(), Ordering::Relaxed);
+            if rvas.fn_override_lodscale_this_frame != 0 {
+                let override_lod: extern "system" fn(f32) = unsafe {
+                    std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize)
+                };
+                override_lod(v);
+            }
+        }
+        MainThreadCmd::SetPlayerSkinHash64(hash64) => {
+            if !skin_swap_available(base, rvas) { return; }
+            if hash64 != 0 {
+                // Capture original Story Mode player model hash once before first swap!
+                if ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) == 0
+                    && let Some(cur_ped) = read_local_ped(base, rvas)
+                    && let Some(mi) = trainer::safe_read::<u64>((cur_ped + 0x20) as usize)
+                    && mi > 0x10000
+                    && let Some(orig_h) = trainer::safe_read::<u64>((mi + 0x60) as usize)
+                    && orig_h != 0
+                {
+                    ORIG_PLAYER_SKIN_HASH64.store(orig_h, Ordering::Relaxed);
+                }
+                if ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) == 0 {
+                    report_trainer_notice("Skin Changer", "Original model could not be captured; swap refused.", false);
+                    return;
+                }
+                start_ped_spawn_full(base, rvas, hash64, 5, 0, false, false, None, None);
+            }
+        }
+        MainThreadCmd::RestoreOriginalPlayerSkin => {
+            if !skin_swap_available(base, rvas) { return; }
+            let orig_h = ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
+            if orig_h != 0 {
+                start_ped_spawn_full(base, rvas, orig_h, 5, 0, false, false, None, None);
+            }
+        }
+        MainThreadCmd::SetPedBodyMorph { key64, value } => {
+            apply_ped_body_morph(base, rvas, key64, value);
+        }
+        MainThreadCmd::ApplyBodyFatMuscle { fat, muscle } => {
+            apply_body_fat_muscle(base, rvas, fat, muscle);
+        }
+        MainThreadCmd::ApplyBodyPresetIdx(idx) => {
+            apply_body_preset_idx(base, rvas, idx);
+        }
+        MainThreadCmd::ResetBodyMorphs => {
+            BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+            BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+            BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+            reset_body_morphs(base, rvas);
+            apply_ped_physique_scale(base, rvas, 1.0);
+        }
+        MainThreadCmd::SetPedPhysiqueScale(scale) => {
+            BODY_SCALE_BITS.store(scale.clamp(0.45, 2.25).to_bits(), Ordering::Relaxed);
+            apply_ped_physique_scale(base, rvas, scale);
+        }
+    }
+}
+
+fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
+    let reason = if rvas.fn_change_player_ped == 0 || !trainer::known_waypoint_build(base) {
+        Some("Skin swap RVA unavailable or title build unverified.")
+    } else if crate::native_fitness::cash_busy() {
+        Some("Wait until the cash transaction and cooldown finish.")
+    } else if crate::native_fitness::stamina_diagnostics().original.is_some() {
+        Some("Restore the original stamina multipliers before changing skin.")
+    } else if read_current_vehicle(base, rvas).is_some() {
+        Some("Exit the vehicle before changing skin.")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        report_trainer_notice("Skin Changer", reason, false);
+        false
+    } else { true }
+}
+
+fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
+    if ped < 0x10000 || rvas.fn_get_ped_expr_slot == 0 || rvas.expr_slot_idx_global == 0 {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let get_slot: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_expr_slot) as usize) };
+    let container = get_slot(ent_id);
+    if container < 0x10000 {
+        return 0;
+    }
+    let Some(g_idx) = trainer::safe_read::<u8>((base + rvas.expr_slot_idx_global) as usize) else {
+        return 0;
+    };
+    let base_off = u64::from(g_idx) * 6;
+    for sub in 0..6u64 {
+        if let Some(dl) = trainer::safe_read::<u8>((container + base_off + 0x18 + sub) as usize)
+            && dl != 0x1e
+            && let Some(slot) =
+                trainer::safe_read::<u64>((container + u64::from(dl) * 8 + 0xa0) as usize)
+            && slot > 0x10000
+        {
+            return slot + 0xa8;
+        }
+    }
+    0
+}
+
+fn apply_ped_body_morph(base: u64, rvas: &RvaTable, key64: u64, value: f32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let expr_map = resolve_ped_expr_map_ptr(base, rvas, ped);
+    if expr_map > 0x10000 {
+        DIAG_PED_EXPR_MAP.store(expr_map, Ordering::Relaxed);
+    }
+    if key64 == 0 || rvas.fn_set_ped_metaped_expr == 0 {
+        return;
+    }
+    let v = value.clamp(-2.0, 2.5);
+    // SAFETY: verified 3-arg `SetPedMetaPedExpression(CPed*, u64 expr_key64, f32 value)` on main thread.
+    // Note: Do NOT call `apply_ped_metaped_exprs` afterwards, as it reloads model default expressions and
+    // would overwrite dynamic values just written into the ped's expression map (`slot + 0xa8`).
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    set_expr(ped, key64, v);
+}
+
+fn ensure_body_axes(base: u64, rvas: &RvaTable) -> trainer::BodyMorphAxes {
+    let cache = CACHED_BODY_AXES.get_or_init(|| Mutex::new((0, trainer::BodyMorphAxes::default())));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.0 != base || guard.1.all_ids.is_empty() {
+            let scanned = trainer::classify_body_morph_axes(base, rvas);
+            if !scanned.all_ids.is_empty() {
+                *guard = (base, scanned);
+            }
+        }
+        return guard.1.clone();
+    }
+    trainer::classify_body_morph_axes(base, rvas)
+}
+
+fn apply_body_fat_muscle(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
+    let fat_v = fat.clamp(-1.5, 2.0);
+    let mus_v = muscle.clamp(-1.0, 2.0);
+    BODY_FAT_BITS.store(fat_v.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_BITS.store(mus_v.to_bits(), Ordering::Relaxed);
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_set_ped_metaped_expr == 0 {
+        return;
+    }
+    let axes = ensure_body_axes(base, rvas);
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
+    for &id in &axes.fat_ids {
+        set_expr(ped, BODY_EXPR_NS | u64::from(id), fat_v);
+    }
+    let belly_v = fat_v.max(0.0).clamp(0.0, 2.0);
+    for &id in &axes.belly_ids {
+        set_expr(ped, BODY_EXPR_NS | u64::from(id), belly_v);
+    }
+    for &id in &axes.muscle_ids {
+        set_expr(ped, BODY_EXPR_NS | u64::from(id), mus_v);
+    }
+}
+
+fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_set_ped_metaped_expr == 0 {
+        return;
+    }
+    let axes = ensure_body_axes(base, rvas);
+    let Some(preset) = axes.presets.get(idx) else {
+        return;
+    };
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
+    for (ch, id, vals) in &preset.morphs {
+        if *ch != 0 || *id == 0 {
+            continue;
+        }
+        let v = vals.last().copied().unwrap_or(0.0).clamp(-2.0, 2.5);
+        set_expr(ped, BODY_EXPR_NS | u64::from(*id), v);
+    }
+}
+
+fn reset_body_morphs(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_set_ped_metaped_expr == 0 {
+        return;
+    }
+    let axes = ensure_body_axes(base, rvas);
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
+    for &id in &axes.all_ids {
+        set_expr(ped, BODY_EXPR_NS | u64::from(id), 0.0);
+    }
+}
+
+fn apply_ped_physique_scale(base: u64, rvas: &RvaTable, scale: f32) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if rvas.fn_get_ped_metabolism_comp == 0 || rvas.fn_ped_set_scale_metab == 0 {
+        return;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_m: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_metabolism_comp) as usize) };
+    let comp = get_m(ent_id);
+    if comp > 0x10000 {
+        DIAG_PED_METAB_COMP.store(comp, Ordering::Relaxed);
+        let set_sc: extern "system" fn(u64, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_set_scale_metab) as usize) };
+        set_sc(comp, scale.clamp(0.45, 2.25));
     }
 }
 
@@ -8399,6 +8717,7 @@ fn finish_ped_spawn_now(
     offset_override: Option<[f32; 3]>,
     escort_seat: Option<(u64, i32)>,
 ) {
+    if role == 5 && !skin_swap_available(base, rvas) { return; }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -8424,6 +8743,9 @@ fn finish_ped_spawn_now(
     };
     let spawn_pos = if let Some([ox, oy, oz]) = offset_override {
         [pos[0] + ox, pos[1] + oy, pos[2] + oz]
+    } else if role == 5 {
+        // Player Skin Changer: materialize cleanly at player's exact spot!
+        [pos[0], pos[1], pos[2] + 0.04]
     } else if role == 2 {
         // Spawn hostile Attackers 11m ahead in view for instant dramatic gunfight!
         [pos[0] + fx * 11.0 + rx * 1.5, pos[1] + fy * 11.0 + ry * 1.5, pos[2] + 0.15]
@@ -8500,6 +8822,69 @@ fn finish_ped_spawn_now(
 
     DIAG_LAST_SPAWNED_PED.store(new_ped, Ordering::Relaxed);
     PED_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+
+    if role == 5 {
+        // Live Player Skin / Model Swap (`ChangePlayerPed(old_ped, new_ped, 0, 0)`)!
+        if rvas.fn_clear_ped_tasks != 0 {
+            let clr: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+            clr(ped);
+        }
+        if rvas.fn_ped_set_mission_owner != 0 {
+            let set_own: extern "system" fn(u64, u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_ped_set_mission_owner) as usize) };
+            set_own(new_ped, 6);
+        }
+        if rvas.fn_change_player_ped != 0 {
+            let change_fn: extern "system" fn(u64, u64, u8, u8) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_change_player_ped) as usize) };
+            let ok = change_fn(ped, new_ped, 0, 0);
+            if rvas.fn_post_swap_flag != 0 {
+                let flag_fn: extern "system" fn() =
+                    unsafe { std::mem::transmute((base + rvas.fn_post_swap_flag) as usize) };
+                flag_fn();
+            }
+            if rvas.fn_get_post_swap_mgr != 0 && rvas.fn_post_swap_mgr_commit != 0 {
+                let get_mgr: extern "system" fn() -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_get_post_swap_mgr) as usize) };
+                let mgr = get_mgr();
+                if mgr > 0x10000 {
+                    let commit_mgr: extern "system" fn(u64) = unsafe {
+                        std::mem::transmute((base + rvas.fn_post_swap_mgr_commit) as usize)
+                    };
+                    commit_mgr(mgr);
+                }
+            }
+            if ok != 0 {
+                if rvas.fn_ped_refresh_post_swap != 0
+                    && let Some(new_eid) =
+                        trainer::safe_read::<u32>((new_ped + rvas.ped_entity_id) as usize)
+                {
+                    let ref_fn: extern "system" fn(u32) = unsafe {
+                        std::mem::transmute((base + rvas.fn_ped_refresh_post_swap) as usize)
+                    };
+                    ref_fn(new_eid);
+                }
+                if rvas.fn_destroy_entity != 0
+                    && ped != new_ped
+                    && read_local_ped(base, rvas) == Some(new_ped)
+                {
+                    let destroy: extern "system" fn(u64, u8) =
+                        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+                    destroy(ped, 0);
+                }
+                if read_local_ped(base, rvas) == Some(new_ped) {
+                    if hash64 == ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) {
+                        ORIG_PLAYER_SKIN_HASH64.store(0, Ordering::Relaxed);
+                    }
+                    PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
+                } else {
+                    report_trainer_notice("Skin Changer", "Player swap could not be confirmed.", false);
+                }
+            }
+        }
+        return;
+    }
 
     configure_ped_role(base, rvas, new_ped, role, weapon_hash32, invincible);
 

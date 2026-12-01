@@ -1,6 +1,6 @@
 {
-  "schema_version": 12,
-  "notes": "Cleanroom external RVA schema template (Schema v12.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
+  "schema_version": 13,
+  "notes": "Cleanroom external RVA schema template (Schema v13.0). All entries are intentionally 0x0 \u2014 populate with your own target executable offsets in <MENYOO_DIR>/rvas.json and press Ctrl+F7 to hot-reload live without restarting.",
   "globals": {
     "local_player_ped": "0x0",
     "current_vehicle": "0x0",
@@ -27,8 +27,15 @@
     "ped_density_mult_1": "0x0",
     "ped_density_mult_2": "0x0",
     "ped_density_mult_3": "0x0",
+    "ped_density_mult_4": "0x0",
+    "ped_density_mult_5": "0x0",
+    "ped_density_mult_6": "0x0",
     "veh_density_mult_1": "0x0",
     "veh_density_mult_2": "0x0",
+    "body_morph_table": "0x0",
+    "body_morph_count": "0x0",
+    "body_morph_axis_ids": "0x0",
+    "expr_slot_idx_global": "0x0",
     "waypoint_active": "0x0",
     "waypoint_pos": "0x0",
     "waypoint_ground_pos": "0x0",
@@ -332,7 +339,18 @@
     "veh_get_audio_comp_alt": "0x0",
     "veh_set_audio_flag_669": "0x0",
     "veh_set_audio_mode_630": "0x0",
-    "veh_set_audio_flags_118": "0x0"
+    "veh_set_audio_flags_118": "0x0",
+    "change_player_ped": "0x0",
+    "ped_set_mission_owner": "0x0",
+    "ped_refresh_post_swap": "0x0",
+    "post_swap_flag": "0x0",
+    "get_post_swap_mgr": "0x0",
+    "post_swap_mgr_commit": "0x0",
+    "override_lodscale_this_frame": "0x0",
+    "set_ped_metaped_expr": "0x0",
+    "apply_ped_metaped_exprs": "0x0",
+    "ped_set_scale_metab": "0x0",
+    "get_ped_expr_slot": "0x0"
   },
   "builtin_cheat_vehicles": []
 }

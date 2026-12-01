@@ -527,8 +527,15 @@ pub struct RvaTable {
     pub ped_density_mult_1: u64,
     pub ped_density_mult_2: u64,
     pub ped_density_mult_3: u64,
+    pub ped_density_mult_4: u64,
+    pub ped_density_mult_5: u64,
+    pub ped_density_mult_6: u64,
     pub veh_density_mult_1: u64,
     pub veh_density_mult_2: u64,
+    pub body_morph_table: u64,
+    pub body_morph_count: u64,
+    pub body_morph_axis_ids: u64,
+    pub expr_slot_idx_global: u64,
     // Schema v5 globals: Waypoint, GPS, Item/Weapon catalogs
     pub waypoint_active: u64,
     pub waypoint_pos: u64,
@@ -840,6 +847,18 @@ pub struct RvaTable {
     pub fn_veh_set_audio_flag_669: u64,
     pub fn_veh_set_audio_mode_630: u64,
     pub fn_veh_set_audio_flags_118: u64,
+    // Schema v13 functions (Player Skin/Model Changer, Live LOD Scale, Body Fat/Muscle Morphs)
+    pub fn_change_player_ped: u64,
+    pub fn_ped_set_mission_owner: u64,
+    pub fn_ped_refresh_post_swap: u64,
+    pub fn_post_swap_flag: u64,
+    pub fn_get_post_swap_mgr: u64,
+    pub fn_post_swap_mgr_commit: u64,
+    pub fn_override_lodscale_this_frame: u64,
+    pub fn_set_ped_metaped_expr: u64,
+    pub fn_apply_ped_metaped_exprs: u64,
+    pub fn_ped_set_scale_metab: u64,
+    pub fn_get_ped_expr_slot: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
@@ -907,8 +926,15 @@ impl RvaTable {
         t.ped_density_mult_1 = parse_json_hex(&text, "ped_density_mult_1").unwrap_or(0);
         t.ped_density_mult_2 = parse_json_hex(&text, "ped_density_mult_2").unwrap_or(0);
         t.ped_density_mult_3 = parse_json_hex(&text, "ped_density_mult_3").unwrap_or(0);
+        t.ped_density_mult_4 = parse_json_hex(&text, "ped_density_mult_4").unwrap_or(0);
+        t.ped_density_mult_5 = parse_json_hex(&text, "ped_density_mult_5").unwrap_or(0);
+        t.ped_density_mult_6 = parse_json_hex(&text, "ped_density_mult_6").unwrap_or(0);
         t.veh_density_mult_1 = parse_json_hex(&text, "veh_density_mult_1").unwrap_or(0);
         t.veh_density_mult_2 = parse_json_hex(&text, "veh_density_mult_2").unwrap_or(0);
+        t.body_morph_table = parse_json_hex(&text, "body_morph_table").unwrap_or(0);
+        t.body_morph_count = parse_json_hex(&text, "body_morph_count").unwrap_or(0);
+        t.body_morph_axis_ids = parse_json_hex(&text, "body_morph_axis_ids").unwrap_or(0);
+        t.expr_slot_idx_global = parse_json_hex(&text, "expr_slot_idx_global").unwrap_or(0);
 
         t.waypoint_active = parse_json_hex(&text, "waypoint_active").unwrap_or(0);
         t.waypoint_pos = parse_json_hex(&text, "waypoint_pos").unwrap_or(0);
@@ -1256,6 +1282,19 @@ impl RvaTable {
         t.fn_veh_set_audio_mode_630 = parse_json_hex(&text, "veh_set_audio_mode_630").unwrap_or(0);
         t.fn_veh_set_audio_flags_118 =
             parse_json_hex(&text, "veh_set_audio_flags_118").unwrap_or(0);
+        t.fn_change_player_ped = parse_json_hex(&text, "change_player_ped").unwrap_or(0);
+        t.fn_ped_set_mission_owner = parse_json_hex(&text, "ped_set_mission_owner").unwrap_or(0);
+        t.fn_ped_refresh_post_swap = parse_json_hex(&text, "ped_refresh_post_swap").unwrap_or(0);
+        t.fn_post_swap_flag = parse_json_hex(&text, "post_swap_flag").unwrap_or(0);
+        t.fn_get_post_swap_mgr = parse_json_hex(&text, "get_post_swap_mgr").unwrap_or(0);
+        t.fn_post_swap_mgr_commit = parse_json_hex(&text, "post_swap_mgr_commit").unwrap_or(0);
+        t.fn_override_lodscale_this_frame =
+            parse_json_hex(&text, "override_lodscale_this_frame").unwrap_or(0);
+        t.fn_set_ped_metaped_expr = parse_json_hex(&text, "set_ped_metaped_expr").unwrap_or(0);
+        t.fn_apply_ped_metaped_exprs =
+            parse_json_hex(&text, "apply_ped_metaped_exprs").unwrap_or(0);
+        t.fn_ped_set_scale_metab = parse_json_hex(&text, "ped_set_scale_metab").unwrap_or(0);
+        t.fn_get_ped_expr_slot = parse_json_hex(&text, "get_ped_expr_slot").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -1474,6 +1513,24 @@ impl RvaTable {
             self.fn_veh_set_audio_flag_669,
             self.fn_veh_set_audio_mode_630,
             self.fn_veh_set_audio_flags_118,
+            self.ped_density_mult_4,
+            self.ped_density_mult_5,
+            self.ped_density_mult_6,
+            self.body_morph_table,
+            self.body_morph_count,
+            self.body_morph_axis_ids,
+            self.expr_slot_idx_global,
+            self.fn_change_player_ped,
+            self.fn_ped_set_mission_owner,
+            self.fn_ped_refresh_post_swap,
+            self.fn_post_swap_flag,
+            self.fn_get_post_swap_mgr,
+            self.fn_post_swap_mgr_commit,
+            self.fn_override_lodscale_this_frame,
+            self.fn_set_ped_metaped_expr,
+            self.fn_apply_ped_metaped_exprs,
+            self.fn_ped_set_scale_metab,
+            self.fn_get_ped_expr_slot,
         ]
         .into_iter()
         .filter(|&v| v != 0)
@@ -2096,7 +2153,7 @@ pub fn read_entity_basis_and_pos(
     Some((right, fwd, up, pos))
 }
 
-/// Safely updates all live pedestrian population density multiplier globals (`0.0..=2.0`).
+/// Safely updates all live pedestrian population density multiplier globals (`0.0..=3.0`).
 pub fn direct_set_ped_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(), &'static str> {
     if base == 0 {
         return Err("Offline preview mode");
@@ -2104,9 +2161,16 @@ pub fn direct_set_ped_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(
     if !rvas.loaded {
         return Err("rvas.json not loaded");
     }
-    let v = mult.clamp(0.0, 2.0);
+    let v = mult.clamp(0.0, 3.0);
     let mut wrote = 0usize;
-    for rva in [rvas.ped_density_mult_1, rvas.ped_density_mult_2, rvas.ped_density_mult_3] {
+    for rva in [
+        rvas.ped_density_mult_1,
+        rvas.ped_density_mult_2,
+        rvas.ped_density_mult_3,
+        rvas.ped_density_mult_4,
+        rvas.ped_density_mult_5,
+        rvas.ped_density_mult_6,
+    ] {
         if rva != 0 && safe_write::<f32>((base + rva) as usize, v) {
             wrote += 1;
         }
@@ -2118,7 +2182,7 @@ pub fn direct_set_ped_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(
     }
 }
 
-/// Safely updates all live vehicle / traffic density multiplier globals (`0.0..=2.0`).
+/// Safely updates all live vehicle / traffic density multiplier globals (`0.0..=3.0`).
 pub fn direct_set_veh_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(), &'static str> {
     if base == 0 {
         return Err("Offline preview mode");
@@ -2126,7 +2190,7 @@ pub fn direct_set_veh_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(
     if !rvas.loaded {
         return Err("rvas.json not loaded");
     }
-    let v = mult.clamp(0.0, 2.0);
+    let v = mult.clamp(0.0, 3.0);
     let mut wrote = 0usize;
     for rva in [rvas.veh_density_mult_1, rvas.veh_density_mult_2] {
         if rva != 0 && safe_write::<f32>((base + rva) as usize, v) {
@@ -2138,6 +2202,215 @@ pub fn direct_set_veh_density(base: u64, rvas: &RvaTable, mult: f32) -> Result<(
     } else {
         Err("Vehicle density globals missing or not writable")
     }
+}
+
+/// Reads the 9 core body-morph expression IDs from `body_morph_axis_ids` (`[u32; 9]`).
+pub fn read_body_morph_axis_ids(base: u64, rvas: &RvaTable) -> [u32; 9] {
+    let mut out = [0u32; 9];
+    if base == 0 || rvas.body_morph_axis_ids == 0 {
+        return out;
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = safe_read::<u32>((base + rvas.body_morph_axis_ids + (i as u64) * 4) as usize)
+            .unwrap_or(0);
+    }
+    out
+}
+
+/// One live body-morph preset entry from `body_morph_table` (`stride = 0x48`).
+#[derive(Clone, Debug)]
+pub struct BodyMorphPreset {
+    pub preset_hash: u32,
+    /// `(expr_id32, values)` across unisex + male + female lists (channel 0=unisex, 1=male, 2=female).
+    pub morphs: Vec<(u8, u32, Vec<f32>)>,
+}
+
+/// Scans all body-morph presets from `body_morph_table` / `body_morph_count` (100% read-only).
+pub fn read_body_morph_presets(base: u64, rvas: &RvaTable) -> Vec<BodyMorphPreset> {
+    let mut out = Vec::new();
+    if base == 0 || rvas.body_morph_table == 0 || rvas.body_morph_count == 0 {
+        return out;
+    }
+    let tbl = safe_read::<u64>((base + rvas.body_morph_table) as usize).unwrap_or(0);
+    let cnt = safe_read::<u16>((base + rvas.body_morph_count) as usize).unwrap_or(0);
+    if tbl < 0x10000 || cnt == 0 {
+        return out;
+    }
+    for g in 0..u64::from(cnt.min(64)) {
+        let entry = tbl + g * 0x48;
+        let preset_hash = safe_read::<u32>(entry as usize).unwrap_or(0);
+        let mut morphs = Vec::new();
+        for (ch, arr_off) in [0x08u64, 0x18, 0x28].into_iter().enumerate() {
+            let acnt = safe_read::<u32>((entry + arr_off + 4) as usize).unwrap_or(0);
+            let aptr = safe_read::<u64>((entry + arr_off + 8) as usize).unwrap_or(0);
+            if aptr > 0x10000 && acnt > 0 && acnt < 128 {
+                for k in 0..u64::from(acnt) {
+                    let item = aptr + k * 0x18;
+                    let id = safe_read::<u32>(item as usize).unwrap_or(0);
+                    let vcnt = safe_read::<u32>((item + 0x0c) as usize).unwrap_or(0);
+                    let vptr = safe_read::<u64>((item + 0x10) as usize).unwrap_or(0);
+                    let mut vals = Vec::new();
+                    if vptr > 0x10000 && vcnt > 0 && vcnt < 32 {
+                        for vi in 0..u64::from(vcnt) {
+                            if let Some(fv) = safe_read::<f32>((vptr + vi * 4) as usize)
+                                && fv.is_finite()
+                            {
+                                vals.push(fv);
+                            }
+                        }
+                    }
+                    if id != 0 {
+                        morphs.push((ch as u8, id, vals));
+                    }
+                }
+            }
+        }
+        out.push(BodyMorphPreset { preset_hash, morphs });
+    }
+    out
+}
+
+/// Runtime-discovered body physique morph groups partitioned cleanly from `body_morph_table`:
+/// - `fat_ids`: signed body-weight / fat axes (`-1.5` skinny .. `0.0` normal .. `+2.0` super fat).
+/// - `belly_ids`: positive-only torso/belly volume axes (`0.0` flat .. `+2.0` max belly).
+/// - `muscle_ids`: brawniness / muscle definition axes (`-0.5` lean .. `0.0` normal .. `+2.0` hulk).
+/// - `all_ids`: every unique body morph ID discovered in channel 0.
+#[derive(Clone, Debug, Default)]
+pub struct BodyMorphAxes {
+    pub fat_ids: Vec<u32>,
+    pub belly_ids: Vec<u32>,
+    pub muscle_ids: Vec<u32>,
+    pub all_ids: Vec<u32>,
+    pub presets: Vec<BodyMorphPreset>,
+}
+
+/// Dynamically partitions `body_morph_table` presets into Fat, Belly, and Muscle morph groups
+/// with zero hardcoded hashes.
+pub fn classify_body_morph_axes(base: u64, rvas: &RvaTable) -> BodyMorphAxes {
+    let presets = read_body_morph_presets(base, rvas);
+    let mut axes = BodyMorphAxes::default();
+    if presets.is_empty() {
+        return axes;
+    }
+    // Track (id, min_val, max_val, max_vals_len) across all live presets.
+    let mut stats: Vec<(u32, f32, f32, usize)> = Vec::new();
+    for pr in &presets {
+        for (ch, id, vals) in &pr.morphs {
+            if *ch != 0 || *id == 0 {
+                continue;
+            }
+            let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &v in vals {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            if !mn.is_finite() {
+                mn = 0.0;
+                mx = 0.0;
+            }
+            if let Some(entry) = stats.iter_mut().find(|e| e.0 == *id) {
+                if mn < entry.1 {
+                    entry.1 = mn;
+                }
+                if mx > entry.2 {
+                    entry.2 = mx;
+                }
+                if vals.len() > entry.3 {
+                    entry.3 = vals.len();
+                }
+            } else {
+                stats.push((*id, mn, mx, vals.len()));
+            }
+        }
+    }
+    for (id, mn, mx, max_len) in stats {
+        axes.all_ids.push(id);
+        if max_len > 1 {
+            axes.belly_ids.push(id);
+        } else if mn <= -0.90 && mx >= 0.90 {
+            axes.fat_ids.push(id);
+        } else if mn >= -0.05 && mx >= 0.90 {
+            axes.muscle_ids.push(id);
+        }
+    }
+    axes.presets = presets;
+    axes
+}
+
+/// Parses an outfit ID or hash string typed by the user:
+/// - `#15` or decimal integer `< outfits.len()` -> `Ok((Some(idx), outfits[idx].handle))`
+/// - `0x...` hex hash -> `Ok((matched_idx, hash32))`
+/// - larger decimal integer (`<= u32::MAX`) -> `Ok((matched_idx, hash32))`
+/// - arbitrary string name -> hashed via `joaat32_lower` -> `Ok((matched_idx, hash32))`
+pub fn resolve_outfit_id_input(
+    raw: &str,
+    outfits: &[OutfitCatalogEntry],
+) -> Option<(Option<usize>, u32)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+        && let Ok(h) = u32::from_str_radix(hex.trim(), 16)
+        && h != 0
+    {
+        let idx = outfits.iter().position(|o| o.handle == h);
+        return Some((idx, h));
+    }
+    let idx_str = s.strip_prefix('#').unwrap_or(s);
+    if let Ok(num) = idx_str.parse::<u64>() {
+        if let Some(o) = outfits.get(num as usize) {
+            return Some((Some(num as usize), o.handle));
+        }
+        if num > 0 && num <= u64::from(u32::MAX) {
+            let h = num as u32;
+            let idx = outfits.iter().position(|o| o.handle == h);
+            return Some((idx, h));
+        }
+        return None;
+    }
+    let h = joaat32_lower(s);
+    if h == 0 {
+        return None;
+    }
+    let idx = outfits.iter().position(|o| o.handle == h);
+    Some((idx, h))
+}
+
+/// Reads all active `(key64, f32)` entries from a live ped's expression map (`slot + 0xa8`).
+pub fn read_expression_map_entries(map_ptr: u64) -> Vec<(u64, f32)> {
+    let mut out = Vec::new();
+    if map_ptr < 0x10000 {
+        return out;
+    }
+    let cap = safe_read::<u32>((map_ptr + 0x28) as usize).unwrap_or(0);
+    let buckets = safe_read::<u64>((map_ptr + 0x30) as usize).unwrap_or(0);
+    let val_buf = safe_read::<u64>((map_ptr + 0x48) as usize).unwrap_or(0);
+    if cap == 0 || cap > 4096 || buckets < 0x10000 || val_buf < 0x10000 {
+        return out;
+    }
+    for i in 0..u64::from(cap) {
+        let b = buckets + i * 16;
+        let key64 = safe_read::<u64>(b as usize).unwrap_or(0);
+        if key64 == 0 {
+            continue;
+        }
+        let meta = safe_read::<u64>((b + 8) as usize).unwrap_or(0);
+        if (meta & 0x3c00_0000_0000_0000) == 0x1400_0000_0000_0000 {
+            let byte_off = meta & 0x03ff_ffff;
+            if byte_off < 0x10_0000
+                && let Some(v) = safe_read::<f32>((val_buf + byte_off) as usize)
+                && v.is_finite()
+            {
+                out.push((key64, v));
+            }
+        }
+    }
+    out
 }
 
 /// Converts `(hue_deg: 0..360, s: 0..1, v: 0..1)` to normalized `[r, g, b]` in `0.0..=1.0`.
@@ -4874,8 +5147,8 @@ pub fn direct_set_world_gravity(base: u64, rvas: &RvaTable, scale: f32) -> Resul
     }
 }
 
-/// Lowercase Jenkins one-at-a-time 32-bit hash for matching generic English weather labels.
-fn joaat32_lower(s: &str) -> u32 {
+/// Lowercase Jenkins one-at-a-time 32-bit hash for matching labels, outfit IDs & model names.
+pub fn joaat32_lower(s: &str) -> u32 {
     let mut h = 0u32;
     for b in s.bytes() {
         let c = if b.is_ascii_uppercase() { b + 32 } else { b };
@@ -6132,5 +6405,29 @@ mod tests {
         assert_eq!(loaded_o, outfit);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outfit_id_and_hash_input_resolution() {
+        let outfits = vec![
+            OutfitCatalogEntry {
+                name: "Outfit A".into(),
+                handle: 0x1111_2222,
+                preset_idx: 0,
+                is_extended: false,
+            },
+            OutfitCatalogEntry {
+                name: "Outfit B".into(),
+                handle: 0x9859_C3DD,
+                preset_idx: 1,
+                is_extended: false,
+            },
+        ];
+        assert_eq!(resolve_outfit_id_input("1", &outfits), Some((Some(1), 0x9859_C3DD)));
+        assert_eq!(resolve_outfit_id_input("#0", &outfits), Some((Some(0), 0x1111_2222)));
+        assert_eq!(resolve_outfit_id_input("0x9859C3DD", &outfits), Some((Some(1), 0x9859_C3DD)));
+        assert_eq!(resolve_outfit_id_input("0xDEADBEEF", &outfits), Some((None, 0xDEAD_BEEF)));
+        assert_eq!(resolve_outfit_id_input("beach_casual", &outfits), Some((None, joaat32_lower("beach_casual"))));
+        assert_eq!(resolve_outfit_id_input("   ", &outfits), None);
     }
 }

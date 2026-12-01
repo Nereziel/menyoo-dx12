@@ -179,6 +179,8 @@ pub enum SubmenuId {
     StaminaModifiers,
     CashEditor,
     WardrobeOutfits,
+    PlayerModelChanger,
+    PlayerBodyPhysique,
     PlayerAnimations,
     PlayerProofs,
     PedSpawner,
@@ -300,6 +302,9 @@ pub enum TextPromptKind {
     SaveSpoonerScene,
     SaveOutfit,
     CustomPlate,
+    ApplyOutfitById,
+    SkinSearch,
+    CustomSkinHash,
 }
 
 #[derive(Clone, Debug)]
@@ -713,6 +718,23 @@ pub enum Action {
     ScanLiveOutfits,
     ApplyLiveOutfit(usize),
     CycleLiveOutfit,
+    // Schema v13: Skin Changer, Body Fat/Muscle, LOD Scale, Disable NPCs/Traffic
+    BecomePlayerSkin(usize),
+    RestoreOriginalSkin,
+    CycleSkinFilter,
+    ClearSkinSearch,
+    AdjustBodyFat,
+    AdjustBodyMuscle,
+    AdjustBodyPhysiqueScale,
+    ToggleLockPhysique,
+    ApplyPhysiqueQuickPreset(u8),
+    CycleNativeBodyPreset,
+    ApplyNativeBodyPreset,
+    ResetBodyPhysique,
+    ToggleDisableAllNpcs,
+    ToggleDisableAllTraffic,
+    AdjustLodScale,
+    SetLodScalePreset(u16),
     AdjustWeatherIntensity,
     ToggleNativeNightVision,
     ToggleNativeThermalVision,
@@ -1451,6 +1473,19 @@ pub struct MenyooState {
     pub hulk_slam_loop: bool,
     pub grapple_pull_mode: bool,
     pub freeze_world_photo: bool,
+    // Schema v13 community features: Skin Changer, Body Fat/Muscle, LOD Scale, Disable NPCs/Traffic
+    pub disable_all_npcs: bool,
+    pub disable_all_traffic: bool,
+    pub lod_scale: f32,
+    pub body_fat: f32,
+    pub body_muscle: f32,
+    pub body_physique_scale: f32,
+    pub lock_body_physique: bool,
+    pub body_preset_idx: usize,
+    pub skin_filter_idx: usize,
+    pub skin_search: String,
+    pub active_skin_label: String,
+    pub seen_skin_swap_seq: u64,
 }
 
 impl MenyooState {
@@ -1730,6 +1765,18 @@ impl MenyooState {
             hulk_slam_loop: false,
             grapple_pull_mode: false,
             freeze_world_photo: false,
+            disable_all_npcs: false,
+            disable_all_traffic: false,
+            lod_scale: 1.0,
+            body_fat: 0.0,
+            body_muscle: 0.0,
+            body_physique_scale: 1.0,
+            lock_body_physique: false,
+            body_preset_idx: 0,
+            skin_filter_idx: 0,
+            skin_search: String::new(),
+            active_skin_label: "Original Story Character".into(),
+            seen_skin_swap_seq: 0,
         };
         state.sync_bridge();
         // Authentic Routine.cpp:94 compact Sandbox bottom-left load ticker (with a Sandbox Engine wink!)
@@ -1999,6 +2046,9 @@ impl MenyooState {
         if self.hulk_slam_loop { mask_ex |= hook::LOOP_EX_HULK_SLAM; }
         if self.grapple_pull_mode { mask_ex |= hook::LOOP_EX_GRAPPLE_PULL; }
         if self.freeze_world_photo { mask_ex |= hook::LOOP_EX_FREEZE_WORLD; }
+        if self.disable_all_npcs { mask_ex |= hook::LOOP_EX_DISABLE_NPCS; }
+        if self.disable_all_traffic { mask_ex |= hook::LOOP_EX_DISABLE_TRAFFIC; }
+        if self.lock_body_physique { mask_ex |= hook::LOOP_EX_LOCK_PHYSIQUE; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -2453,6 +2503,21 @@ impl MenyooState {
                 "Persisted with Saved Custom Vehicles (e.g. VICE6, MENYOO)",
                 self.veh_plate_text.clone(),
             ),
+            TextPromptKind::ApplyOutfitById => (
+                "Apply Outfit by Numeric ID / Hash",
+                "Enter outfit index (e.g. 15 or #60), hex hash (0x9859C3DD), or name",
+                format!("{}", self.active_outfit_idx),
+            ),
+            TextPromptKind::SkinSearch => (
+                "Search Playable Ped Skins",
+                "Filter skins by name or hex hash (leave empty to show all)",
+                self.skin_search.clone(),
+            ),
+            TextPromptKind::CustomSkinHash => (
+                "Become Skin by Hash / Name",
+                "Enter 64-bit hex hash (0x...) or name from the live ped catalog",
+                String::new(),
+            ),
         };
         self.text_prompt = Some(TextPrompt {
             kind,
@@ -2727,6 +2792,79 @@ impl MenyooState {
                     self.veh_plate_text = clean.clone();
                     sound::play(MenuSound::Select);
                     self.push_toast("Apex Customs", "Saved Build Plate Label", &format!("Saved build label set to \"{clean}\" (stored in Saved Vehicles JSON)!"), Duration::from_secs(3), true);
+                }
+            }
+            TextPromptKind::ApplyOutfitById => {
+                if let Some((matched_idx, hash32)) =
+                    trainer::resolve_outfit_id_input(val, &self.live_outfits)
+                {
+                    if let Some(idx) = matched_idx {
+                        self.active_outfit_idx = idx;
+                    }
+                    if hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(hash32)) {
+                        sound::play(MenuSound::Select);
+                        let desc = if let Some(idx) = matched_idx {
+                            format!("Applied Outfit #{idx} (0x{hash32:08X})!")
+                        } else {
+                            format!("Applied Outfit Hash 0x{hash32:08X}!")
+                        };
+                        self.push_toast("Wardrobe ID", "Outfit Applied", &desc, Duration::from_secs(3), true);
+                    } else {
+                        sound::play(MenuSound::Error);
+                    }
+                } else {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "Wardrobe ID",
+                        "Invalid Outfit ID",
+                        "Enter a numeric ID (0..N-1), hex hash (0x...), or outfit name.",
+                        Duration::from_secs(4),
+                        false,
+                    );
+                }
+            }
+            TextPromptKind::SkinSearch => {
+                self.skin_search = val.to_owned();
+                self.current_op = 0;
+                self.clamp_selection(true);
+                sound::play(MenuSound::Select);
+            }
+            TextPromptKind::CustomSkinHash => {
+                let s = val.trim();
+                let resolved = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u64::from_str_radix(hex.trim(), 16).ok().map(|h| (h, format!("0x{h:016X}")))
+                } else {
+                    let lo = s.to_ascii_lowercase();
+                    self.live_peds
+                        .iter()
+                        .find(|p| p.name.to_ascii_lowercase().contains(&lo))
+                        .map(|p| (p.hash64, p.name.clone()))
+                };
+                if let Some((hash64, label)) = resolved
+                    && hash64 != 0
+                {
+                    if hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(hash64)) {
+                        self.active_skin_label = label.clone();
+                        sound::play(MenuSound::Select);
+                        self.push_toast(
+                            "Skin Changer",
+                            "Swapping Skin...",
+                            &format!("Streaming & becoming {label}!"),
+                            Duration::from_secs(4),
+                            true,
+                        );
+                    } else {
+                        sound::play(MenuSound::Error);
+                    }
+                } else {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "Skin Changer",
+                        "Skin Not Found",
+                        "No matching live ped found (enter 0xHASH64 or a scanned ped name).",
+                        Duration::from_secs(4),
+                        false,
+                    );
                 }
             }
         }
@@ -3045,6 +3183,12 @@ impl MenyooState {
                 if w.ped_ptr != 0 && hook_ready && !self.live_attachments_scanned {
                     self.rescan_live_attachments(true);
                 }
+                let swap_seq = hook::player_skin_swap_seq();
+                if swap_seq != self.seen_skin_swap_seq && w.ped_ptr != 0 && hook_ready {
+                    self.seen_skin_swap_seq = swap_seq;
+                    self.active_outfit_idx = 0;
+                    self.live_outfits_scanned = false;
+                }
                 if w.ped_ptr != 0 && hook_ready && !self.live_outfits_scanned {
                     self.rescan_live_outfits(true);
                 }
@@ -3280,6 +3424,8 @@ impl MenyooState {
             SubmenuId::StaminaModifiers => "Stamina Modifiers".into(),
             SubmenuId::CashEditor => "Cash & Bank".into(),
             SubmenuId::WardrobeOutfits => "Wardrobe & Outfits".into(),
+            SubmenuId::PlayerModelChanger => "Skin / Model Changer".into(),
+            SubmenuId::PlayerBodyPhysique => "Body, Fat & Muscle".into(),
             SubmenuId::PlayerAnimations => "Animations & Stances".into(),
             SubmenuId::PlayerProofs => "Damage Proofs".into(),
             SubmenuId::PedSpawner => "Peds, Squad & AI".into(),
@@ -3386,9 +3532,11 @@ impl MenyooState {
             }
 
             SubmenuId::PlayerOptions => {
+                items.push(MenuItem::submenu("Skin / Model Changer", SubmenuId::PlayerModelChanger, "Play as ANY live ped skin/model from the game catalog + change their outfits!", true));
+                items.push(MenuItem::submenu("Body, Fat & Muscle", SubmenuId::PlayerBodyPhysique, "Live Body Fat, Muscle / Brawniness, Body Scale/Height & Physique Presets!", true));
+                items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "Apply outfits by Numeric ID / Hash, browse all live MetaPed outfits & save presets!", true));
                 items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags!", true));
                 items.push(MenuItem::submenu("Cash / Wallet & Bank", SubmenuId::CashEditor, "Read Story Mode balances and grant cash via game-owned transactions", true));
-                items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "6 Per-Slot Wardrobe/Grooming dials, deterministic seeds & Outfits/*.json", true));
                 items.push(MenuItem::submenu("Animations, Stances & Carry", SubmenuId::PlayerAnimations, "World Scenarios, Hands Up, Guard, Crouch, Prone, Restrain & Body Carry!", true));
                 items.push(MenuItem::submenu("First-Person & Camera", SubmenuId::PlayerControls, "True First-Person Mode (On-Foot & Vehicle POV), Photo/Drone FreeCam & Live FOV!", true));
                 items.push(MenuItem::submenu("Damage Proofs", SubmenuId::PlayerProofs, "Toggle individual Bullet, Fire, Collision, Melee, Explosion & Projectile proofs", true));
@@ -3622,26 +3770,47 @@ impl MenyooState {
                     category_slug: "metro_npc".into(),
                 };
                 items.push(MenuItem::sep(&format!("---Story Mode Outfits ({} Live)---", self.live_outfits.len())));
+                let active_h = hook::active_outfit_handle();
+                let active_id_lbl = if let Some(pos) =
+                    self.live_outfits.iter().position(|o| active_h != 0 && o.handle == active_h)
+                {
+                    format!("#{pos} / {} (0x{active_h:08X})", self.live_outfits.len())
+                } else if active_h != 0 {
+                    format!("0x{active_h:08X}")
+                } else if !self.live_outfits.is_empty() {
+                    let cur = &self.live_outfits[self.active_outfit_idx % self.live_outfits.len()];
+                    format!("#{} / {} (0x{:08X})", self.active_outfit_idx, self.live_outfits.len(), cur.handle)
+                } else {
+                    "Not Scanned".into()
+                };
+                items.push(MenuItem::tag("Active Outfit ID", active_id_lbl, "Currently worn MetaPed outfit numeric index & 32-bit hash", true));
+                items.push(MenuItem::option(
+                    "Apply Outfit by Numeric ID / Hash...",
+                    Action::OpenTextPrompt(TextPromptKind::ApplyOutfitById),
+                    "Type an exact outfit index (e.g. 15 or #60), hex hash (0x9859C3DD), or outfit name!",
+                    true,
+                ));
                 let scan_o_lbl = if self.live_outfits.is_empty() {
                     "Scan Live Story Outfits (MetaPed)".into()
                 } else {
                     format!("Rescan Story Outfits ({} Found)", self.live_outfits.len())
                 };
-                items.push(MenuItem::option(&scan_o_lbl, Action::ScanLiveOutfits, "Walks g_MetaPedOutfitStore to list all real Story Mode outfits for your active character!", true));
+                items.push(MenuItem::option(&scan_o_lbl, Action::ScanLiveOutfits, "Walks g_MetaPedOutfitStore to list all real outfits for your active character skin!", true));
                 if !self.live_outfits.is_empty() {
-                    let cur_o = &self.live_outfits[self.active_outfit_idx % self.live_outfits.len()];
+                    let cur_idx = self.active_outfit_idx % self.live_outfits.len();
+                    let cur_o = &self.live_outfits[cur_idx];
                     items.push(MenuItem::slider(
-                        "Story Outfit Preset",
-                        cur_o.name.clone(),
+                        "Outfit Numeric ID Stepper",
+                        format!("#{cur_idx} / {} (0x{:08X})", self.live_outfits.len(), cur_o.handle),
                         Action::CycleLiveOutfit,
-                        "Streams & applies real Story Mode MetaPed outfits live on your active character!",
+                        "Left/Right steps exact numeric outfit ID (#0..#N-1) & applies immediately live!",
                         true,
                     ));
                     for (idx, o) in self.live_outfits.iter().enumerate() {
                         items.push(MenuItem::option(
-                            &o.name,
+                            &format!("#{idx:03} — {} [0x{:08X}]", o.name, o.handle),
                             Action::ApplyLiveOutfit(idx),
-                            &format!("Stream & apply live MetaPed outfit 0x{:08X} (preset #{})", o.handle, o.preset_idx),
+                            &format!("Apply live MetaPed outfit ID #{idx} (hash 0x{:08X}, preset #{})", o.handle, o.preset_idx),
                             true,
                         ));
                     }
@@ -3673,6 +3842,145 @@ impl MenyooState {
                         }));
                     }
                 }
+            }
+
+            SubmenuId::PlayerModelChanger => {
+                const SKIN_FILTERS: &[&str] = &[
+                    "All Live Skins",
+                    "Story & Player Skins",
+                    "NPCs & Civilians",
+                    "Animals & Wildlife",
+                ];
+                let filter_lbl = SKIN_FILTERS[self.skin_filter_idx % SKIN_FILTERS.len()];
+                items.push(MenuItem::sep("---Active Player Skin---"));
+                items.push(MenuItem::tag("Active Skin", self.active_skin_label.clone(), "Currently active playable ped model", true));
+                if hook::orig_player_skin_hash64() != 0 {
+                    items.push(MenuItem::option(
+                        "Restore Original Character",
+                        Action::RestoreOriginalSkin,
+                        "Swaps back cleanly to your original Story Mode protagonist!",
+                        true,
+                    ));
+                }
+                items.push(MenuItem::submenu(
+                    "Current Skin Outfits & Clothing",
+                    SubmenuId::WardrobeOutfits,
+                    "Browse & apply clothing/outfits by ID or preset for whichever skin you are wearing!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Browse & Swap Playable Skins---"));
+                let scan_lbl = if self.live_peds.is_empty() {
+                    "Scan Live Playable Ped Skins".into()
+                } else {
+                    format!("Rescan Live Skins ({} Found)", self.live_peds.len())
+                };
+                items.push(MenuItem::option(&scan_lbl, Action::ScanLivePeds, "Scans all live ped models from the engine's model catalog!", true));
+                items.push(MenuItem::slider("Skin Category Filter", filter_lbl.into(), Action::CycleSkinFilter, "Filter between Story/Player skins, NPCs/Civilians, Animals, or All", true));
+                let search_lbl = if self.skin_search.is_empty() {
+                    "Search Skins...".into()
+                } else {
+                    format!("Search: \"{}\"", self.skin_search)
+                };
+                items.push(MenuItem::option(&search_lbl, Action::OpenTextPrompt(TextPromptKind::SkinSearch), "Filter playable skins by name or hex hash", true));
+                if !self.skin_search.is_empty() {
+                    items.push(MenuItem::option("Clear Skin Search", Action::ClearSkinSearch, "Show all scanned skins", true));
+                }
+                items.push(MenuItem::option(
+                    "Become Skin by Hash / Name...",
+                    Action::OpenTextPrompt(TextPromptKind::CustomSkinHash),
+                    "Enter a 64-bit hex model hash (0x...) or ped name to swap directly!",
+                    true,
+                ));
+                if !self.live_peds.is_empty() {
+                    let needle = self.skin_search.to_ascii_lowercase();
+                    let fidx = self.skin_filter_idx % SKIN_FILTERS.len();
+                    let mut shown = 0usize;
+                    items.push(MenuItem::sep(&format!("---Playable Skins ({})---", self.live_peds.len())));
+                    for (idx, p) in self.live_peds.iter().enumerate() {
+                        let nlo = p.name.to_ascii_lowercase();
+                        let is_player = nlo.contains("player");
+                        let is_animal = nlo.contains("animal") || nlo.contains("bird") || nlo.contains("dog") || nlo.contains("cat") || nlo.contains("fish") || nlo.contains("gator") || nlo.contains("deer") || nlo.contains("shark");
+                        let cat_ok = match fidx {
+                            1 => is_player,
+                            2 => !is_player && !is_animal,
+                            3 => is_animal,
+                            _ => true,
+                        };
+                        if !cat_ok {
+                            continue;
+                        }
+                        if !needle.is_empty()
+                            && !nlo.contains(&needle)
+                            && !format!("{:016x}", p.hash64).contains(&needle)
+                        {
+                            continue;
+                        }
+                        shown += 1;
+                        items.push(MenuItem::option(
+                            &format!("Become: {}", p.name),
+                            Action::BecomePlayerSkin(idx),
+                            &format!("LIVE ChangePlayerPed swap into {} (0x{:016X}) with full camera & wardrobe support!", p.name, p.hash64),
+                            true,
+                        ));
+                    }
+                    if shown == 0 {
+                        items.push(MenuItem::tag("No Skins Match Filter", "0 Found".into(), "Clear search or switch Skin Category Filter above.", true));
+                    }
+                }
+            }
+
+            SubmenuId::PlayerBodyPhysique => {
+                items.push(MenuItem::sep("---Live Fat, Muscle & Height---"));
+                items.push(MenuItem::slider(
+                    "Body Fat (Skinny..Heavy)",
+                    format!("{:+.2}", self.body_fat),
+                    Action::AdjustBodyFat,
+                    "LIVE body fat / weight morph (-1.50 Ultra Skinny | 0.00 Normal | +1.00 Max Fat | +2.00 Super Fat)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Body Muscle (Lean..Jacked)",
+                    format!("{:+.2}", self.body_muscle),
+                    Action::AdjustBodyMuscle,
+                    "LIVE muscle / brawniness morph (-0.50 Untoned | 0.00 Normal | +1.00 Ripped | +2.00 Hulk Muscle)",
+                    true,
+                ));
+                items.push(MenuItem::slider(
+                    "Body Height / Scale",
+                    format!("{:.2}x", self.body_physique_scale),
+                    Action::AdjustBodyPhysiqueScale,
+                    "LIVE native metabolism physique scale (0.50x Mini - 1.00x Normal - 2.00x Giant)!",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
+                    "Lock Fat/Muscle Across Outfits",
+                    self.lock_body_physique,
+                    Action::ToggleLockPhysique,
+                    "Automatically re-applies your Fat, Muscle & Height whenever you change outfits!",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Quick Physique Presets---"));
+                items.push(MenuItem::option("Preset: Skinny / Lean", Action::ApplyPhysiqueQuickPreset(0), "Fat -1.00 | Muscle 0.00 | Scale 1.00x", true));
+                items.push(MenuItem::option("Preset: Athletic / Fit", Action::ApplyPhysiqueQuickPreset(1), "Fat -0.25 | Muscle +0.75 | Scale 1.00x", true));
+                items.push(MenuItem::option("Preset: Shredded / Ripped", Action::ApplyPhysiqueQuickPreset(2), "Fat -0.75 | Muscle +1.25 | Scale 1.00x", true));
+                items.push(MenuItem::option("Preset: Bodybuilder / Jacked", Action::ApplyPhysiqueQuickPreset(3), "Fat +0.20 | Muscle +1.60 | Scale 1.05x", true));
+                items.push(MenuItem::option("Preset: Heavy / Max Fat", Action::ApplyPhysiqueQuickPreset(4), "Fat +1.40 | Muscle 0.00 | Scale 1.00x", true));
+                items.push(MenuItem::option("Preset: Absolute Unit (Hulk)", Action::ApplyPhysiqueQuickPreset(5), "Fat +0.85 | Muscle +1.75 | Scale 1.25x", true));
+                items.push(MenuItem::option("Reset Body to Default", Action::ResetBodyPhysique, "Resets Fat (0.00), Muscle (0.00) & Scale (1.00x) back to default!", true));
+                items.push(MenuItem::sep("---Engine Body Build Presets (0-15)---"));
+                items.push(MenuItem::slider(
+                    "Native Body Build Preset",
+                    format!("Build #{} / 16", self.body_preset_idx),
+                    Action::CycleNativeBodyPreset,
+                    "Steps across all 16 native engine body-morph presets from body_morph_table!",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Apply Selected Engine Build",
+                    Action::ApplyNativeBodyPreset,
+                    "Applies the chosen native body-morph preset directly to your character!",
+                    true,
+                ));
             }
 
             SubmenuId::PlayerAnimations => {
@@ -3710,6 +4018,9 @@ impl MenyooState {
             SubmenuId::PedSpawner => {
                 let (_, wep_name) = self.selected_ped_weapon();
                 let role_lbl = PED_SPAWN_ROLES[(self.ped_spawn_role as usize) % PED_SPAWN_ROLES.len()];
+                items.push(MenuItem::submenu("Play As Any Ped (Skin Changer)", SubmenuId::PlayerModelChanger, "Become any live ped skin/model from the game catalog instead of spawning an NPC!", true));
+                items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Sets configured ped density globals to zero; existing NPCs are not deleted.", true));
+                items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density across all 6 globals (0.00x Ghost Town - 3.00x Packed)", true));
                 items.push(MenuItem::sep("---Armed Squad & Combat AI (LIVE)---"));
                 items.push(MenuItem::tag("Active Defenders", format!("{}", hook::bodyguard_count()), "Armed bodyguards in your squad protecting you & fighting threats", true));
                 items.push(MenuItem::tag("Active Attackers", format!("{}", hook::attacker_count()), "Armed hostile hitmen actively hunting you & your defenders", true));
@@ -4744,12 +5055,22 @@ impl MenyooState {
                 if !proxy {
                     items.push(MenuItem::toggle("EMP / Blackout Mode", self.emp_blackout, Action::ToggleEmpBlackout, "Blackout indirect lighting across Metro City", true));
                 }
+                items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Sets configured ped density globals to zero; existing NPCs are not deleted.", true));
+                items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density across all 6 globals (0.00x Ghost Town - 3.00x Packed)", true));
+                items.push(MenuItem::toggle("Decreased Ped Population (0.15x)", self.decrease_peds, Action::ToggleDecreasePeds, "Quick shortcut setting all 6 ped density globals to 0.15x (restores 1.00x OFF)", true));
+                items.push(MenuItem::toggle("Disable All Traffic (Empty Roads)", self.disable_all_traffic, Action::ToggleDisableAllTraffic, "Sets configured traffic density to zero; existing cars are not deleted.", true));
+                items.push(MenuItem::slider("Traffic Density Multiplier", format!("{:.2}x", self.veh_density), Action::AdjustVehDensity, "LIVE street traffic density (0.00x Empty - 3.00x Rush Hour)", true));
+                items.push(MenuItem::toggle("Decreased Vehicle Population (0.15x)", self.decrease_vehs, Action::ToggleDecreaseVehs, "Quick shortcut setting vehicle traffic density globals to 0.15x", true));
+                items.push(MenuItem::sep("---World LOD (Level of Detail) (LIVE)---"));
+                items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "LIVE native OverrideLodscaleThisFrame (0.10x Ultra-Low/FPS - 1.00x Native - 3.00x Ultra Detail)!", true));
+                items.push(MenuItem::option("LOD Preset: 0.25x Ultra Performance", Action::SetLodScalePreset(25), "Drops distant geometry & foliage to aggressive low-poly LODs for max FPS!", true));
+                items.push(MenuItem::option("LOD Preset: 0.50x Low Detail", Action::SetLodScalePreset(50), "Halves LOD draw-detail threshold for smoother performance!", true));
+                items.push(MenuItem::option("LOD Preset: 1.00x Native Default", Action::SetLodScalePreset(100), "Restores standard engine LOD scale (1.00x)!", true));
+                items.push(MenuItem::option("LOD Preset: 1.75x High Detail", Action::SetLodScalePreset(175), "Pushes high-detail 3D meshes & trees 1.75x farther out!", true));
+                items.push(MenuItem::option("LOD Preset: 2.50x Ultra Sharp", Action::SetLodScalePreset(250), "Pushes full-detail geometry & foliage 2.50x farther into the distance!", true));
+                items.push(MenuItem::sep("---Flight, Hydraulics & Explosions---"));
                 items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo free flight across Metro", true));
                 items.push(MenuItem::toggle("Jump-Around Mode", self.jump_around, Action::ToggleJumpAround, "Hydraulic lowrider bounce on your current vehicle!", true));
-                items.push(MenuItem::toggle("Decreased Ped Population", self.decrease_peds, Action::ToggleDecreasePeds, "LIVE sets CPedPopulation density globals to 0.15x (restores 1.0x OFF)", true));
-                items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density (0.00x Ghost Town - 2.00x Packed)", true));
-                items.push(MenuItem::toggle("Decreased Vehicle Population", self.decrease_vehs, Action::ToggleDecreaseVehs, "LIVE sets CVehiclePopulation traffic density globals to 0.15x", true));
-                items.push(MenuItem::slider("Traffic Density Multiplier", format!("{:.2}x", self.veh_density), Action::AdjustVehDensity, "LIVE street traffic density (0.00x Empty - 2.00x Rush Hour)", true));
                 items.push(MenuItem::toggle("Meteor Shower Mode", self.meteor_shower, Action::ToggleMeteorShower, "LIVE fiery sky & ground explosions raining around player via AddExplosion!", true));
                 items.push(MenuItem::option("Trigger Explosion Ahead", Action::TriggerExplosionAhead, "Spawns one live fireball 16m ahead of player via AddExplosion", true));
             }
@@ -4777,6 +5098,7 @@ impl MenyooState {
                     items.push(MenuItem::toggle("Native Sandbox Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Engine-native gfx_set_nightvision_fx hardware night vision!", true));
                     items.push(MenuItem::toggle("Native Sandbox Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Engine-native gfx_set_thermal_fx hardware FLIR heat vision!", true));
                     items.push(MenuItem::slider("Live Camera FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg vertical FOV override (35-115 deg, 0 = Default)!", true));
+                    items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "LIVE native OverrideLodscaleThisFrame (0.10x Low/FPS - 1.00x Default - 3.00x Ultra)!", true));
                 }
                 items.push(MenuItem::sep("---D3D12 HLSL Color Grading---"));
                 items.push(MenuItem::slider("Filter Intensity", format!("{}%", (self.cfg.vision_strength * 100.0).round() as u32), Action::AdjustVisionStrength, "HLSL Post-FX filter blend strength (10% - 100%)", true));
@@ -7078,6 +7400,8 @@ impl MenyooState {
                 self.scanner.last_status = "Cleared scan results.".into();
             }
             Action::ToggleDecreasePeds => {
+                self.disable_all_npcs = false;
+                self.sync_hook_loops();
                 self.decrease_peds = !self.decrease_peds;
                 self.ped_density = if self.decrease_peds { 0.15 } else { 1.0 };
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
@@ -7093,6 +7417,8 @@ impl MenyooState {
                 );
             }
             Action::ToggleDecreaseVehs => {
+                self.disable_all_traffic = false;
+                self.sync_hook_loops();
                 self.decrease_vehs = !self.decrease_vehs;
                 self.veh_density = if self.decrease_vehs { 0.15 } else { 1.0 };
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
@@ -7109,8 +7435,12 @@ impl MenyooState {
             }
             Action::AdjustPedDensity => {
                 self.ped_density = ((self.ped_density + step_dir as f32 * 0.05) * 20.0).round() / 20.0;
-                self.ped_density = self.ped_density.clamp(0.0, 2.0);
+                self.ped_density = self.ped_density.clamp(0.0, 3.0);
                 self.decrease_peds = self.ped_density < 0.5;
+                if self.ped_density > 0.01 && self.disable_all_npcs {
+                    self.disable_all_npcs = false;
+                    self.sync_hook_loops();
+                }
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) && !hook::is_installed() {
                     let _ = trainer::direct_set_ped_density(base, &self.rvas, self.ped_density);
@@ -7118,8 +7448,12 @@ impl MenyooState {
             }
             Action::AdjustVehDensity => {
                 self.veh_density = ((self.veh_density + step_dir as f32 * 0.05) * 20.0).round() / 20.0;
-                self.veh_density = self.veh_density.clamp(0.0, 2.0);
+                self.veh_density = self.veh_density.clamp(0.0, 3.0);
                 self.decrease_vehs = self.veh_density < 0.5;
+                if self.veh_density > 0.01 && self.disable_all_traffic {
+                    self.disable_all_traffic = false;
+                    self.sync_hook_loops();
+                }
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) && !hook::is_installed() {
                     let _ = trainer::direct_set_veh_density(base, &self.rvas, self.veh_density);
@@ -8099,6 +8433,178 @@ impl MenyooState {
                     let o = self.live_outfits[self.active_outfit_idx].clone();
                     let _ = hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(o.handle));
                 }
+            }
+            Action::BecomePlayerSkin(idx) => {
+                if let Some(p) = self.live_peds.get(idx).cloned() {
+                    if hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(p.hash64)) {
+                        self.active_skin_label = p.name.clone();
+                        self.push_toast(
+                            "Skin Changer",
+                            "Swapping Player Skin",
+                            &format!("Becoming {} (0x{:016X}) — outfits auto-refresh after swap!", p.name, p.hash64),
+                            Duration::from_secs(4),
+                            true,
+                        );
+                    }
+                }
+            }
+            Action::RestoreOriginalSkin => {
+                if hook::enqueue(MainThreadCmd::RestoreOriginalPlayerSkin) {
+                    self.active_skin_label = "Original Story Character".into();
+                    self.push_toast(
+                        "Skin Changer",
+                        "Restoring Original Skin",
+                        "Swapping back to your original Story Mode character!",
+                        Duration::from_secs(3),
+                        true,
+                    );
+                }
+            }
+            Action::CycleSkinFilter => {
+                self.skin_filter_idx = ((self.skin_filter_idx as i32 + step_dir).rem_euclid(4)) as usize;
+            }
+            Action::ClearSkinSearch => {
+                self.skin_search.clear();
+                self.current_op = 0;
+                self.clamp_selection(true);
+            }
+            Action::AdjustBodyFat => {
+                self.body_fat = ((self.body_fat + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
+                self.body_fat = self.body_fat.clamp(-1.50, 2.00);
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: self.body_fat,
+                    muscle: self.body_muscle,
+                });
+            }
+            Action::AdjustBodyMuscle => {
+                self.body_muscle = ((self.body_muscle + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
+                self.body_muscle = self.body_muscle.clamp(-0.50, 2.00);
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: self.body_fat,
+                    muscle: self.body_muscle,
+                });
+            }
+            Action::AdjustBodyPhysiqueScale => {
+                self.body_physique_scale =
+                    ((self.body_physique_scale + step_dir as f32 * 0.05) * 20.0).round() / 20.0;
+                self.body_physique_scale = self.body_physique_scale.clamp(0.50, 2.00);
+                let _ = hook::enqueue(MainThreadCmd::SetPedPhysiqueScale(self.body_physique_scale));
+            }
+            Action::ToggleLockPhysique => {
+                self.lock_body_physique = !self.lock_body_physique;
+                self.sync_hook_loops();
+                self.push_toast(
+                    "Body Physique",
+                    if self.lock_body_physique { "Physique Lock ON" } else { "Physique Lock OFF" },
+                    if self.lock_body_physique {
+                        "Fat, Muscle & Height stay locked across outfit swaps!"
+                    } else {
+                        "Unlocked physique auto-reapply."
+                    },
+                    Duration::from_secs(3),
+                    self.lock_body_physique,
+                );
+            }
+            Action::ApplyPhysiqueQuickPreset(kind) => {
+                let (lbl, fat, mus, sc) = match kind {
+                    0 => ("Skinny / Lean", -1.00f32, 0.00f32, 1.00f32),
+                    1 => ("Athletic / Fit", -0.25, 0.75, 1.00),
+                    2 => ("Shredded / Ripped", -0.75, 1.25, 1.00),
+                    3 => ("Bodybuilder / Jacked", 0.20, 1.60, 1.05),
+                    4 => ("Heavy / Max Fat", 1.40, 0.00, 1.00),
+                    _ => ("Absolute Unit (Hulk)", 0.85, 1.75, 1.25),
+                };
+                self.body_fat = fat;
+                self.body_muscle = mus;
+                self.body_physique_scale = sc;
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle { fat, muscle: mus });
+                let _ = hook::enqueue(MainThreadCmd::SetPedPhysiqueScale(sc));
+                self.push_toast(
+                    "Body Physique",
+                    lbl,
+                    &format!("Fat {fat:+.2} | Muscle {mus:+.2} | Scale {sc:.2}x"),
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::CycleNativeBodyPreset => {
+                self.body_preset_idx = ((self.body_preset_idx as i32 + step_dir).rem_euclid(16)) as usize;
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyPresetIdx(self.body_preset_idx));
+            }
+            Action::ApplyNativeBodyPreset => {
+                let _ = hook::enqueue(MainThreadCmd::ApplyBodyPresetIdx(self.body_preset_idx));
+                self.push_toast(
+                    "Body Physique",
+                    "Engine Build Preset",
+                    &format!("Applied Native Body Build Preset #{}", self.body_preset_idx),
+                    Duration::from_secs(3),
+                    true,
+                );
+            }
+            Action::ResetBodyPhysique => {
+                self.body_fat = 0.0;
+                self.body_muscle = 0.0;
+                self.body_physique_scale = 1.0;
+                let _ = hook::enqueue(MainThreadCmd::ResetBodyMorphs);
+                self.push_toast("Body Physique", "Reset Default", "Restored Fat (0.00), Muscle (0.00) & Scale (1.00x)!", Duration::from_secs(3), false);
+            }
+            Action::ToggleDisableAllNpcs => {
+                self.disable_all_npcs = !self.disable_all_npcs;
+                self.ped_density = if self.disable_all_npcs { 0.0 } else { 1.0 };
+                self.decrease_peds = self.disable_all_npcs;
+                self.sync_hook_loops();
+                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) && !hook::is_installed() {
+                    let _ = trainer::direct_set_ped_density(base, &self.rvas, self.ped_density);
+                }
+                self.push_toast(
+                    "Population",
+                    if self.disable_all_npcs { "All NPCs Disabled" } else { "NPCs Restored" },
+                    if self.disable_all_npcs {
+                        "Ghost Town requested — 0.00x ped density; existing NPCs remain."
+                    } else {
+                        "Restored ped density to 1.00x."
+                    },
+                    Duration::from_secs(3),
+                    self.disable_all_npcs,
+                );
+            }
+            Action::ToggleDisableAllTraffic => {
+                self.disable_all_traffic = !self.disable_all_traffic;
+                self.veh_density = if self.disable_all_traffic { 0.0 } else { 1.0 };
+                self.decrease_vehs = self.disable_all_traffic;
+                self.sync_hook_loops();
+                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) && !hook::is_installed() {
+                    let _ = trainer::direct_set_veh_density(base, &self.rvas, self.veh_density);
+                }
+                self.push_toast(
+                    "Population",
+                    if self.disable_all_traffic { "All Traffic Disabled" } else { "Traffic Restored" },
+                    if self.disable_all_traffic {
+                        "Empty Roads requested — 0.00x traffic density; existing cars remain."
+                    } else {
+                        "Restored traffic density to 1.00x."
+                    },
+                    Duration::from_secs(3),
+                    self.disable_all_traffic,
+                );
+            }
+            Action::AdjustLodScale => {
+                self.lod_scale = ((self.lod_scale + step_dir as f32 * 0.05) * 20.0).round() / 20.0;
+                self.lod_scale = self.lod_scale.clamp(0.10, 3.00);
+                let _ = hook::enqueue(MainThreadCmd::SetLodScale(self.lod_scale));
+            }
+            Action::SetLodScalePreset(pct) => {
+                self.lod_scale = (f32::from(pct) / 100.0).clamp(0.10, 3.00);
+                let _ = hook::enqueue(MainThreadCmd::SetLodScale(self.lod_scale));
+                self.push_toast(
+                    "World LOD Scale",
+                    &format!("LOD {:.2}x", self.lod_scale),
+                    "Updated live engine OverrideLodscaleThisFrame!",
+                    Duration::from_secs(3),
+                    (self.lod_scale - 1.0).abs() > 0.01,
+                );
             }
             Action::AdjustWeatherIntensity => {
                 self.weather_intensity = ((self.weather_intensity + step_dir as f32 * 0.1) * 10.0).round() / 10.0;

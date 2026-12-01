@@ -937,7 +937,147 @@ fn maybe_run_proxy_verify(base: usize) {
 
     // 4. Optional First-Person Mode + Full New Features live GPU visual proof!
     let mut fp_report = String::new();
-    if std::env::var_os("MENYOO_DX12_PROXY_VERIFY_FP").is_some()
+    if std::env::var_os("MENYOO_DX12_PROXY_PROBE_NEW5").is_some()
+        && menyoo_dx12::hook::is_installed()
+    {
+        let stuff = menyoo_dx12::config::resolve_stuff_dir();
+        let rvas = menyoo_dx12::trainer::RvaTable::load(&stuff);
+        let fp_dl = Instant::now() + Duration::from_secs(75);
+        while Instant::now() < fp_dl {
+            if let Some((_, _, _, cam_p)) = menyoo_dx12::trainer::read_camera_mat34(base as u64, &rvas)
+                && let Some(ped) = menyoo_dx12::trainer::safe_read::<u64>(base + rvas.local_player_ped as usize)
+                && ped > 0x10000
+                && let Some((_, _, _, ped_p)) = menyoo_dx12::trainer::read_entity_basis_and_pos(ped, &rvas)
+            {
+                let d2 = (cam_p[0] - ped_p[0]).powi(2)
+                    + (cam_p[1] - ped_p[1]).powi(2)
+                    + (cam_p[2] - ped_p[2]).powi(2);
+                if d2 < 225.0 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        std::thread::sleep(Duration::from_secs(5));
+
+        let mut log = String::new();
+        // Clear any spawn lean scenario & nudge ped slightly back onto the open floor for clear full-body shots!
+        if let Some(ped) = menyoo_dx12::trainer::safe_read::<u64>(base + rvas.local_player_ped as usize)
+            && ped > 0x10000
+            && let Some((_, fwd, _, ppos)) = menyoo_dx12::trainer::read_entity_basis_and_pos(ped, &rvas)
+        {
+            let flen = fwd[0].hypot(fwd[1]).max(0.001);
+            let target = [ppos[0] - (fwd[0] / flen) * 1.4, ppos[1] - (fwd[1] / flen) * 1.4, ppos[2] + 0.15];
+            menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::Teleport(target));
+            std::thread::sleep(Duration::from_millis(900));
+        }
+
+        // 1. Baseline full-body shot + Production Fat & Muscle & Scale Verification!
+        let classified = menyoo_dx12::trainer::classify_body_morph_axes(base as u64, &rvas);
+        log.push_str(&format!(
+            "classified_axes: fat={} belly={} muscle={} all={} presets={}\n",
+            classified.fat_ids.len(),
+            classified.belly_ids.len(),
+            classified.muscle_ids.len(),
+            classified.all_ids.len(),
+            classified.presets.len(),
+        ));
+        let _ = wait_png("p3_00_base.png");
+        // Max Fat (+1.50 Fat, 0.00 Muscle)
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::ApplyBodyFatMuscle { fat: 1.50, muscle: 0.0 });
+        std::thread::sleep(Duration::from_millis(700));
+        let _ = wait_png("p3_fat_max.png");
+        // Shredded / Max Muscle (-0.85 Fat, +1.50 Muscle)
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::ApplyBodyFatMuscle { fat: -0.85, muscle: 1.50 });
+        std::thread::sleep(Duration::from_millis(700));
+        let _ = wait_png("p3_muscle_max.png");
+        // Skinny (-1.20 Fat, 0.00 Muscle)
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::ApplyBodyFatMuscle { fat: -1.20, muscle: 0.0 });
+        std::thread::sleep(Duration::from_millis(700));
+        let _ = wait_png("p3_skinny.png");
+        // Giant Scale (1.28x) + Reset!
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::SetPedPhysiqueScale(1.28));
+        std::thread::sleep(Duration::from_millis(650));
+        let _ = wait_png("p3_scale_giant.png");
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::ResetBodyMorphs);
+        std::thread::sleep(Duration::from_millis(550));
+
+        // 2. Production LOD Scale (0.15x Low vs 2.50x High vs 1.00x Reset)
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::SetLodScale(0.15));
+        std::thread::sleep(Duration::from_millis(800));
+        let lod_low_ok = wait_png("p3_lod_low.png");
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::SetLodScale(2.50));
+        std::thread::sleep(Duration::from_millis(800));
+        let lod_high_ok = wait_png("p3_lod_high.png");
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::SetLodScale(1.0));
+        std::thread::sleep(Duration::from_millis(400));
+        log.push_str(&format!("lod_low={lod_low_ok} lod_high={lod_high_ok}\n"));
+
+        // 3. Production Outfit-by-Numeric-ID (`#15` -> black tee + blue shorts!)
+        let outfits = menyoo_dx12::trainer::scan_live_player_outfits(base as u64, &rvas);
+        log.push_str(&format!("live_outfits_count={}\n", outfits.len()));
+        if let Some((idx, hash32)) = menyoo_dx12::trainer::resolve_outfit_id_input("#15", &outfits) {
+            menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::ApplyPedOutfitHandle(hash32));
+            std::thread::sleep(Duration::from_millis(2100));
+            let ok = wait_png("p3_outfit_id15.png");
+            log.push_str(&format!("outfit_id_15: idx={idx:?} hash={hash32:#010x} png={ok}\n"));
+        }
+
+        // 4. Production Disable All NPCs + Traffic (verify 0 crashes & clean restore!)
+        let prev_ex = menyoo_dx12::hook::active_loop_mask_ex();
+        menyoo_dx12::hook::set_loop_mask_ex(
+            prev_ex | menyoo_dx12::hook::LOOP_EX_DISABLE_NPCS | menyoo_dx12::hook::LOOP_EX_DISABLE_TRAFFIC,
+        );
+        std::thread::sleep(Duration::from_millis(900));
+        menyoo_dx12::hook::set_loop_mask_ex(prev_ex);
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::SetPedDensity(1.0));
+        menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::SetVehDensity(1.0));
+        std::thread::sleep(Duration::from_millis(300));
+        log.push_str("disable_npcs_traffic_ok=true\n");
+
+        // 5. Production Player Skin Changer (swap to alternate player ped, scan its outfits, apply one, restore original!)
+        let peds = menyoo_dx12::trainer::scan_live_ped_catalog(base as u64, &rvas);
+        let cur_ped_before = menyoo_dx12::trainer::safe_read::<u64>(base + rvas.local_player_ped as usize).unwrap_or(0);
+        let cur_h64 = (cur_ped_before > 0x10000)
+            .then(|| menyoo_dx12::trainer::safe_read::<u64>((cur_ped_before + 0x20) as usize))
+            .flatten()
+            .filter(|&mi| mi > 0x10000)
+            .and_then(|mi| menyoo_dx12::trainer::safe_read::<u64>((mi + 0x60) as usize))
+            .unwrap_or(0);
+        if let Some(target_skin) = peds.iter().find(|p| p.hash64 != 0 && p.hash64 != cur_h64 && p.name.contains("Player") && p.name.contains("Loaded")).cloned() {
+            let seq0 = menyoo_dx12::hook::player_skin_swap_seq();
+            menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::SetPlayerSkinHash64(target_skin.hash64));
+            let sdl = Instant::now() + Duration::from_secs(7);
+            while Instant::now() < sdl && menyoo_dx12::hook::player_skin_swap_seq() == seq0 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            std::thread::sleep(Duration::from_millis(2200));
+            let skin_ok = wait_png("p3_skin_alt_player.png");
+            let alt_outfits = menyoo_dx12::trainer::scan_live_player_outfits(base as u64, &rvas);
+            let mut alt_outfit_ok = false;
+            if let Some(lo) = alt_outfits.get(10).or_else(|| alt_outfits.first()) {
+                menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::ApplyPedOutfitHandle(lo.handle));
+                std::thread::sleep(Duration::from_millis(2100));
+                alt_outfit_ok = wait_png("p3_skin_alt_outfit.png");
+            }
+            log.push_str(&format!(
+                "skin_alt={} ({:#x}) png={skin_ok} alt_outfits={} alt_outfit_png={alt_outfit_ok}\n",
+                target_skin.name,
+                target_skin.hash64,
+                alt_outfits.len(),
+            ));
+            let seq_r = menyoo_dx12::hook::player_skin_swap_seq();
+            menyoo_dx12::hook::enqueue(menyoo_dx12::hook::MainThreadCmd::RestoreOriginalPlayerSkin);
+            let rdl = Instant::now() + Duration::from_secs(7);
+            while Instant::now() < rdl && menyoo_dx12::hook::player_skin_swap_seq() == seq_r {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            std::thread::sleep(Duration::from_millis(1800));
+            let rest_ok = wait_png("p3_skin_restored.png");
+            log.push_str(&format!("skin_restored seq={} png={rest_ok}\n", menyoo_dx12::hook::player_skin_swap_seq()));
+        }
+        fp_report = log;
+    } else if std::env::var_os("MENYOO_DX12_PROXY_VERIFY_FP").is_some()
         && menyoo_dx12::hook::is_installed()
     {
         // Wait until live 3rd-person gameplay begins (camera lands < 15m behind local player ped!).
