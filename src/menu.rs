@@ -3422,7 +3422,7 @@ impl MenyooState {
                 let native_enabled = nf::enabled(&self.rvas);
                 let native_active = native_enabled && hook::is_installed();
                 items.push(MenuItem::tag("Active Character", nf::active_character().filter(|_| native_active).map(nf::character_name).unwrap_or("Not detected").into(), "Automatically follows the current Story Mode character", true));
-                items.push(MenuItem::submenu("Fitness & Attributes", SubmenuId::FitnessStats, "Permanent attributes of the automatically detected character", true));
+                items.push(MenuItem::submenu("Fitness & Attributes", SubmenuId::FitnessStats, "Bar capacities and read-only Fitness level stats for the active character", true));
                 items.push(MenuItem::sep("---Resource Refills---"));
                 items.push(MenuItem::option("Refill All Survival Bars (Engine)", Action::ReplenishAllCores, "Request all mapped engine refills; does not increase permanent attributes", true));
                 for (flag, name, desc, native) in [
@@ -3469,6 +3469,19 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Never Lose Hat / Props", self.player_keep_props, Action::TogglePedConfigFlag(310), "Clears PCF_CanLosePropsOnDamage (310) so hats & shades stay on!", true));
                 items.push(MenuItem::toggle("Force Stealth Stance", self.player_stealth_stance, Action::TogglePedConfigFlag(123), "Sets PCF_RequestStealthMovement (123) for instant crouch-stealth!", true));
                 items.push(MenuItem::toggle("Zero-G Floating Ragdoll", self.player_zero_g_ragdoll, Action::TogglePedConfigFlag(477), "Sets PCF_RagdollFloatsIndefinitely (477) for hilarious floating ragdolls!", true));
+                items.push(MenuItem::sep("---Focus Diagnostics---"));
+                items.push(MenuItem::option("Inspect Focus", Action::FitnessNative(F::ProbeFocus), "Read both documented ability slots and saved attribute 24 without writing", native_active));
+                let focus = if native_active { nf::focus_snapshot() } else { None };
+                let flag = |value: Option<bool>| match value { Some(true) => "Yes", Some(false) => "No", None => "?" };
+                for i in 0..2 {
+                    let value = focus.map(|s| {
+                        let slot = s.slots[i];
+                        let meter = slot.meter.map(|v| format!("{v:.3}")).unwrap_or("N/A".into());
+                        format!("{}/{}/{}", flag(slot.enabled), flag(slot.active), meter)
+                    }).unwrap_or("Not read".into());
+                    items.push(MenuItem::tag(&format!("Focus Slot {i}"), value, "Last probe: enabled / active / raw meter", true));
+                }
+                items.push(MenuItem::tag("Saved Meter (Slot 24)", focus.and_then(|s| s.saved_meter).map(|v| v.to_string()).unwrap_or("Not read".into()), "Candidate persistent meter field; not proof of the live HUD value", true));
                 items.push(MenuItem::sep("---Diagnostics---"));
                 items.push(MenuItem::tag("Native Backend", if native_active { nf::context_status().into() } else { "Disabled".into() }, "Script-native refills and buffs", true));
                 items.push(MenuItem::tag("Last Engine Refill", format!("0x{:02X} / 0x{:02X}", d.refill_issued, d.refill_request), "Issued/requested: health 01, armor 02, stamina 04, cores 08, special cores 10, focus 20, metabolism 40", true));
@@ -3482,12 +3495,20 @@ impl MenyooState {
                 let snap = if active { nf::snapshot() } else { None };
                 items.push(MenuItem::tag("Active Character", nf::active_character().filter(|_| active).map(nf::character_name).unwrap_or("Detecting...").into(), "Automatically refreshed while this menu is open; writes resolve the active character again", true));
                 items.push(MenuItem::tag("Native Backend", if active { nf::context_status().into() } else { "Disabled".into() }, "Opt-in Scarlett script hook", true));
-                items.push(MenuItem::option("Refresh Attributes", Action::FitnessNative(F::Probe), "Read the current protagonist immediately", active));
-                items.push(MenuItem::option("Max All Attributes", Action::FitnessNative(F::Progress {mask:15,max:true}), "Set all four active character attributes to 100; permanent change", active));
+                items.push(MenuItem::sep("---Fitness Levels (Read Only)---"));
+                items.push(MenuItem::option("Read Fitness Levels", Action::FitnessNative(F::ProbeLevels), "Read saved currentlevel stats; live physique can differ", active));
+                let levels = if active { nf::level_snapshot() } else { None };
+                for (i, name) in nf::LEVEL_NAMES.into_iter().enumerate() {
+                    let value = levels.and_then(|s| s.levels[i]).map(|v| format!("{} / {}", v + 1, nf::LEVEL_MAX[i] + 1)).unwrap_or("Not read".into());
+                    items.push(MenuItem::tag(name, value, "Saved stat displayed as a one-based level; not verified against the Fitness app", true));
+                }
+                items.push(MenuItem::sep("---Bar Capacities---"));
+                items.push(MenuItem::option("Refresh Capacities", Action::FitnessNative(F::Probe), "Read the current protagonist immediately", active));
+                items.push(MenuItem::option("Max All Capacities", Action::FitnessNative(F::Progress {mask:15,max:true}), "Set all four active character bar capacities to 100; permanent change", active));
                 for (kind,name) in nf::NAMES.into_iter().enumerate() {
                     let value = snap.map(|s| format!("{} / {}",s.current[kind],s.paired[kind])).unwrap_or("Not read".into());
                     items.push(MenuItem::sep(&format!("---{name}---")));
-                    items.push(MenuItem::tag("Rank / Paired Rank", value, "Current and paired rank (0-100); not the Fitness app level", true));
+                    items.push(MenuItem::tag("Rank / Paired Rank", value, "Current and paired capacity ranks (0-100); not the Fitness app level", true));
                     items.push(MenuItem::option(&format!("{name} +10"),Action::FitnessNative(F::Progress {mask:1 << kind,max:false}),"Raise both paired ranks by 10, capped at 100; synchronize persistent statistics",active));
                     items.push(MenuItem::option(&format!("Max {name}"),Action::FitnessNative(F::Progress {mask:1 << kind,max:true}),"Set both paired ranks and save stats to 100",active));
                 }
@@ -3518,8 +3539,9 @@ impl MenyooState {
                 let mask = if hook::is_installed() { d.cash_valid } else { 0 };
                 let show = |bit, value| if mask & bit != 0 { fmt_dollars(value) } else { "Unavailable".into() };
                 items.push(MenuItem::tag("Pocket Cash", show(1, d.cash_pocket), "Last validated balance query; not an assumed zero", true));
-                items.push(MenuItem::tag(if mask & 16 != 0 { "Other Accounts" } else { "Wallet Slot" }, show(2, d.cash_wallet), "Distinct account balances, not duplicated aliases", true));
-                items.push(MenuItem::tag("Bank / Stash", show(4, d.cash_bank), "Read-only title stash or configured bank balance; deposits unavailable", true));
+                items.push(MenuItem::tag(if mask & 16 != 0 { "Other Accounts" } else { "Wallet Slot" }, show(2, d.cash_wallet), "Title residual after subtracting pocket, bank and stash; otherwise configured wallet slot", true));
+                items.push(MenuItem::tag("Bank", show(4, d.cash_bank), "Read-only bank balance; deposits unavailable", true));
+                items.push(MenuItem::tag("Safehouse Stash", show(32, d.cash_stash), "Distinct read-only stash; unavailable in configured-slot fallback", true));
                 items.push(MenuItem::tag(
                     if mask & 16 != 0 { "Title Total" } else { "Configured Slot Total" },
                     show(8, d.cash_total),
@@ -8648,8 +8670,10 @@ mod cash_menu_tests {
             }).collect();
             assert_eq!(grants, vec![amount]);
             assert!(items.iter().all(|item| !item.label.contains("(Direct)")));
-            let bank = items.iter().find(|item| item.label == "Bank / Stash").expect("bank balance");
-            assert!(matches!(bank.action, Action::None));
+            for label in ["Bank", "Safehouse Stash"] {
+                let item = items.iter().find(|item| item.label == label).expect("read-only balance");
+                assert!(matches!(item.action, Action::None));
+            }
         }
     }
 }

@@ -911,9 +911,10 @@ static DIAG_REMOVE_WEPS_CALLS: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_REMOVE_TX: AtomicU32 = AtomicU32::new(0);
 static DIAG_CASH_WALLET: AtomicI64 = AtomicI64::new(0);
 static DIAG_CASH_BANK: AtomicI64 = AtomicI64::new(0);
+static DIAG_CASH_STASH: AtomicI64 = AtomicI64::new(0);
 static DIAG_CASH_POCKET: AtomicI64 = AtomicI64::new(0);
 static DIAG_CASH_TOTAL: AtomicI64 = AtomicI64::new(0);
-// bit 0 pocket, 1 other/wallet, 2 bank/stash, 3 total; bit 4 title getters.
+// bit 0 pocket, 1 other/wallet, 2 bank, 3 total, 4 title getters, 5 stash.
 static DIAG_CASH_VALID: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_NEON_APPLIED: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_WARDROBE_SEED: AtomicU32 = AtomicU32::new(0);
@@ -1039,6 +1040,7 @@ pub struct LiveDiagSnapshot {
     pub last_remove_tx: u32,
     pub cash_wallet: i64,
     pub cash_bank: i64,
+    pub cash_stash: i64,
     pub cash_pocket: i64,
     pub cash_total: i64,
     pub cash_valid: u32,
@@ -1161,6 +1163,7 @@ pub fn live_diag_snapshot() -> LiveDiagSnapshot {
         last_remove_tx: DIAG_LAST_REMOVE_TX.load(Ordering::Relaxed),
         cash_wallet: DIAG_CASH_WALLET.load(Ordering::Relaxed),
         cash_bank: DIAG_CASH_BANK.load(Ordering::Relaxed),
+        cash_stash: DIAG_CASH_STASH.load(Ordering::Relaxed),
         cash_pocket: DIAG_CASH_POCKET.load(Ordering::Relaxed),
         cash_total: DIAG_CASH_TOTAL.load(Ordering::Relaxed),
         cash_valid: DIAG_CASH_VALID.load(Ordering::Acquire),
@@ -7543,10 +7546,12 @@ fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
     if read_local_ped(base, rvas).is_none() { return; }
     if let Some(b) = crate::wallet::read_balances(base) {
         DIAG_CASH_POCKET.store(b.cash, Ordering::Relaxed);
-        DIAG_CASH_BANK.store(b.stash, Ordering::Relaxed);
+        // The title bank and stash getters are distinct. Never label stash as bank.
+        DIAG_CASH_BANK.store(b.bank, Ordering::Relaxed);
+        DIAG_CASH_STASH.store(b.stash, Ordering::Relaxed);
         DIAG_CASH_WALLET.store(b.other_accounts().unwrap_or(0), Ordering::Relaxed);
         DIAG_CASH_TOTAL.store(b.total, Ordering::Relaxed);
-        DIAG_CASH_VALID.store(0x1F, Ordering::Release);
+        DIAG_CASH_VALID.store(0x3F, Ordering::Release);
         return;
     }
     if rvas.fn_inv_get_currency_balance == 0 || rvas.currency_cash_hash == 0 { return; }

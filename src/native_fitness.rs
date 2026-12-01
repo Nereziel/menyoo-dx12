@@ -19,6 +19,8 @@ use windows_sys::Win32::System::Memory::{
 #[derive(Clone, Copy, Debug)]
 pub enum FitnessAction {
     Probe,
+    ProbeFocus,
+    ProbeLevels,
     AutoProbe { attributes: bool },
     Progress { mask: u8, max: bool },
     Boost { kind: u8, on: bool },
@@ -29,7 +31,13 @@ pub enum FitnessAction {
     SetArmor,
     GrantCash(i64),
 }
-pub const NAMES: [&str; 4] = ["Health", "Stamina", "Melee", "Focus"];
+pub const NAMES: [&str; 4] = ["Health Capacity", "Stamina Capacity", "Melee Stamina Capacity", "Focus Capacity"];
+pub const LEVEL_NAMES: [&str; 3] = ["Strength", "Cardio", "Focus"];
+pub const LEVEL_MAX: [i32; 3] = [4, 3, 3];
+// Independent save analysis corroborates currentlevel.(muscle/cardio/focus).
+// These are saved stat IDs, not live Physique record addresses.
+const LEVEL_KIND: u32 = 0x29BF_0DEE;
+const LEVEL_ITEMS: [u32; 3] = [0xBA36_579A, 0x151F_A137, 0xE391_E9E5];
 const CHARACTERS: [u32; 2] = [0x2FE5_AF54, 0x257E_5BAC]; // Lucia, Jason
 const STAT_SCOPES: [u32; 2] = [0xB363_4B85, 0x2535_0E5C];
 const ATTRIBUTE_ITEMS: [u32; 4] = [0x9DCA_FF51, 0xBCE5_4899, 0x5370_CE85, 0x3FCF_821A];
@@ -49,6 +57,7 @@ const PED_ID: Native = (0x0450_13E0, 0x2DFE_46C8_D8A0_DAA1); // GET_PLAYER_PED(c
 const EXISTS: Native = (0x03C0_7510, 0xD1F0_E988_2BD4_2914);
 // xboxsx-930: IS_SPECIAL_ABILITY_ENABLED(Ped, int slot), 3 argument cells / 1 return.
 const FOCUS_ENABLED: Native = (0x0450_3960, 0xA062_B76B_2193_7A68);
+const FOCUS_ACTIVE: Native = (0x0450_38E0, 0x8256_9A0F_4E9D_DC34);
 const FOCUS_GET: Native = (0x0450_1440, 0xCB46_5154_10D6_6217);
 const FOCUS_SET: Native = (0x0450_8320, 0x74C5_D2DA_F356_C98E);
 const ARMOR_GET: Native = (0x04BC_B960, 0x8A0D_0444_46E8_FB87);
@@ -73,6 +82,43 @@ pub struct FitnessSnapshot {
     pub paired: [i32; 4],
 }
 static SNAPSHOT: Mutex<Option<FitnessSnapshot>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug)]
+pub struct LevelSnapshot {
+    pub character: u32,
+    pub levels: [Option<i32>; 3],
+}
+static LEVEL_SNAPSHOT: Mutex<Option<LevelSnapshot>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FocusSlotSnapshot {
+    pub enabled: Option<bool>,
+    pub active: Option<bool>,
+    pub meter: Option<f32>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct FocusSnapshot {
+    pub character: u32,
+    pub slots: [FocusSlotSnapshot; 2],
+    pub saved_meter: Option<i32>,
+}
+static FOCUS_SNAPSHOT: Mutex<Option<FocusSnapshot>> = Mutex::new(None);
+
+fn clear_diagnostic_snapshots() {
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LEVEL_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *FOCUS_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn level_snapshot() -> Option<LevelSnapshot> {
+    let active = active_character()?;
+    LEVEL_SNAPSHOT.try_lock().ok().and_then(|s| *s).filter(|s| s.character == active)
+}
+
+pub fn focus_snapshot() -> Option<FocusSnapshot> {
+    let active = active_character()?;
+    FOCUS_SNAPSHOT.try_lock().ok().and_then(|s| *s).filter(|s| s.character == active)
+}
 static ACTIVE_PLAYER: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 static AUTO_INSTALL_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -89,14 +135,14 @@ pub fn active_character() -> Option<u32> {
 fn observe_character(id: u32) {
     let mut active = ACTIVE_PLAYER.lock().unwrap_or_else(|e| e.into_inner());
     if active.as_ref().map(|(old, _)| *old) != Some(id) {
-        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear_diagnostic_snapshots();
     }
     *active = Some((id, Instant::now()));
 }
 
 fn clear_observed_character() {
     *ACTIVE_PLAYER.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_diagnostic_snapshots();
 }
 static STATUS: AtomicU8 = AtomicU8::new(0);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -621,6 +667,59 @@ impl Session {
 #[repr(C, align(16))]
 struct StatId { kind: u32, item: u32, scope: u32, index: i32 }
 
+// Use the same validated StatId ABI already used for capacity readback.
+// Missing or out-of-range persistent level values remain unknown; no writes.
+fn read_fitness_levels(session: &Session) -> Result<(), &'static str> {
+    *LEVEL_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let index = session.active_index()?;
+    let character = CHARACTERS[index];
+    session.preflight(&[SAVE_STAT_GET])?;
+    let mut levels = [None; 3];
+    for i in 0..levels.len() {
+        let id = StatId { kind: LEVEL_KIND, item: LEVEL_ITEMS[i], scope: STAT_SCOPES[index], index: -1 };
+        let mut value = i32::MIN;
+        if session.flag(SAVE_STAT_GET, &[&id as *const StatId as u64, &mut value as *mut i32 as u64]).unwrap_or(false)
+            && (0..=LEVEL_MAX[i]).contains(&value)
+        {
+            levels[i] = Some(value);
+        }
+    }
+    if session.character()? != character {
+        return Err("Active character changed during level read.");
+    }
+    tracing::info!(character, ?levels, "Saved Fitness currentlevel stats (not live physique)");
+    *LEVEL_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(LevelSnapshot { character, levels });
+    if levels.iter().all(Option::is_none) { return Err("Saved Fitness level stats unavailable."); }
+    Ok(())
+}
+
+fn probe_focus(session: &Session, ped: [u64; 2]) -> Result<(), &'static str> {
+    *FOCUS_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let character = session.character()?;
+    let [lo, hi] = ped;
+    let mut slots = [FocusSlotSnapshot::default(); 2];
+    for (i, slot) in FOCUS_SLOTS.into_iter().enumerate() {
+        let args = [lo, hi, slot];
+        let enabled = session.flag(FOCUS_ENABLED, &args).ok();
+        let active = session.flag(FOCUS_ACTIVE, &args).ok();
+        // Disabled/inactive slots may not own a live meter object.
+        let meter = if enabled == Some(true) || active == Some(true) {
+            session.float(FOCUS_GET, &args).ok()
+        } else { None };
+        slots[i] = FocusSlotSnapshot { enabled, active, meter };
+    }
+    let saved_meter = session.get_rank(character, 24).ok();
+    if session.character()? != character || session.ped()? != ped {
+        return Err("Active character changed during Focus probe.");
+    }
+    tracing::info!(character, ?slots, ?saved_meter, "Focus read-only diagnostics");
+    *FOCUS_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(FocusSnapshot { character, slots, saved_meter });
+    if slots.iter().all(|slot| slot.enabled.is_none() && slot.active.is_none()) && saved_meter.is_none() {
+        return Err("Focus diagnostics unavailable.");
+    }
+    Ok(())
+}
+
 fn progress_target(current: i32, paired: i32, max: bool) -> Option<i32> {
     if !(0..=100).contains(&current) || !(0..=100).contains(&paired) { return None; }
     Some(if max { 100 } else { (current.max(paired)+10).min(100) })
@@ -767,15 +866,22 @@ fn set_buffs(session: &Session, ped: [u64; 2], natives: &[Native], on: bool)
 }
 
 fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&'static str> {
-    // All operations require a live current local Story Mode ped. Explicit
-    // attributes may target either protagonist, but never a non-story key.
+    // Resolve the current Story Mode ped again at execution, not from UI state.
     let ped = session.ped()?;
     let [lo,hi] = ped;
     match action {
         FitnessAction::Probe => {
             *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
             session.probe(session.active_index()?)?;
-            Ok("Active character's four attribute ranks and paired values read.")
+            Ok("Active character's four capacity ranks and paired values read.")
+        }
+        FitnessAction::ProbeFocus => {
+            probe_focus(session, ped)?;
+            Ok("Focus slot and saved-meter diagnostics read; inspect menu or log.")
+        }
+        FitnessAction::ProbeLevels => {
+            read_fitness_levels(session)?;
+            Ok("Saved Fitness levels read; live physique levels may differ.")
         }
         FitnessAction::AutoProbe { .. } => Err("Automatic read must use the read-only dispatcher."),
         FitnessAction::Progress {mask,max} => apply_attributes(session,mask,max),
@@ -792,7 +898,14 @@ fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&
                 "All three buff removal calls issued; verify HUD icons."
             })
         }
-        FitnessAction::RefillFocus => refill_focus(session, ped),
+        FitnessAction::RefillFocus => {
+            let result = refill_focus(session, ped);
+            // Preserve the refill result; a read-only diagnostic is independent.
+            if let Err(reason) = probe_focus(session, ped) {
+                tracing::debug!(reason, "Post-refill Focus diagnostics unavailable");
+            }
+            result
+        }
         FitnessAction::RefillStamina => {
             session.preflight(&[STAMINA_GET,STAMINA_MAX,STAMINA_SET])?;
             let max = session.float(STAMINA_MAX,&ped)?;

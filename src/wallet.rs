@@ -33,8 +33,9 @@ impl Balances {
         if [self.cash, self.stash, self.bank, self.total].iter().any(|&v| !(0..=1_000_000_000_000).contains(&v)) {
             return None;
         }
-        let other = self.total.checked_sub(self.cash)?.checked_sub(self.stash)?;
-        (other >= self.bank).then_some(other)
+        let other = self.total.checked_sub(self.cash)?
+            .checked_sub(self.stash)?.checked_sub(self.bank)?;
+        (other >= 0).then_some(other)
     }
 }
 
@@ -54,7 +55,8 @@ mod tests {
     use super::*;
     #[test]
     fn wallet_total_does_not_double_count_bank() {
-        assert_eq!(Balances { cash: 100, stash: 200, bank: 50, total: 400 }.other_accounts(), Some(100));
+        assert_eq!(Balances { cash: 100, stash: 200, bank: 50, total: 400 }.other_accounts(), Some(50));
+        assert_eq!(Balances { cash: 100, stash: 200, bank: 50, total: 350 }.other_accounts(), Some(0));
         assert_eq!(Balances { cash: 100, stash: 200, bank: 50, total: 310 }.other_accounts(), None);
     }
 }
