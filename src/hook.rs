@@ -145,6 +145,19 @@ pub(crate) fn active_native_refill_mask() -> u8 {
     native_refill_mask(LOOP_MASK.load(Ordering::Acquire), LOOP_MASK_EX.load(Ordering::Acquire))
 }
 
+fn population_override(bits: u32, disabled: bool) -> Option<f32> {
+    if disabled { return Some(0.0); }
+    let value = f32::from_bits(bits);
+    if !value.is_finite() || value == 1.0 { return None; }
+    Some(value.clamp(0.0, 3.0))
+}
+
+pub(crate) fn active_population_overrides() -> (Option<f32>, Option<f32>) {
+    let ex = LOOP_MASK_EX.load(Ordering::Acquire);
+    (population_override(PED_DENSITY_BITS.load(Ordering::Acquire), ex & LOOP_EX_DISABLE_NPCS != 0),
+     population_override(VEH_DENSITY_BITS.load(Ordering::Acquire), ex & LOOP_EX_DISABLE_TRAFFIC != 0))
+}
+
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
 
@@ -2616,8 +2629,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
     // so a cleared lock NEVER runs with a stale mask on the very same tick!
     let loops = LOOP_MASK.load(Ordering::Acquire);
     let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
-    if native_refill_mask(loops, loops_ex) != 0 {
-        crate::native_fitness::prepare_periodic_refills(base, &rvas, native_epoch);
+    if native_refill_mask(loops, loops_ex) != 0
+        || (crate::native_fitness::population_enabled(&rvas) && active_population_overrides() != (None, None))
+    {
+        crate::native_fitness::prepare_background_services(base, &rvas, native_epoch);
     }
 
     // 1b. Drain batched Give All Weapons queue smoothly (4 weapons/tick = zero frame hitch!).
@@ -13741,6 +13756,15 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn population_native_override_respects_disable_and_default() {
+        assert_eq!(population_override(1.0f32.to_bits(), false), None);
+        assert_eq!(population_override(1.0f32.to_bits(), true), Some(0.0));
+        assert_eq!(population_override(0.25f32.to_bits(), false), Some(0.25));
+        assert_eq!(population_override(8.0f32.to_bits(), false), Some(3.0));
+        assert_eq!(population_override(f32::NAN.to_bits(), false), None);
+    }
 
     #[test]
     fn native_periodic_refill_masks_keep_resources_separate() {

@@ -59,6 +59,19 @@ const SAVE_STAT_GET: Native = (0x0446_3DE0, 0x37FD_10C1_8980_43D5);
 const SAVE_STAT_SET: Native = (0x0446_40B0, 0x6A19_A111_5B22_0A20);
 const PED_ID: Native = (0x0450_13E0, 0x2DFE_46C8_D8A0_DAA1); // GET_PLAYER_PED(current index)
 const EXISTS: Native = (0x03C0_7510, 0xD1F0_E988_2BD4_2914);
+
+// Scarlett handler map (GTAVI Master c274e4d0), names/float arguments
+// cross-checked against RAGEngineer/GTAVI-Native-Database natives.txt.
+// These are script handlers, never raw internal population-global addresses.
+const POP_PED: [Native; 2] = [
+    (0x04BD_B5E0, 0x5E3F_C767_85AA_9EBC), // scenario peds
+    (0x04BD_BD40, 0x1DF5_91DA_54F2_AAC0), // ambient peds
+];
+const POP_VEH: [Native; 3] = [
+    (0x04A9_2990, 0x03D8_4ECC_9F9C_8B14), // traffic
+    (0x04A9_0FD0, 0x6F1E_15F3_E06E_2BBB), // random vehicles
+    (0x04A9_08C0, 0xC729_E2B5_0120_5689), // parked vehicles
+];
 // xboxsx-930: IS_SPECIAL_ABILITY_ENABLED(Ped, int slot), 3 argument cells / 1 return.
 const FOCUS_ENABLED: Native = (0x0450_3960, 0xA062_B76B_2193_7A68);
 const FOCUS_ACTIVE: Native = (0x0450_38E0, 0x8256_9A0F_4E9D_DC34);
@@ -226,6 +239,8 @@ pub fn snapshot() -> Option<FitnessSnapshot> {
     SNAPSHOT.try_lock().ok().and_then(|s| *s).filter(|s| s.character == active)
 }
 pub fn enabled(r: &RvaTable) -> bool { r.experimental_fitness_native == 1 }
+
+pub fn population_enabled(r: &RvaTable) -> bool { r.experimental_population_native == 1 }
 pub fn character_name(id: u32) -> &'static str {
     match id {
         0x2FE5_AF54 => "Lucia",
@@ -357,6 +372,18 @@ static CASH_COOLDOWN: Mutex<Option<Instant>> = Mutex::new(None);
 // executes it, on idle ticks, under the same exclusion lock as explicit jobs.
 static PERIODIC_BASE: AtomicU64 = AtomicU64::new(0);
 static PERIODIC_EPOCH: AtomicU64 = AtomicU64::new(0);
+static POPULATION_BASE: AtomicU64 = AtomicU64::new(0);
+static POPULATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+struct PopulationState {
+    epoch: u64,
+    tick: Option<u64>,
+    last: Option<Instant>,
+    issued: u8,
+    failed: u8,
+}
+static POPULATION: Mutex<PopulationState> = Mutex::new(PopulationState {
+    epoch: 0, tick: None, last: None, issued: 0, failed: 0,
+});
 const PERIODIC_INTERVAL: Duration = Duration::from_millis(500);
 struct PeriodicRefillState {
     epoch: u64,
@@ -371,12 +398,15 @@ static PERIODIC_REFILL: Mutex<PeriodicRefillState> = Mutex::new(PeriodicRefillSt
 
 pub(crate) fn configuration_epoch() -> u64 { EPOCH.load(Ordering::Acquire) }
 
-pub(crate) fn prepare_periodic_refills(base: u64, r: &RvaTable, epoch: u64) {
-    if !enabled(r) || epoch != configuration_epoch() || !crate::hook::is_installed()
-        || crate::hook::active_native_refill_mask() == 0
-        || PERIODIC_EPOCH.load(Ordering::Acquire) == epoch
+pub(crate) fn prepare_background_services(base: u64, r: &RvaTable, epoch: u64) {
+    if epoch != configuration_epoch() || !crate::hook::is_installed()
         || AUTO_INSTALL_FAILED.load(Ordering::Acquire)
     { return; }
+    let refill = enabled(r) && crate::hook::active_native_refill_mask() != 0
+        && PERIODIC_EPOCH.load(Ordering::Acquire) != epoch;
+    let population = population_enabled(r) && crate::hook::active_population_overrides() != (None, None)
+        && POPULATION_EPOCH.load(Ordering::Acquire) != epoch;
+    if !refill && !population { return; }
     // Installation is performed on the existing main-thread path, never from
     // inside UpdateAll. If the mailbox is occupied, defer to a later tick.
     let Ok(queue) = REQUEST.try_lock() else { return; };
@@ -384,13 +414,35 @@ pub(crate) fn prepare_periodic_refills(base: u64, r: &RvaTable, epoch: u64) {
     if let Err(reason) = install_script_hook(base) {
         AUTO_INSTALL_FAILED.store(true, Ordering::Release);
         STATUS.store(7, Ordering::Release);
-        tracing::warn!(reason, "Periodic native refill hook unavailable");
+        tracing::warn!(reason, "Background native service hook unavailable");
         return;
     }
     if epoch == configuration_epoch() {
-        PERIODIC_BASE.store(base, Ordering::Relaxed);
-        PERIODIC_EPOCH.store(epoch, Ordering::Release);
+        if refill {
+            PERIODIC_BASE.store(base, Ordering::Relaxed);
+            PERIODIC_EPOCH.store(epoch, Ordering::Release);
+        }
+        if population {
+            POPULATION_BASE.store(base, Ordering::Relaxed);
+            POPULATION_EPOCH.store(epoch, Ordering::Release);
+        }
     }
+}
+
+pub fn population_status() -> String {
+    if !crate::hook::is_installed() { return "Main hook off".into(); }
+    if crate::hook::active_population_overrides() == (None, None) { return "Default density".into(); }
+    let epoch = configuration_epoch();
+    if POPULATION_EPOCH.load(Ordering::Acquire) != epoch {
+        return if AUTO_INSTALL_FAILED.load(Ordering::Acquire) {
+            "Native hook unavailable".into()
+        } else { "Waiting for script hook".into() };
+    }
+    let Ok(state) = POPULATION.try_lock() else { return "Updating".into(); };
+    if state.epoch != epoch || state.last.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+        return "Waiting for idle script tick".into();
+    }
+    format!("Issued 0x{:02X}; unavailable 0x{:02X}", state.issued, state.failed)
 }
 
 pub fn periodic_refill_status() -> String {
@@ -519,6 +571,7 @@ fn install_script_hook(base: u64) -> Result<(), &'static str> {
 pub fn clear() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
     PERIODIC_EPOCH.store(0, Ordering::Release);
+    POPULATION_EPOCH.store(0, Ordering::Release);
     if let Ok(mut q) = REQUEST.try_lock() {
         *q = None;
         REQUEST_PENDING.store(false, Ordering::Release);
@@ -609,6 +662,11 @@ extern "system" fn update_detour(collection: *mut c_void) {
             && crate::hook::active_native_refill_mask() != 0
         {
             service_periodic_refills();
+        }
+        if POPULATION_EPOCH.load(Ordering::Acquire) != 0
+            && crate::hook::active_population_overrides() != (None, None)
+        {
+            service_population();
         }
         return;
     }
@@ -1278,6 +1336,58 @@ fn refill_bar_group(session: &Session, ped: [u64; 2], requested: u8, epoch: u64,
         }
     }
     verified
+}
+
+// Density natives are frame-local: issue at most once per observed simulation
+// tick, never enqueue periodic jobs, and defer while a manual or cash job owns
+// the dispatcher. Existing mapped density globals remain the primary path.
+fn service_population() {
+    let epoch = configuration_epoch();
+    if POPULATION_EPOCH.load(Ordering::Acquire) != epoch || !crate::hook::is_installed() { return; }
+    let Ok(queue) = REQUEST.try_lock() else { return; };
+    if queue.is_some() || cash_busy() { return; }
+    let Ok(mut state) = POPULATION.try_lock() else { return; };
+    let tick = crate::hook::tick_count();
+    if state.epoch != epoch {
+        *state = PopulationState { epoch, tick: None, last: None, issued: 0, failed: 0 };
+    }
+    if state.tick == Some(tick) { return; }
+    state.tick = Some(tick);
+    state.last = Some(Instant::now());
+    let mut issued = 0u8;
+    let old_failed = state.failed;
+    let base = POPULATION_BASE.load(Ordering::Relaxed);
+    let Ok(session) = Session::open(base) else { state.issued = 0; return; };
+    for (flag, natives, value) in [
+        (1u8, &POP_PED[..], crate::hook::active_population_overrides().0),
+        (2u8, &POP_VEH[..], crate::hook::active_population_overrides().1),
+    ] {
+        let Some(value) = value else { continue; };
+        if state.failed & flag != 0 { continue; }
+        if epoch != configuration_epoch() || !crate::hook::is_installed() { break; }
+        // Preflight every handler in a group before its first write.
+        let result = session.preflight(natives).and_then(|_| {
+            for &native in natives {
+                if epoch != configuration_epoch() || !crate::hook::is_installed() {
+                    return Err("Population service cancelled.");
+                }
+                session.call(native, &[u64::from(value.to_bits())], 0)?;
+            }
+            Ok(())
+        });
+        if result.is_ok() {
+            issued |= flag;
+        } else if let Err(reason) = result {
+            if epoch != configuration_epoch() { return; }
+            state.failed |= flag;
+            tracing::warn!(flag, reason, "Population native group disabled until RVA reload");
+        }
+    }
+    if epoch != configuration_epoch() { return; }
+    if (issued, state.failed) != (state.issued, old_failed) {
+        tracing::info!(issued, failed = state.failed, "Population native calls (no readback)");
+    }
+    state.issued = issued;
 }
 
 fn service_periodic_refills() {

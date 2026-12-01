@@ -4035,8 +4035,8 @@ impl MenyooState {
                 let (_, wep_name) = self.selected_ped_weapon();
                 let role_lbl = PED_SPAWN_ROLES[(self.ped_spawn_role as usize) % PED_SPAWN_ROLES.len()];
                 items.push(MenuItem::submenu("Play As Any Ped (Skin Changer)", SubmenuId::PlayerModelChanger, "Become any live ped skin/model from the game catalog instead of spawning an NPC!", true));
-                items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Sets configured ped density globals to zero; existing NPCs are not deleted.", true));
-                items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density across all 6 globals (0.00x Ghost Town - 3.00x Packed)", true));
+                items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Suppresses configured population; optional native scenario/ambient controls. Existing NPCs remain.", true));
+                items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "Ped density 0..3x via mapped globals; optional script-native scenario/ambient supplement", true));
                 items.push(MenuItem::sep("---Armed Squad & Combat AI (LIVE)---"));
                 items.push(MenuItem::tag("Active Defenders", format!("{}", hook::bodyguard_count()), "Armed bodyguards in your squad protecting you & fighting threats", true));
                 items.push(MenuItem::tag("Active Attackers", format!("{}", hook::attacker_count()), "Armed hostile hitmen actively hunting you & your defenders", true));
@@ -5071,11 +5071,14 @@ impl MenyooState {
                 if !proxy {
                     items.push(MenuItem::toggle("EMP / Blackout Mode", self.emp_blackout, Action::ToggleEmpBlackout, "Blackout indirect lighting across Metro City", true));
                 }
-                items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Sets configured ped density globals to zero; existing NPCs are not deleted.", true));
-                items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "LIVE pedestrian crowd density across all 6 globals (0.00x Ghost Town - 3.00x Packed)", true));
+                items.push(MenuItem::toggle("Disable All NPCs (Ghost Town)", self.disable_all_npcs, Action::ToggleDisableAllNpcs, "Suppresses configured population; optional native scenario/ambient controls. Existing NPCs remain.", true));
+                items.push(MenuItem::slider("Ped Density Multiplier", format!("{:.2}x", self.ped_density), Action::AdjustPedDensity, "Ped density 0..3x via mapped globals; optional script-native scenario/ambient supplement", true));
                 items.push(MenuItem::toggle("Decreased Ped Population (0.15x)", self.decrease_peds, Action::ToggleDecreasePeds, "Quick shortcut setting all 6 ped density globals to 0.15x (restores 1.00x OFF)", true));
-                items.push(MenuItem::toggle("Disable All Traffic (Empty Roads)", self.disable_all_traffic, Action::ToggleDisableAllTraffic, "Sets configured traffic density to zero; existing cars are not deleted.", true));
-                items.push(MenuItem::slider("Traffic Density Multiplier", format!("{:.2}x", self.veh_density), Action::AdjustVehDensity, "LIVE street traffic density (0.00x Empty - 3.00x Rush Hour)", true));
+                items.push(MenuItem::toggle("Disable All Traffic (Empty Roads)", self.disable_all_traffic, Action::ToggleDisableAllTraffic, "Suppresses configured traffic; optional script-native random/parked controls. Existing cars remain.", true));
+                items.push(MenuItem::slider("Traffic Density Multiplier", format!("{:.2}x", self.veh_density), Action::AdjustVehDensity, "Traffic density 0..3x via mapped globals and optional native supplement", true));
+                items.push(MenuItem::tag("Native Population", if crate::native_fitness::population_enabled(&self.rvas) {
+                    crate::native_fitness::population_status()
+                } else { "Off (RVA globals only)".into() }, "Issued/unavailable masks: 01 scenario/ambient peds, 02 traffic/random/parked vehicles. No density readback.", true));
                 items.push(MenuItem::toggle("Decreased Vehicle Population (0.15x)", self.decrease_vehs, Action::ToggleDecreaseVehs, "Quick shortcut setting vehicle traffic density globals to 0.15x", true));
                 items.push(MenuItem::sep("---World LOD (Level of Detail) (LIVE)---"));
                 items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "LIVE native OverrideLodscaleThisFrame (0.10x Ultra-Low/FPS - 1.00x Native - 3.00x Ultra Detail)!", true));

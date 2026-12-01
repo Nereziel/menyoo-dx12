@@ -58,6 +58,7 @@
     "currency_cash_hash": "0x0",
     "cash_item_type_hash": "0x0",
     "experimental_fitness_native": "0x0",
+    "experimental_population_native": "0x0",
     "native_tls_probe_rva": "0x0",
     "fitness_strength_stat_plus1": "0x0",
     "fitness_cardio_stat_plus1": "0x0",
