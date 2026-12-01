@@ -345,6 +345,16 @@ fn executable_address(addr: u64) -> bool {
         && mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0
 }
 
+// For newly mapped internal functions: the title must match and the RVA
+// must belong to executable title code. This is not a signature/ABI proof.
+pub(crate) fn checked_internal_rva(base: u64, rva: u64) -> Option<usize> {
+    if rva == 0 || !trainer::known_waypoint_build(base) || !text_range(base)?.contains(rva, 1) {
+        return None;
+    }
+    let address = base.checked_add(rva)?;
+    executable_address(address).then_some(address as usize)
+}
+
 // Unlike the obsolete GS TLS scanner, this signature is independent of VIctory's
 // TLS rewrite. Restrict matches to real PE x64 function entries.
 const UPDATE_ALL_SIGNATURE: [u8; 19] = [

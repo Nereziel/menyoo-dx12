@@ -1477,10 +1477,6 @@ pub struct MenyooState {
     pub disable_all_npcs: bool,
     pub disable_all_traffic: bool,
     pub lod_scale: f32,
-    pub body_fat: f32,
-    pub body_muscle: f32,
-    pub body_physique_scale: f32,
-    pub lock_body_physique: bool,
     pub body_preset_idx: usize,
     pub skin_filter_idx: usize,
     pub skin_search: String,
@@ -1768,10 +1764,6 @@ impl MenyooState {
             disable_all_npcs: false,
             disable_all_traffic: false,
             lod_scale: 1.0,
-            body_fat: 0.0,
-            body_muscle: 0.0,
-            body_physique_scale: 1.0,
-            lock_body_physique: false,
             body_preset_idx: 0,
             skin_filter_idx: 0,
             skin_search: String::new(),
@@ -2056,7 +2048,6 @@ impl MenyooState {
         if self.freeze_world_photo { mask_ex |= hook::LOOP_EX_FREEZE_WORLD; }
         if self.disable_all_npcs { mask_ex |= hook::LOOP_EX_DISABLE_NPCS; }
         if self.disable_all_traffic { mask_ex |= hook::LOOP_EX_DISABLE_TRAFFIC; }
-        if self.lock_body_physique { mask_ex |= hook::LOOP_EX_LOCK_PHYSIQUE; }
         hook::set_loop_mask_ex(mask_ex);
         hook::set_first_person_params(
             self.fp_eye_z,
@@ -3962,57 +3953,42 @@ impl MenyooState {
             }
 
             SubmenuId::PlayerBodyPhysique => {
-                items.push(MenuItem::sep("---Live Fat, Muscle & Height---"));
-                items.push(MenuItem::slider(
-                    "Body Fat (Skinny..Heavy)",
-                    format!("{:+.2}", self.body_fat),
-                    Action::AdjustBodyFat,
-                    "LIVE body fat / weight morph (-1.50 Ultra Skinny | 0.00 Normal | +1.00 Max Fat | +2.00 Super Fat)",
-                    true,
-                ));
-                items.push(MenuItem::slider(
-                    "Body Muscle (Lean..Jacked)",
-                    format!("{:+.2}", self.body_muscle),
-                    Action::AdjustBodyMuscle,
-                    "LIVE muscle / brawniness morph (-0.50 Untoned | 0.00 Normal | +1.00 Ripped | +2.00 Hulk Muscle)",
-                    true,
-                ));
-                items.push(MenuItem::slider(
-                    "Body Height / Scale",
-                    format!("{:.2}x", self.body_physique_scale),
-                    Action::AdjustBodyPhysiqueScale,
-                    "LIVE native metabolism physique scale (0.50x Mini - 1.00x Normal - 2.00x Giant)!",
-                    true,
-                ));
-                items.push(MenuItem::toggle(
-                    "Lock Fat/Muscle Across Outfits",
-                    self.lock_body_physique,
-                    Action::ToggleLockPhysique,
-                    "Automatically re-applies your Fat, Muscle & Height whenever you change outfits!",
-                    true,
-                ));
+                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                let morph = hook::morph_available(&self.rvas);
+                let scale = hook::physique_scale_available(&self.rvas);
+                let view = hook::physique_view(base, &self.rvas);
+                let count = hook::physique_preset_count(base, &self.rvas);
+                items.push(MenuItem::sep("---Fat, Muscle & Height---"));
+                items.push(MenuItem::tag("Morph RVAs", if morph { "Mapped".into() } else { "Missing".into() },
+                    "Requires body_morph_table, body_morph_count, set_ped_metaped_expr and ped identity RVAs.", true));
+                items.push(MenuItem::tag("Height RVAs", if scale { "Mapped".into() } else { "Missing".into() },
+                    "Requires get_ped_metabolism_comp and ped_set_scale_metab.", true));
+                items.push(MenuItem::slider("Body Fat (Skinny..Heavy)",
+                    view.fat.map_or("Not set".into(), |v| format!("{v:+.2}")), Action::AdjustBodyFat,
+                    "Issued fat value for this ped, not a live readback.", morph));
+                items.push(MenuItem::slider("Body Muscle (Lean..Jacked)",
+                    view.muscle.map_or("Not set".into(), |v| format!("{v:+.2}")), Action::AdjustBodyMuscle,
+                    "Issued muscle value for this ped, not a live readback.", morph));
+                items.push(MenuItem::slider("Body Height / Scale",
+                    view.scale.map_or("Not set".into(), |v| format!("{v:.2}x")), Action::AdjustBodyPhysiqueScale,
+                    "Issued height multiplier for this ped, not a live readback.", scale));
+                items.push(MenuItem::toggle("Lock Physique Across Outfits", view.locked, Action::ToggleLockPhysique,
+                    "Reapply only recorded edits to the exact same ped/model; unlock on identity change.", view.locked || view.has_edits));
                 items.push(MenuItem::sep("---Quick Physique Presets---"));
-                items.push(MenuItem::option("Preset: Skinny / Lean", Action::ApplyPhysiqueQuickPreset(0), "Fat -1.00 | Muscle 0.00 | Scale 1.00x", true));
-                items.push(MenuItem::option("Preset: Athletic / Fit", Action::ApplyPhysiqueQuickPreset(1), "Fat -0.25 | Muscle +0.75 | Scale 1.00x", true));
-                items.push(MenuItem::option("Preset: Shredded / Ripped", Action::ApplyPhysiqueQuickPreset(2), "Fat -0.75 | Muscle +1.25 | Scale 1.00x", true));
-                items.push(MenuItem::option("Preset: Bodybuilder / Jacked", Action::ApplyPhysiqueQuickPreset(3), "Fat +0.20 | Muscle +1.60 | Scale 1.05x", true));
-                items.push(MenuItem::option("Preset: Heavy / Max Fat", Action::ApplyPhysiqueQuickPreset(4), "Fat +1.40 | Muscle 0.00 | Scale 1.00x", true));
-                items.push(MenuItem::option("Preset: Absolute Unit (Hulk)", Action::ApplyPhysiqueQuickPreset(5), "Fat +0.85 | Muscle +1.75 | Scale 1.25x", true));
-                items.push(MenuItem::option("Reset Body to Default", Action::ResetBodyPhysique, "Resets Fat (0.00), Muscle (0.00) & Scale (1.00x) back to default!", true));
-                items.push(MenuItem::sep("---Engine Body Build Presets (0-15)---"));
-                items.push(MenuItem::slider(
-                    "Native Body Build Preset",
-                    format!("Build #{} / 16", self.body_preset_idx),
-                    Action::CycleNativeBodyPreset,
-                    "Steps across all 16 native engine body-morph presets from body_morph_table!",
-                    true,
-                ));
-                items.push(MenuItem::option(
-                    "Apply Selected Engine Build",
-                    Action::ApplyNativeBodyPreset,
-                    "Applies the chosen native body-morph preset directly to your character!",
-                    true,
-                ));
+                let quick = morph && scale;
+                items.push(MenuItem::option("Preset: Skinny / Lean", Action::ApplyPhysiqueQuickPreset(0), "Fat -1.00 | Muscle 0.00 | Scale 1.00x", quick));
+                items.push(MenuItem::option("Preset: Athletic / Fit", Action::ApplyPhysiqueQuickPreset(1), "Fat -0.25 | Muscle +0.75 | Scale 1.00x", quick));
+                items.push(MenuItem::option("Preset: Shredded / Ripped", Action::ApplyPhysiqueQuickPreset(2), "Fat -0.75 | Muscle +1.25 | Scale 1.00x", quick));
+                items.push(MenuItem::option("Preset: Bodybuilder / Jacked", Action::ApplyPhysiqueQuickPreset(3), "Fat +0.20 | Muscle +1.60 | Scale 1.05x", quick));
+                items.push(MenuItem::option("Preset: Heavy / Max Fat", Action::ApplyPhysiqueQuickPreset(4), "Fat +1.40 | Muscle 0.00 | Scale 1.00x", quick));
+                items.push(MenuItem::option("Preset: Absolute Unit (Hulk)", Action::ApplyPhysiqueQuickPreset(5), "Fat +0.85 | Muscle +1.75 | Scale 1.25x", quick));
+                items.push(MenuItem::option("Reset Body to Neutral", Action::ResetBodyPhysique, "Issue neutral values for available mapped axes; disable lock. Not original-value restoration.", morph || scale));
+                items.push(MenuItem::sep("---Engine Body Build Presets---"));
+                items.push(MenuItem::slider("Select Engine Body Build",
+                    if count == 0 { "Unavailable".into() } else { format!("#{} / {}", self.body_preset_idx.min(count - 1), count) },
+                    Action::CycleNativeBodyPreset, "Select a runtime preset without applying it.", morph && count != 0));
+                items.push(MenuItem::option("Apply Selected Engine Build", Action::ApplyNativeBodyPreset,
+                    "Apply supported unisex morph axes; no gender-specific mapping guessed.", morph && count != 0));
             }
 
             SubmenuId::PlayerAnimations => {
@@ -5096,13 +5072,17 @@ impl MenyooState {
                     crate::native_fitness::population_status()
                 } else { "Off (RVA globals only)".into() }, "Issued/unavailable masks: 01 scenario/ambient peds, 02 traffic/random/parked vehicles. No density readback.", true));
                 items.push(MenuItem::toggle("Decreased Vehicle Population (0.15x)", self.decrease_vehs, Action::ToggleDecreaseVehs, "Quick shortcut setting vehicle traffic density globals to 0.15x", true));
-                items.push(MenuItem::sep("---World LOD (Level of Detail) (LIVE)---"));
-                items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "LIVE native OverrideLodscaleThisFrame (0.10x Ultra-Low/FPS - 1.00x Native - 3.00x Ultra Detail)!", true));
-                items.push(MenuItem::option("LOD Preset: 0.25x Ultra Performance", Action::SetLodScalePreset(25), "Drops distant geometry & foliage to aggressive low-poly LODs for max FPS!", true));
-                items.push(MenuItem::option("LOD Preset: 0.50x Low Detail", Action::SetLodScalePreset(50), "Halves LOD draw-detail threshold for smoother performance!", true));
-                items.push(MenuItem::option("LOD Preset: 1.00x Native Default", Action::SetLodScalePreset(100), "Restores standard engine LOD scale (1.00x)!", true));
-                items.push(MenuItem::option("LOD Preset: 1.75x High Detail", Action::SetLodScalePreset(175), "Pushes high-detail 3D meshes & trees 1.75x farther out!", true));
-                items.push(MenuItem::option("LOD Preset: 2.50x Ultra Sharp", Action::SetLodScalePreset(250), "Pushes full-detail geometry & foliage 2.50x farther into the distance!", true));
+                items.push(MenuItem::sep("---World LOD (Level of Detail)---"));
+                let lod_available = hook::lod_available(&self.rvas);
+                if !lod_available {
+                    items.push(MenuItem::tag("LOD RVA", "Missing / hook off".into(), "Requires override_lodscale_this_frame.", true));
+                }
+                items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", hook::active_lod_scale()), Action::AdjustLodScale, "LIVE native OverrideLodscaleThisFrame (0.10x Ultra-Low/FPS - 1.00x Native - 3.00x Ultra Detail)!", hook::lod_available(&self.rvas)));
+                items.push(MenuItem::option("LOD Preset: 0.25x Ultra Performance", Action::SetLodScalePreset(25), "Drops distant geometry & foliage to aggressive low-poly LODs for max FPS!", hook::lod_available(&self.rvas)));
+                items.push(MenuItem::option("LOD Preset: 0.50x Low Detail", Action::SetLodScalePreset(50), "Halves LOD draw-detail threshold for smoother performance!", hook::lod_available(&self.rvas)));
+                items.push(MenuItem::option("LOD Preset: 1.00x Native Default", Action::SetLodScalePreset(100), "Restores standard engine LOD scale (1.00x)!", hook::lod_available(&self.rvas)));
+                items.push(MenuItem::option("LOD Preset: 1.75x High Detail", Action::SetLodScalePreset(175), "Pushes high-detail 3D meshes & trees 1.75x farther out!", hook::lod_available(&self.rvas)));
+                items.push(MenuItem::option("LOD Preset: 2.50x Ultra Sharp", Action::SetLodScalePreset(250), "Pushes full-detail geometry & foliage 2.50x farther into the distance!", hook::lod_available(&self.rvas)));
                 items.push(MenuItem::sep("---Flight, Hydraulics & Explosions---"));
                 items.push(MenuItem::toggle("FreeCam (No-Clip Flight)", self.freecam_enabled, Action::ToggleFreeCam, "WASD + Space/Ctrl + Shift turbo free flight across Metro", true));
                 items.push(MenuItem::toggle("Jump-Around Mode", self.jump_around, Action::ToggleJumpAround, "Hydraulic lowrider bounce on your current vehicle!", true));
@@ -5133,7 +5113,7 @@ impl MenyooState {
                     items.push(MenuItem::toggle("Native Sandbox Engine Night Vision FX", self.native_nightvision, Action::ToggleNativeNightVision, "Engine-native gfx_set_nightvision_fx hardware night vision!", true));
                     items.push(MenuItem::toggle("Native Sandbox Engine Thermal FX", self.native_thermalvision, Action::ToggleNativeThermalVision, "Engine-native gfx_set_thermal_fx hardware FLIR heat vision!", true));
                     items.push(MenuItem::slider("Live Camera FOV", fov_lbl, Action::AdjustCameraFov, "Live cam_fov_deg vertical FOV override (35-115 deg, 0 = Default)!", true));
-                    items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", self.lod_scale), Action::AdjustLodScale, "LIVE native OverrideLodscaleThisFrame (0.10x Low/FPS - 1.00x Default - 3.00x Ultra)!", true));
+                    items.push(MenuItem::slider("World LOD Scale", format!("{:.2}x", hook::active_lod_scale()), Action::AdjustLodScale, "LIVE native OverrideLodscaleThisFrame (0.10x Low/FPS - 1.00x Default - 3.00x Ultra)!", hook::lod_available(&self.rvas)));
                 }
                 items.push(MenuItem::sep("---D3D12 HLSL Color Grading---"));
                 items.push(MenuItem::slider("Filter Intensity", format!("{}%", (self.cfg.vision_strength * 100.0).round() as u32), Action::AdjustVisionStrength, "HLSL Post-FX filter blend strength (10% - 100%)", true));
@@ -8499,84 +8479,45 @@ impl MenyooState {
                 self.clamp_selection(true);
             }
             Action::AdjustBodyFat => {
-                self.body_fat = ((self.body_fat + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
-                self.body_fat = self.body_fat.clamp(-1.50, 2.00);
-                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
-                    fat: self.body_fat,
-                    muscle: self.body_muscle,
-                });
+                let _ = hook::enqueue(MainThreadCmd::Physique(hook::PhysiqueEdit::FatDelta(step_dir as f32 * 0.10)));
             }
             Action::AdjustBodyMuscle => {
-                self.body_muscle = ((self.body_muscle + step_dir as f32 * 0.10) * 20.0).round() / 20.0;
-                self.body_muscle = self.body_muscle.clamp(-0.50, 2.00);
-                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
-                    fat: self.body_fat,
-                    muscle: self.body_muscle,
-                });
+                let _ = hook::enqueue(MainThreadCmd::Physique(hook::PhysiqueEdit::MuscleDelta(step_dir as f32 * 0.10)));
             }
             Action::AdjustBodyPhysiqueScale => {
-                self.body_physique_scale =
-                    ((self.body_physique_scale + step_dir as f32 * 0.05) * 20.0).round() / 20.0;
-                self.body_physique_scale = self.body_physique_scale.clamp(0.50, 2.00);
-                let _ = hook::enqueue(MainThreadCmd::SetPedPhysiqueScale(self.body_physique_scale));
+                let _ = hook::enqueue(MainThreadCmd::Physique(hook::PhysiqueEdit::ScaleDelta(step_dir as f32 * 0.05)));
             }
             Action::ToggleLockPhysique => {
-                self.lock_body_physique = !self.lock_body_physique;
-                self.sync_hook_loops();
-                self.push_toast(
-                    "Body Physique",
-                    if self.lock_body_physique { "Physique Lock ON" } else { "Physique Lock OFF" },
-                    if self.lock_body_physique {
-                        "Fat, Muscle & Height stay locked across outfit swaps!"
-                    } else {
-                        "Unlocked physique auto-reapply."
-                    },
-                    Duration::from_secs(3),
-                    self.lock_body_physique,
-                );
+                let locked = hook::active_loop_mask_ex() & hook::LOOP_EX_LOCK_PHYSIQUE != 0;
+                let _ = hook::enqueue(MainThreadCmd::Physique(hook::PhysiqueEdit::Lock(!locked)));
             }
             Action::ApplyPhysiqueQuickPreset(kind) => {
-                let (lbl, fat, mus, sc) = match kind {
-                    0 => ("Skinny / Lean", -1.00f32, 0.00f32, 1.00f32),
-                    1 => ("Athletic / Fit", -0.25, 0.75, 1.00),
-                    2 => ("Shredded / Ripped", -0.75, 1.25, 1.00),
-                    3 => ("Bodybuilder / Jacked", 0.20, 1.60, 1.05),
-                    4 => ("Heavy / Max Fat", 1.40, 0.00, 1.00),
-                    _ => ("Absolute Unit (Hulk)", 0.85, 1.75, 1.25),
+                let (fat, muscle, scale) = match kind {
+                    0 => (-1.00f32, 0.00f32, 1.00f32),
+                    1 => (-0.25, 0.75, 1.00),
+                    2 => (-0.75, 1.25, 1.00),
+                    3 => (0.20, 1.60, 1.05),
+                    4 => (1.40, 0.00, 1.00),
+                    _ => (0.85, 1.75, 1.25),
                 };
-                self.body_fat = fat;
-                self.body_muscle = mus;
-                self.body_physique_scale = sc;
-                let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle { fat, muscle: mus });
-                let _ = hook::enqueue(MainThreadCmd::SetPedPhysiqueScale(sc));
-                self.push_toast(
-                    "Body Physique",
-                    lbl,
-                    &format!("Fat {fat:+.2} | Muscle {mus:+.2} | Scale {sc:.2}x"),
-                    Duration::from_secs(3),
-                    true,
-                );
+                let _ = hook::enqueue(MainThreadCmd::Physique(hook::PhysiqueEdit::Quick { fat, muscle, scale }));
             }
             Action::CycleNativeBodyPreset => {
-                self.body_preset_idx = ((self.body_preset_idx as i32 + step_dir).rem_euclid(16)) as usize;
-                let _ = hook::enqueue(MainThreadCmd::ApplyBodyPresetIdx(self.body_preset_idx));
+                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                let count = hook::physique_preset_count(base, &self.rvas);
+                if count != 0 {
+                    self.body_preset_idx = ((self.body_preset_idx.min(count - 1) as i32 + step_dir).rem_euclid(count as i32)) as usize;
+                }
             }
             Action::ApplyNativeBodyPreset => {
-                let _ = hook::enqueue(MainThreadCmd::ApplyBodyPresetIdx(self.body_preset_idx));
-                self.push_toast(
-                    "Body Physique",
-                    "Engine Build Preset",
-                    &format!("Applied Native Body Build Preset #{}", self.body_preset_idx),
-                    Duration::from_secs(3),
-                    true,
-                );
+                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                let count = hook::physique_preset_count(base, &self.rvas);
+                if count != 0 {
+                    let _ = hook::enqueue(MainThreadCmd::Physique(hook::PhysiqueEdit::Preset(self.body_preset_idx.min(count - 1))));
+                }
             }
             Action::ResetBodyPhysique => {
-                self.body_fat = 0.0;
-                self.body_muscle = 0.0;
-                self.body_physique_scale = 1.0;
-                let _ = hook::enqueue(MainThreadCmd::ResetBodyMorphs);
-                self.push_toast("Body Physique", "Reset Default", "Restored Fat (0.00), Muscle (0.00) & Scale (1.00x)!", Duration::from_secs(3), false);
+                let _ = hook::enqueue(MainThreadCmd::Physique(hook::PhysiqueEdit::Reset));
             }
             Action::ToggleDisableAllNpcs => {
                 self.disable_all_npcs = !self.disable_all_npcs;
@@ -8621,20 +8562,15 @@ impl MenyooState {
                 );
             }
             Action::AdjustLodScale => {
-                self.lod_scale = ((self.lod_scale + step_dir as f32 * 0.05) * 20.0).round() / 20.0;
-                self.lod_scale = self.lod_scale.clamp(0.10, 3.00);
-                let _ = hook::enqueue(MainThreadCmd::SetLodScale(self.lod_scale));
+                if hook::lod_available(&self.rvas) {
+                    let v = ((hook::active_lod_scale() + step_dir as f32 * 0.05) * 20.0).round() / 20.0;
+                    let _ = hook::enqueue(MainThreadCmd::SetLodScale(v.clamp(0.10, 3.00)));
+                }
             }
             Action::SetLodScalePreset(pct) => {
-                self.lod_scale = (f32::from(pct) / 100.0).clamp(0.10, 3.00);
-                let _ = hook::enqueue(MainThreadCmd::SetLodScale(self.lod_scale));
-                self.push_toast(
-                    "World LOD Scale",
-                    &format!("LOD {:.2}x", self.lod_scale),
-                    "Updated live engine OverrideLodscaleThisFrame!",
-                    Duration::from_secs(3),
-                    (self.lod_scale - 1.0).abs() > 0.01,
-                );
+                if hook::lod_available(&self.rvas) {
+                    let _ = hook::enqueue(MainThreadCmd::SetLodScale((f32::from(pct) / 100.0).clamp(0.10, 3.00)));
+                }
             }
             Action::AdjustWeatherIntensity => {
                 self.weather_intensity = ((self.weather_intensity + step_dir as f32 * 0.1) * 10.0).round() / 10.0;

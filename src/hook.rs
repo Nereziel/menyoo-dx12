@@ -440,6 +440,9 @@ pub enum MainThreadCmd {
     ApplyBodyPresetIdx(usize),
     ResetBodyMorphs,
     SetPedPhysiqueScale(f32),
+    // Legacy probe commands above are bound to a concrete target by enqueue.
+    Physique(PhysiqueEdit),
+    TargetedPhysique { target: PhysiqueTarget, edit: PhysiqueEdit },
 }
 
 /// Live Object Spooner HUD telemetry read by `render.rs` without stalling gameplay.
@@ -491,6 +494,47 @@ impl EntityIdentity {
     fn is_live(self, base: u64, rvas: &RvaTable) -> bool {
         Self::capture(base, rvas, self.ptr) == Some(self)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysiqueTarget {
+    base: u64,
+    epoch: u64,
+    ped: EntityIdentity,
+    model: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PhysiqueEdit {
+    FatDelta(f32),
+    MuscleDelta(f32),
+    ScaleDelta(f32),
+    FatMuscle { fat: f32, muscle: f32 },
+    Scale(f32),
+    Quick { fat: f32, muscle: f32, scale: f32 },
+    Morph { key: u64, value: f32 },
+    Preset(usize),
+    Reset,
+    Lock(bool),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhysiqueView {
+    // These are issued values, not engine readbacks.
+    pub fat: Option<f32>,
+    pub muscle: Option<f32>,
+    pub scale: Option<f32>,
+    pub preset: Option<usize>,
+    pub has_edits: bool,
+    pub locked: bool,
+}
+
+#[derive(Default)]
+struct PhysiqueState {
+    target: Option<PhysiqueTarget>,
+    view: PhysiqueView,
+    morphs: Vec<(u64, f32)>,
+    scale: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -988,9 +1032,8 @@ static ORIG_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
 static PLAYER_SKIN_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
 static LAST_CONFIRMED_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_EXPR_MAP: AtomicU64 = AtomicU64::new(0);
-static BODY_FAT_BITS: AtomicU32 = AtomicU32::new(0);
-static BODY_MUSCLE_BITS: AtomicU32 = AtomicU32::new(0);
-static BODY_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+static PHYSIQUE: std::sync::LazyLock<Mutex<PhysiqueState>> =
+    std::sync::LazyLock::new(|| Mutex::new(PhysiqueState::default()));
 static CACHED_BODY_AXES: std::sync::OnceLock<Mutex<(u64, trainer::BodyMorphAxes)>> =
     std::sync::OnceLock::new();
 static RAINBOW_HUE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -1435,7 +1478,10 @@ pub fn set_loop_mask(mask: u64) {
 }
 
 pub fn set_loop_mask_ex(mask: u64) {
-    LOOP_MASK_EX.store(mask, Ordering::Release);
+    // The physique lock belongs to a verified entity, not a persistent UI flag.
+    let _ = LOOP_MASK_EX.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        Some((mask & !LOOP_EX_LOCK_PHYSIQUE) | (old & LOOP_EX_LOCK_PHYSIQUE))
+    });
 }
 
 pub fn active_loop_mask_ex() -> u64 {
@@ -1643,6 +1689,8 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
+    clear_physique_state();
+    set_lod_scale(1.0);
     *CARRIED_PED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     LOOP_MASK_EX.fetch_and(!LOOP_EX_CARRY_PED, Ordering::AcqRel);
     if let Some(cache) = CACHED_BODY_AXES.get() {
@@ -1718,6 +1766,27 @@ pub fn enqueue(cmd: MainThreadCmd) -> bool {
     if !is_installed() {
         return false;
     }
+    let edit = match cmd {
+        MainThreadCmd::SetPedBodyMorph { key64, value } => Some(PhysiqueEdit::Morph { key: key64, value }),
+        MainThreadCmd::ApplyBodyFatMuscle { fat, muscle } => Some(PhysiqueEdit::FatMuscle { fat, muscle }),
+        MainThreadCmd::ApplyBodyPresetIdx(idx) => Some(PhysiqueEdit::Preset(idx)),
+        MainThreadCmd::ResetBodyMorphs => Some(PhysiqueEdit::Reset),
+        MainThreadCmd::SetPedPhysiqueScale(scale) => Some(PhysiqueEdit::Scale(scale)),
+        MainThreadCmd::Physique(PhysiqueEdit::Lock(false)) => None,
+        MainThreadCmd::Physique(edit) => Some(edit),
+        _ => None,
+    };
+    let cmd = if let Some(edit) = edit {
+        let target = HOOK_STATE.try_lock().ok().and_then(|g| {
+            let h = g.as_ref()?;
+            capture_physique_target(h.base, &h.rvas)
+        });
+        let Some(target) = target else {
+            report_trainer_notice("Body Physique", "Current ped identity unavailable; no edit queued.", false);
+            return false;
+        };
+        MainThreadCmd::TargetedPhysique { target, edit }
+    } else { cmd };
     CMD_QUEUE.push_if(cmd, COMMAND_QUEUE_CAPACITY, is_installed)
 }
 
@@ -2308,6 +2377,8 @@ pub fn uninstall() -> Result<(), &'static str> {
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
     cancel_waypoint_teleport("Main-thread hook was disabled.");
+    clear_physique_state();
+    set_lod_scale(1.0);
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
     HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
@@ -2642,11 +2713,11 @@ extern "system" fn menyoo_main_tick_trampoline() {
     } else if veh_dens_bits != one_bits {
         let _ = trainer::direct_set_veh_density(base, &rvas, f32::from_bits(veh_dens_bits));
     }
-    if lod_scale_bits != one_bits && rvas.fn_override_lodscale_this_frame != 0 {
-        let scale = f32::from_bits(lod_scale_bits).clamp(0.10, 3.00);
-        let override_lod: extern "system" fn(f32) =
-            unsafe { std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize) };
-        override_lod(scale);
+    if lod_scale_bits != one_bits {
+        if let Err(reason) = issue_lod_scale(base, &rvas, f32::from_bits(lod_scale_bits)) {
+            set_lod_scale(1.0);
+            report_trainer_notice("World LOD Scale", reason, false);
+        }
     }
 
     // 1. Drain one-shot queued commands first.
@@ -3871,16 +3942,10 @@ fn step_extra_powers_and_photo_freeze(
 ) {
     step_photo_freeze(base, rvas, (loops_ex & LOOP_EX_FREEZE_WORLD) != 0, tick);
 
-    // 2. Mayhem / Aggressive Traffic Loop: floors nearby NPC vehicles forward at high speed!
     if (loops_ex & LOOP_EX_LOCK_PHYSIQUE) != 0 && tick % 45 == 0 {
-        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
-        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
-        let scale = f32::from_bits(BODY_SCALE_BITS.load(Ordering::Relaxed));
-        apply_body_fat_muscle(base, rvas, fat, muscle);
-        if (scale - 1.0).abs() > 0.01 {
-            apply_ped_physique_scale(base, rvas, scale);
-        }
+        step_physique_lock(base, rvas);
     }
+    // Mayhem / Aggressive Traffic Loop
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
         if let Some(ped) = read_local_ped(base, rvas)
             && let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
@@ -5020,13 +5085,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::GrapplePullNow => apply_grapple_pull_step(base, rvas),
         MainThreadCmd::OrbitalStrikeAtCrosshair => apply_orbital_strike_at_crosshair(base, rvas),
         MainThreadCmd::SetLodScale(scale) => {
-            let v = scale.clamp(0.10, 3.00);
-            LOD_SCALE_BITS.store(v.to_bits(), Ordering::Relaxed);
-            if rvas.fn_override_lodscale_this_frame != 0 {
-                let override_lod: extern "system" fn(f32) = unsafe {
-                    std::mem::transmute((base + rvas.fn_override_lodscale_this_frame) as usize)
-                };
-                override_lod(v);
+            match issue_lod_scale(base, rvas, scale) {
+                Ok(()) => set_lod_scale(scale),
+                Err(reason) => {
+                    set_lod_scale(1.0);
+                    report_trainer_notice("World LOD Scale", reason, false);
+                }
             }
         }
         MainThreadCmd::SetPlayerSkinHash64(hash64) => {
@@ -5069,25 +5133,19 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 start_ped_spawn_full(base, rvas, orig_h, 5, 0, false, false, None, None);
             }
         }
-        MainThreadCmd::SetPedBodyMorph { key64, value } => {
-            apply_ped_body_morph(base, rvas, key64, value);
+        MainThreadCmd::TargetedPhysique { target, edit } => {
+            if let Err(reason) = execute_physique_edit(base, rvas, target, edit) {
+                report_trainer_notice("Body Physique", reason, false);
+            }
         }
-        MainThreadCmd::ApplyBodyFatMuscle { fat, muscle } => {
-            apply_body_fat_muscle(base, rvas, fat, muscle);
+        MainThreadCmd::Physique(PhysiqueEdit::Lock(false)) => {
+            LOOP_MASK_EX.fetch_and(!LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
         }
-        MainThreadCmd::ApplyBodyPresetIdx(idx) => {
-            apply_body_preset_idx(base, rvas, idx);
-        }
-        MainThreadCmd::ResetBodyMorphs => {
-            BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-            BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-            BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
-            reset_body_morphs(base, rvas);
-            apply_ped_physique_scale(base, rvas, 1.0);
-        }
-        MainThreadCmd::SetPedPhysiqueScale(scale) => {
-            BODY_SCALE_BITS.store(scale.clamp(0.45, 2.25).to_bits(), Ordering::Relaxed);
-            apply_ped_physique_scale(base, rvas, scale);
+        // Every writing command must first be bound to a target by enqueue.
+        MainThreadCmd::SetPedBodyMorph { .. } | MainThreadCmd::ApplyBodyFatMuscle { .. }
+        | MainThreadCmd::ApplyBodyPresetIdx(_) | MainThreadCmd::ResetBodyMorphs
+        | MainThreadCmd::SetPedPhysiqueScale(_) | MainThreadCmd::Physique(_) => {
+            report_trainer_notice("Body Physique", "Unbound physique command refused.", false);
         }
     }
 }
@@ -5126,54 +5184,68 @@ fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
     } else { true }
 }
 
-fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
-    if ped < 0x10000 || rvas.fn_get_ped_expr_slot == 0 || rvas.expr_slot_idx_global == 0 {
-        return 0;
-    }
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return 0;
-    };
-    let get_slot: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_expr_slot) as usize) };
-    let container = get_slot(ent_id);
-    if container < 0x10000 {
-        return 0;
-    }
-    let Some(g_idx) = trainer::safe_read::<u8>((base + rvas.expr_slot_idx_global) as usize) else {
-        return 0;
-    };
-    let base_off = u64::from(g_idx) * 6;
-    for sub in 0..6u64 {
-        if let Some(dl) = trainer::safe_read::<u8>((container + base_off + 0x18 + sub) as usize)
-            && dl != 0x1e
-            && let Some(slot) =
-                trainer::safe_read::<u64>((container + u64::from(dl) * 8 + 0xa0) as usize)
-            && slot > 0x10000
-        {
-            return slot + 0xa8;
-        }
-    }
-    0
+pub fn morph_available(rvas: &RvaTable) -> bool {
+    is_installed() && rvas.loaded && rvas.fn_set_ped_metaped_expr != 0
+        && rvas.body_morph_table != 0 && rvas.body_morph_count != 0
+        && rvas.local_player_ped != 0 && rvas.ped_pool != 0
+        && rvas.ped_entity_id != 0 && rvas.entity_type != 0
 }
 
-fn apply_ped_body_morph(base: u64, rvas: &RvaTable, key64: u64, value: f32) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
+pub fn physique_scale_available(rvas: &RvaTable) -> bool {
+    is_installed() && rvas.loaded && rvas.fn_get_ped_metabolism_comp != 0
+        && rvas.fn_ped_set_scale_metab != 0 && rvas.local_player_ped != 0
+        && rvas.ped_pool != 0 && rvas.ped_entity_id != 0 && rvas.entity_type != 0
+}
+
+pub fn lod_available(rvas: &RvaTable) -> bool {
+    is_installed() && rvas.loaded && rvas.fn_override_lodscale_this_frame != 0
+}
+
+fn issue_lod_scale(base: u64, rvas: &RvaTable, value: f32) -> Result<(), &'static str> {
+    if !value.is_finite() { return Err("Invalid LOD multiplier."); }
+    let address = crate::native_fitness::checked_internal_rva(base, rvas.fn_override_lodscale_this_frame)
+        .ok_or("LOD setter RVA missing or not executable for this build.")?;
+    let set: extern "system" fn(f32) = unsafe { std::mem::transmute(address) };
+    set(value.clamp(0.10, 3.00));
+    Ok(())
+}
+
+pub fn physique_preset_count(base: u64, rvas: &RvaTable) -> usize {
+    if !morph_available(rvas) || base == 0 { return 0; }
+    trainer::safe_read::<u16>((base + rvas.body_morph_count) as usize)
+        .map_or(0, |count| usize::from(count.min(64)))
+}
+
+fn capture_physique_target(base: u64, rvas: &RvaTable) -> Option<PhysiqueTarget> {
+    if !trainer::known_waypoint_build(base) || crate::native_fitness::skin_busy() {
+        return None;
+    }
+    let ptr = read_local_ped(base, rvas)?;
+    let ped = EntityIdentity::capture(base, rvas, ptr)?;
+    if ped.kind != 3 { return None; }
+    let info = trainer::safe_read::<u64>((ptr + 0x20) as usize).filter(|&p| p > 0x10000)?;
+    let model = trainer::safe_read::<u64>((info + 0x60) as usize)
+        .filter(|&h| h != 0 && h != u64::MAX)?;
+    Some(PhysiqueTarget { base, epoch: crate::native_fitness::configuration_epoch(), ped, model })
+}
+
+fn clear_physique_state() {
+    let mut state = PHYSIQUE.lock().unwrap_or_else(|e| e.into_inner());
+    *state = PhysiqueState::default();
+    LOOP_MASK_EX.fetch_and(!LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
+    DIAG_PED_EXPR_MAP.store(0, Ordering::Release);
+}
+
+pub fn physique_view(base: u64, rvas: &RvaTable) -> PhysiqueView {
+    let locked = LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_LOCK_PHYSIQUE != 0;
+    let Ok(state) = PHYSIQUE.try_lock() else {
+        return PhysiqueView { locked, ..PhysiqueView::default() };
     };
-    let expr_map = resolve_ped_expr_map_ptr(base, rvas, ped);
-    if expr_map > 0x10000 {
-        DIAG_PED_EXPR_MAP.store(expr_map, Ordering::Relaxed);
+    // Never display another ped's requested values as the current ped's state.
+    if state.target.is_none() || state.target != capture_physique_target(base, rvas) {
+        return PhysiqueView { locked, ..PhysiqueView::default() };
     }
-    if key64 == 0 || rvas.fn_set_ped_metaped_expr == 0 {
-        return;
-    }
-    let v = value.clamp(-2.0, 2.5);
-    // SAFETY: verified 3-arg `SetPedMetaPedExpression(CPed*, u64 expr_key64, f32 value)` on main thread.
-    // Note: Do NOT call `apply_ped_metaped_exprs` afterwards, as it reloads model default expressions and
-    // would overwrite dynamic values just written into the ped's expression map (`slot + 0xa8`).
-    let set_expr: extern "system" fn(u64, u64, f32) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    set_expr(ped, key64, v);
+    PhysiqueView { locked, has_edits: !state.morphs.is_empty() || state.scale.is_some(), ..state.view }
 }
 
 fn ensure_body_axes(base: u64, rvas: &RvaTable) -> trainer::BodyMorphAxes {
@@ -5190,90 +5262,191 @@ fn ensure_body_axes(base: u64, rvas: &RvaTable) -> trainer::BodyMorphAxes {
     trainer::classify_body_morph_axes(base, rvas)
 }
 
-fn apply_body_fat_muscle(base: u64, rvas: &RvaTable, fat: f32, muscle: f32) {
-    let fat_v = fat.clamp(-1.5, 2.0);
-    let mus_v = muscle.clamp(-1.0, 2.0);
-    BODY_FAT_BITS.store(fat_v.to_bits(), Ordering::Relaxed);
-    BODY_MUSCLE_BITS.store(mus_v.to_bits(), Ordering::Relaxed);
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if rvas.fn_set_ped_metaped_expr == 0 {
-        return;
-    }
-    let axes = ensure_body_axes(base, rvas);
-    let set_expr: extern "system" fn(u64, u64, f32) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
-    for &id in &axes.fat_ids {
-        set_expr(ped, BODY_EXPR_NS | u64::from(id), fat_v);
-    }
-    let belly_v = fat_v.max(0.0).clamp(0.0, 2.0);
-    for &id in &axes.belly_ids {
-        set_expr(ped, BODY_EXPR_NS | u64::from(id), belly_v);
-    }
-    for &id in &axes.muscle_ids {
-        set_expr(ped, BODY_EXPR_NS | u64::from(id), mus_v);
+fn remember_morph(writes: &mut Vec<(u64, f32)>, key: u64, value: f32) {
+    if key == 0 || !value.is_finite() { return; }
+    if let Some((_, stored)) = writes.iter_mut().find(|(k, _)| *k == key) {
+        *stored = value;
+    } else {
+        writes.push((key, value));
     }
 }
 
-fn apply_body_preset_idx(base: u64, rvas: &RvaTable, idx: usize) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if rvas.fn_set_ped_metaped_expr == 0 {
-        return;
+fn build_fat_writes(axes: &trainer::BodyMorphAxes, out: &mut Vec<(u64, f32)>, value: f32) -> Result<f32, &'static str> {
+    if !value.is_finite() || axes.fat_ids.is_empty() && axes.belly_ids.is_empty() {
+        return Err("Fat morph axes unavailable.");
     }
-    let axes = ensure_body_axes(base, rvas);
-    let Some(preset) = axes.presets.get(idx) else {
-        return;
+    let v = value.clamp(-1.5, 2.0);
+    for &id in &axes.fat_ids { remember_morph(out, (0x8332_88fbu64 << 32) | u64::from(id), v); }
+    for &id in &axes.belly_ids { remember_morph(out, (0x8332_88fbu64 << 32) | u64::from(id), v.max(0.0)); }
+    Ok(v)
+}
+
+fn build_muscle_writes(axes: &trainer::BodyMorphAxes, out: &mut Vec<(u64, f32)>, value: f32) -> Result<f32, &'static str> {
+    if !value.is_finite() || axes.muscle_ids.is_empty() { return Err("Muscle morph axes unavailable."); }
+    let v = value.clamp(-0.5, 2.0);
+    for &id in &axes.muscle_ids { remember_morph(out, (0x8332_88fbu64 << 32) | u64::from(id), v); }
+    Ok(v)
+}
+
+// Validate the complete edit before writing any mapped function. Only
+// requested writes are replayed; a missing height RVA never silently maps to
+// a different field. Same-ped comparison includes ID, vtable and model key.
+fn issue_physique_writes(base: u64, rvas: &RvaTable, target: PhysiqueTarget,
+    morphs: &[(u64, f32)], scale: Option<f32>) -> Result<(), &'static str>
+{
+    if !is_installed() || capture_physique_target(base, rvas) != Some(target) {
+        return Err("Player or RVA configuration changed; physique edit cancelled.");
+    }
+    let morph_setter: Option<extern "system" fn(u64, u64, f32)> = if morphs.is_empty() { None } else {
+        let addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_set_ped_metaped_expr)
+            .ok_or("MetaPed expression setter RVA unavailable.")?;
+        Some(unsafe { std::mem::transmute(addr) })
     };
-    let set_expr: extern "system" fn(u64, u64, f32) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
-    for (ch, id, vals) in &preset.morphs {
-        if *ch != 0 || *id == 0 {
-            continue;
+    let scale_target: Option<(extern "system" fn(u64, f32), u64, f32)> = if let Some(v) = scale {
+        if !v.is_finite() { return Err("Invalid physique scale."); }
+        let getter = crate::native_fitness::checked_internal_rva(base, rvas.fn_get_ped_metabolism_comp)
+            .ok_or("Metabolism getter RVA unavailable.")?;
+        let setter = crate::native_fitness::checked_internal_rva(base, rvas.fn_ped_set_scale_metab)
+            .ok_or("Physique scale setter RVA unavailable.")?;
+        let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(getter) };
+        let set: extern "system" fn(u64, f32) = unsafe { std::mem::transmute(setter) };
+        let comp = get(target.ped.entity_id);
+        if comp <= 0x10000 || trainer::safe_read::<u64>(comp as usize).is_none() {
+            return Err("Metabolism component unavailable.");
         }
-        let v = vals.last().copied().unwrap_or(0.0).clamp(-2.0, 2.5);
-        set_expr(ped, BODY_EXPR_NS | u64::from(*id), v);
+        Some((set, comp, v.clamp(0.5, 2.0)))
+    } else { None };
+    if capture_physique_target(base, rvas) != Some(target) {
+        return Err("Player changed before physique write.");
     }
-}
-
-fn reset_body_morphs(base: u64, rvas: &RvaTable) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if rvas.fn_set_ped_metaped_expr == 0 {
-        return;
+    if let Some(set) = morph_setter {
+        for &(key, value) in morphs {
+            set(target.ped.ptr, key, value);
+        }
     }
-    let axes = ensure_body_axes(base, rvas);
-    let set_expr: extern "system" fn(u64, u64, f32) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
-    const BODY_EXPR_NS: u64 = 0x8332_88fb << 32;
-    for &id in &axes.all_ids {
-        set_expr(ped, BODY_EXPR_NS | u64::from(id), 0.0);
-    }
-}
-
-fn apply_ped_physique_scale(base: u64, rvas: &RvaTable, scale: f32) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if rvas.fn_get_ped_metabolism_comp == 0 || rvas.fn_ped_set_scale_metab == 0 {
-        return;
-    }
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return;
-    };
-    let get_m: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_metabolism_comp) as usize) };
-    let comp = get_m(ent_id);
-    if comp > 0x10000 {
+    if let Some((set, comp, v)) = scale_target {
+        set(comp, v);
         DIAG_PED_METAB_COMP.store(comp, Ordering::Relaxed);
-        let set_sc: extern "system" fn(u64, f32) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_set_scale_metab) as usize) };
-        set_sc(comp, scale.clamp(0.45, 2.25));
+    }
+    Ok(())
+}
+
+fn execute_physique_edit(base: u64, rvas: &RvaTable, target: PhysiqueTarget,
+    edit: PhysiqueEdit) -> Result<(), &'static str>
+{
+    if capture_physique_target(base, rvas) != Some(target) {
+        return Err("Player changed before queued physique edit; no write.");
+    }
+    let mut state = PHYSIQUE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.target != Some(target) {
+        *state = PhysiqueState { target: Some(target), ..PhysiqueState::default() };
+        LOOP_MASK_EX.fetch_and(!LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
+    }
+    if let PhysiqueEdit::Lock(on) = edit {
+        if on && state.morphs.is_empty() && state.scale.is_none() {
+            return Err("Apply a physique edit to this ped before enabling lock.");
+        }
+        if on {
+            LOOP_MASK_EX.fetch_or(LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
+        } else {
+            LOOP_MASK_EX.fetch_and(!LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
+        }
+        return Ok(());
+    }
+
+    let mut view = state.view;
+    let mut writes = Vec::new();
+    let mut scale = None;
+    let morph_edit = !matches!(edit, PhysiqueEdit::Scale(_) | PhysiqueEdit::ScaleDelta(_));
+    let axes = if morph_edit && morph_available(rvas) {
+        ensure_body_axes(base, rvas)
+    } else { trainer::BodyMorphAxes::default() };
+    match edit {
+        PhysiqueEdit::FatDelta(delta) => {
+            view.fat = Some(build_fat_writes(&axes, &mut writes, view.fat.unwrap_or(0.0) + delta)?);
+            view.preset = None;
+        }
+        PhysiqueEdit::MuscleDelta(delta) => {
+            view.muscle = Some(build_muscle_writes(&axes, &mut writes, view.muscle.unwrap_or(0.0) + delta)?);
+            view.preset = None;
+        }
+        PhysiqueEdit::FatMuscle { fat, muscle } | PhysiqueEdit::Quick { fat, muscle, .. } => {
+            view.fat = Some(build_fat_writes(&axes, &mut writes, fat)?);
+            view.muscle = Some(build_muscle_writes(&axes, &mut writes, muscle)?);
+            view.preset = None;
+            if let PhysiqueEdit::Quick { scale: v, .. } = edit { scale = Some(v); }
+        }
+        PhysiqueEdit::ScaleDelta(delta) => scale = Some(view.scale.unwrap_or(1.0) + delta),
+        PhysiqueEdit::Scale(v) => scale = Some(v),
+        PhysiqueEdit::Morph { key, value } => {
+            if !morph_available(rvas) || key == 0 || !value.is_finite()
+                || key >> 32 != 0x8332_88fb || !axes.all_ids.contains(&(key as u32)) {
+                return Err("Unknown or unavailable body morph key.");
+            }
+            remember_morph(&mut writes, key, value.clamp(-2.0, 2.5));
+            view.fat = None;
+            view.muscle = None;
+            view.preset = None;
+        }
+        PhysiqueEdit::Preset(idx) => {
+            let preset = axes.presets.get(idx).ok_or("Engine body preset unavailable.")?;
+            for (ch, id, vals) in &preset.morphs {
+                if *ch == 0 && *id != 0 {
+                    if let Some(v) = vals.last().copied().filter(|v| v.is_finite()) {
+                        remember_morph(&mut writes, (0x8332_88fbu64 << 32) | u64::from(*id), v.clamp(-2.0, 2.5));
+                    }
+                }
+            }
+            if writes.is_empty() { return Err("Preset contains no usable unisex morph axes."); }
+            view.fat = None;
+            view.muscle = None;
+            view.preset = Some(idx);
+        }
+        PhysiqueEdit::Reset => {
+            // Explicit neutral reset, not restoration of the original engine body.
+            if morph_available(rvas) {
+                for &id in &axes.all_ids {
+                    remember_morph(&mut writes, (0x8332_88fbu64 << 32) | u64::from(id), 0.0);
+                }
+                if !writes.is_empty() { view.fat = Some(0.0); view.muscle = Some(0.0); }
+            }
+            if physique_scale_available(rvas) { scale = Some(1.0); }
+            view.preset = None;
+        }
+        PhysiqueEdit::Lock(_) => return Ok(()),
+    }
+    if writes.is_empty() && scale.is_none() {
+        return Err("Required physique RVAs or body axes are unavailable.");
+    }
+    if let Some(v) = scale {
+        if !v.is_finite() { return Err("Invalid physique scale."); }
+        scale = Some(v.clamp(0.5, 2.0));
+        view.scale = scale;
+    }
+    issue_physique_writes(base, rvas, target, &writes, scale)?;
+    if matches!(edit, PhysiqueEdit::Reset) {
+        state.morphs.clear();
+        state.scale = None;
+        LOOP_MASK_EX.fetch_and(!LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
+    } else {
+        for (key, value) in writes { remember_morph(&mut state.morphs, key, value); }
+        if scale.is_some() { state.scale = scale; }
+    }
+    state.view = view;
+    Ok(())
+}
+
+fn step_physique_lock(base: u64, rvas: &RvaTable) {
+    let Ok(mut state) = PHYSIQUE.try_lock() else { return; };
+    let Some(target) = state.target else {
+        LOOP_MASK_EX.fetch_and(!LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
+        return;
+    };
+    if LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_LOCK_PHYSIQUE == 0 { return; }
+    if let Err(reason) = issue_physique_writes(base, rvas, target, &state.morphs, state.scale) {
+        *state = PhysiqueState::default();
+        LOOP_MASK_EX.fetch_and(!LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
+        report_trainer_notice("Body Physique", reason, false);
     }
 }
 
