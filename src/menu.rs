@@ -1983,6 +1983,10 @@ impl MenyooState {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Vehicle/NPC streaming or queue pending; resume gameplay.", Duration::from_secs(4), false);
             return;
         }
+        if hook::protection_teardown_pending() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.", Duration::from_secs(4), false);
+            return;
+        }
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
         hook::refresh_rvas(&self.rvas);
@@ -4081,7 +4085,8 @@ impl MenyooState {
                     (6, "Explosion Proof", "Immune to blast waves (eDamageProofFlags::Explosions = 6)"),
                     (11, "Projectile Proof", "Immune to rockets & grenades (eDamageProofFlags::Projectiles = 11)"),
                 ];
-                items.push(MenuItem::toggle("All-Proof God Mode", self.player_invincible, Action::TogglePlayerInvincible, "Master invincibility toggle (DPF_NotDamagedByAnything = 4)", true));
+                items.push(MenuItem::toggle("All-Proof God Mode", self.player_invincible, Action::TogglePlayerInvincible, "Requests native protection; original owned bits restored on disable/target change.", true));
+                items.push(MenuItem::tag("Protection State", hook::protection_status(), "Tracked player/vehicle proof masks and ragdoll bit. Errors indicate missing handlers or unverified readback.", true));
                 items.push(MenuItem::sep("---Individual Damage Proofs (LIVE)---"));
                 for &(flag, name, desc) in PROOFS {
                     let on = (self.player_proofs_mask & (1u32 << flag)) != 0;
@@ -4223,7 +4228,8 @@ impl MenyooState {
                 items.push(MenuItem::option("Explode Looked-At Car", Action::ExplodeLookedAtVehicle, "Raycasts your crosshair and detonates the vehicle you're looking at!", true));
                 items.push(MenuItem::option("Toggle Vehicle Engine", Action::ToggleVehicleEngine, "Toggles vehicle engine state flag & callback on main thread", true));
                 items.push(MenuItem::option("Delete Current Vehicle", Action::DeleteCurrentVehicle, "Safely exits & removes current/last spawned vehicle via DestroyEntity", true));
-                items.push(MenuItem::toggle("Invincibility (God Mode)", self.veh_invincible, Action::ToggleVehInvincible, "True native DPF_NotDamagedByAnything + auto-repair on vehicle", true));
+                items.push(MenuItem::toggle("Invincibility (God Mode)", self.veh_invincible, Action::ToggleVehInvincible, "Protection and auto-repair on verified current/last vehicle; restore old owned proof bits on target change.", true));
+                items.push(MenuItem::tag("Protection State", hook::protection_status(), "P/V are tracked proof masks; R is the owned ragdoll bit. Not a complete game damage-state readout.", true));
                 items.push(MenuItem::toggle("Invisible Vehicle", self.veh_invisible, Action::ToggleVehInvisible, "LIVE SetEntityAlpha(0) / ResetEntityAlpha on your current vehicle!", true));
                 items.push(MenuItem::toggle("Freeze Vehicle Position", self.veh_frozen, Action::ToggleVehFrozen, "Freezes or unfreezes vehicle physics immediately!", true));
                 items.push(MenuItem::toggle("Auto-Flip Upright Loop", self.veh_auto_flip, Action::ToggleVehAutoFlip, "Automatically flips your car upright if it rolls upside-down!", true));
@@ -5648,9 +5654,9 @@ impl MenyooState {
                     "",
                     "",
                     if self.player_invincible {
-                        "God Mode ON — Native DPF_NotDamagedByAnything + health/armor lock."
+                        "God Mode requested; waiting for proof readback."
                     } else {
-                        "God Mode OFF — Back to regular Metro Local mortality."
+                        "God Mode disabled; owned bits will be restored during gameplay."
                     },
                     Duration::from_secs(4),
                     false,
@@ -5673,32 +5679,40 @@ impl MenyooState {
                 );
             }
             Action::ToggleNoRagdoll => {
-                self.player_no_ragdoll = !self.player_no_ragdoll;
+                let next = !self.player_no_ragdoll;
+                if !hook::enqueue(MainThreadCmd::SetPedNoRagdoll(next)) {
+                    self.push_toast("No Ragdoll", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.player_no_ragdoll = next;
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetPedNoRagdoll(self.player_no_ragdoll));
                 self.push_toast(
                     "",
                     "",
                     if self.player_no_ragdoll {
-                        "No Ragdoll ON — Rock-solid stance enabled."
+                        "No Ragdoll requested."
                     } else {
-                        "No Ragdoll OFF — Ragdoll physics restored."
+                        "No Ragdoll disabled; original bit restored if no Seatbelt override remains."
                     },
                     Duration::from_secs(3),
                     false,
                 );
             }
             Action::ToggleSeatbelt => {
-                self.player_seatbelt = !self.player_seatbelt;
+                let next = !self.player_seatbelt;
+                if !hook::enqueue(MainThreadCmd::SetSeatbelt(next)) {
+                    self.push_toast("Seatbelt", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.player_seatbelt = next;
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetSeatbelt(self.player_seatbelt));
                 self.push_toast(
                     "",
                     "",
                     if self.player_seatbelt {
-                        "Seatbelt ON — Buckle up! Anti-eject & in-vehicle ragdoll protection active."
+                        "Seatbelt requested; anti-eject and in-vehicle ragdoll override."
                     } else {
-                        "Seatbelt OFF — Windshield physics restored."
+                        "Seatbelt disabled; ragdoll baseline restoration queued."
                     },
                     Duration::from_secs(3),
                     false,
@@ -5797,8 +5811,8 @@ impl MenyooState {
                 }
                 self.push_toast(
                     "Damage Proofs",
-                    if next_on { "Enabled" } else { "Disabled" },
-                    &format!("eDamageProofFlags[{flag}] = {next_on}"),
+                    if next_on { "Enable requested" } else { "Release requested" },
+                    &format!("Proof {flag}; see Protection State for tracking."),
                     Duration::from_secs(3),
                     false,
                 );
@@ -6292,16 +6306,20 @@ impl MenyooState {
                 }
             }
             Action::ToggleVehInvincible => {
-                self.veh_invincible = !self.veh_invincible;
+                let next = !self.veh_invincible;
+                if !hook::enqueue(MainThreadCmd::SetVehicleGodMode(next)) {
+                    self.push_toast("Vehicle God Mode", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.veh_invincible = next;
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleGodMode(self.veh_invincible));
                 self.push_toast(
                     "",
                     "",
                     if self.veh_invincible {
-                        "Vehicle God Mode ON — Native DPF_NotDamagedByAnything + auto-repair!"
+                        "Vehicle God Mode requested; waiting for proof readback."
                     } else {
-                        "Vehicle God Mode OFF."
+                        "Vehicle God Mode disabled; original owned proof bits will be restored."
                     },
                     Duration::from_secs(3),
                     false,
