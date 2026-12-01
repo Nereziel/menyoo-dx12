@@ -1987,6 +1987,10 @@ impl MenyooState {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.", Duration::from_secs(4), false);
             return;
         }
+        if hook::visibility_teardown_pending() || hook::local_freeze_teardown_pending() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable Invisible, First-Person hiding, No-Clip and Vehicle Freeze; resume gameplay for release.", Duration::from_secs(4), false);
+            return;
+        }
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
         hook::refresh_rvas(&self.rvas);
@@ -2072,6 +2076,7 @@ impl MenyooState {
         if self.veh_rainbow_neon { mask |= hook::LOOP_VEH_RAINBOW_NEON; }
         if self.veh_auto_flip { mask |= hook::LOOP_VEH_AUTO_FLIP; }
         if self.veh_invisible { mask |= hook::LOOP_VEH_INVISIBLE; }
+        if self.veh_frozen { mask |= hook::LOOP_VEH_FREEZE; }
         if hook::bodyguard_count() > 0 || hook::attacker_count() > 0 { mask |= hook::LOOP_PED_SQUAD_AI; }
         if self.ped_riot_mode { mask |= hook::LOOP_PED_RIOT; }
         if self.black_hole_mode { mask |= hook::LOOP_BLACK_HOLE; }
@@ -3647,7 +3652,8 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Super Run (Shift+W / LS+A)", self.player_super_run, Action::ToggleSuperRun, "Hold W+Shift or Left Stick + A on foot for superhuman Metro sprint boost", true));
                 items.push(MenuItem::toggle("Super Jump", self.player_super_jump, Action::ToggleSuperJump, "Sets native PLAYER_RESET_FLAG_SUPER_JUMP_ON every frame", true));
                 items.push(MenuItem::toggle("No Ragdoll", self.player_no_ragdoll, Action::ToggleNoRagdoll, "Disables ped ragdoll flag bit on CPed component", true));
-                items.push(MenuItem::toggle("Invisibility", self.player_invisible, Action::TogglePlayerInvisible, "LIVE native SetEntityAlpha(0) / ResetEntityAlpha on local player ped!", true));
+                items.push(MenuItem::toggle("Invisibility", self.player_invisible, Action::TogglePlayerInvisible, "Shares visibility ownership with First-Person; releases the recorded player on target change.", true));
+                items.push(MenuItem::tag("Visibility State", hook::visibility_status(), "Tracks issued alpha calls, not verified rendering.", true));
                 items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "LIVE CPedScriptConfigFlags + in-vehicle anti-eject / anti-ragdoll!", true));
                 items.push(MenuItem::toggle("Ignored By Everyone", self.player_ignored, Action::ToggleIgnored, "LIVE SetPoliceIgnorePlayer + SetEveryoneIgnorePlayer + ped AI flags!", true));
                 items.push(MenuItem::toggle("Auto-Clean", self.player_auto_clean, Action::ToggleAutoClean, "Continuously cleans dirt and damage decals", true));
@@ -4230,8 +4236,10 @@ impl MenyooState {
                 items.push(MenuItem::option("Delete Current Vehicle", Action::DeleteCurrentVehicle, "Safely exits & removes current/last spawned vehicle via DestroyEntity", true));
                 items.push(MenuItem::toggle("Invincibility (God Mode)", self.veh_invincible, Action::ToggleVehInvincible, "Protection and auto-repair on verified current/last vehicle; restore old owned proof bits on target change.", true));
                 items.push(MenuItem::tag("Protection State", hook::protection_status(), "P/V are tracked proof masks; R is the owned ragdoll bit. Not a complete game damage-state readout.", true));
-                items.push(MenuItem::toggle("Invisible Vehicle", self.veh_invisible, Action::ToggleVehInvisible, "LIVE SetEntityAlpha(0) / ResetEntityAlpha on your current vehicle!", true));
-                items.push(MenuItem::toggle("Freeze Vehicle Position", self.veh_frozen, Action::ToggleVehFrozen, "Freezes or unfreezes vehicle physics immediately!", true));
+                items.push(MenuItem::toggle("Invisible Vehicle", self.veh_invisible, Action::ToggleVehInvisible, "Tracks the exact current/last vehicle and releases it on target change.", true));
+                items.push(MenuItem::tag("Visibility State", hook::visibility_status(), "Tracks issued alpha calls, not verified rendering.", true));
+                items.push(MenuItem::toggle("Freeze Vehicle Position", self.veh_frozen, Action::ToggleVehFrozen, "Owns a freeze request for the current/last vehicle. Shares a lease with No-Clip.", true));
+                items.push(MenuItem::tag("Freeze State", hook::local_freeze_status(), "Tracks issued local freeze calls; no verified original physics-state getter.", true));
                 items.push(MenuItem::toggle("Auto-Flip Upright Loop", self.veh_auto_flip, Action::ToggleVehAutoFlip, "Automatically flips your car upright if it rolls upside-down!", true));
                 items.push(MenuItem::toggle("Seatbelt", self.player_seatbelt, Action::ToggleSeatbelt, "LIVE CPedScriptConfigFlags + anti-windshield-eject while driving!", true));
                 items.push(MenuItem::toggle("Auto-Repair Loop", self.veh_auto_repair, Action::ToggleVehAutoRepair, "Continuously repairs current vehicle on main game thread", true));
@@ -5663,16 +5671,19 @@ impl MenyooState {
                 );
             }
             Action::TogglePlayerInvisible => {
+                if !self.player_invisible && (!hook::is_installed() || self.rvas.fn_set_entity_alpha == 0 || self.rvas.fn_reset_entity_alpha == 0) {
+                    self.push_toast("Invisibility", "Unavailable", "Main-thread hook and alpha set/reset RVAs required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.player_invisible = !self.player_invisible;
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetPlayerInvisible(self.player_invisible));
                 self.push_toast(
                     "",
                     "",
                     if self.player_invisible {
-                        "Invisibility ON — SetEntityAlpha(0) active!"
+                        "Invisibility requested; see Visibility State."
                     } else {
-                        "Invisibility OFF — ResetEntityAlpha restored visibility."
+                        "Invisibility released; First-Person hiding may still apply."
                     },
                     Duration::from_secs(3),
                     false,
@@ -5967,19 +5978,26 @@ impl MenyooState {
                 );
             }
             Action::ToggleFreeCam => {
+                if !self.freecam_enabled && (self.freeze_world_photo || hook::photo_freeze_active()) {
+                    self.push_toast("No-Clip", "Unavailable", "Release Freeze World and resume gameplay first.", Duration::from_secs(4), false);
+                    return;
+                }
+                if !self.freecam_enabled && (!hook::is_installed() || self.rvas.fn_phys_freeze == 0 || self.rvas.fn_phys_unfreeze == 0) {
+                    self.push_toast("No-Clip", "Unavailable", "Main-thread hook and freeze/unfreeze RVAs required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.freecam_enabled = !self.freecam_enabled;
                 if self.freecam_enabled {
                     self.detached_cam_mode = false;
                 }
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetEntityFrozen(self.freecam_enabled));
                 self.push_toast(
                     "",
                     "",
                     if self.freecam_enabled {
-                        "FreeCam No-Clip ON — Close menu & fly with your FreeCam Keybinds!"
+                        "No-Clip requested; close menu to fly after target acquisition."
                     } else {
-                        "FreeCam No-Clip OFF — Gravity & physics restored."
+                        "No-Clip released; Vehicle Freeze may still own the target."
                     },
                     Duration::from_secs(5),
                     true,
@@ -7926,15 +7944,26 @@ impl MenyooState {
                 }
             }
             Action::ToggleVehInvisible => {
+                if !self.veh_invisible && (!hook::is_installed() || self.rvas.fn_set_entity_alpha == 0 || self.rvas.fn_reset_entity_alpha == 0) {
+                    self.push_toast("Invisible Vehicle", "Unavailable", "Main-thread hook and alpha set/reset RVAs required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.veh_invisible = !self.veh_invisible;
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleInvisible(self.veh_invisible));
-                self.push_toast("Vehicle Options", "Invisible Vehicle", if self.veh_invisible { "Vehicle cloaked via SetEntityAlpha(0)!" } else { "Vehicle visibility restored." }, Duration::from_secs(3), false);
+                self.push_toast("Vehicle Options", "Invisible Vehicle", if self.veh_invisible { "Hide requested." } else { "Release requested for recorded vehicle." }, Duration::from_secs(3), false);
             }
             Action::ToggleVehFrozen => {
+                if !self.veh_frozen && (self.freeze_world_photo || hook::photo_freeze_active()) {
+                    self.push_toast("Vehicle Freeze", "Unavailable", "Release Freeze World and resume gameplay first.", Duration::from_secs(4), false);
+                    return;
+                }
+                if !self.veh_frozen && (!hook::is_installed() || self.rvas.fn_phys_freeze == 0 || self.rvas.fn_phys_unfreeze == 0) {
+                    self.push_toast("Vehicle Freeze", "Unavailable", "Main-thread hook and freeze/unfreeze RVAs required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.veh_frozen = !self.veh_frozen;
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleFrozen(self.veh_frozen));
-                self.push_toast("Vehicle Options", "Vehicle Freeze", if self.veh_frozen { "Vehicle frozen in place!" } else { "Vehicle unfrozen." }, Duration::from_secs(3), false);
+                self.sync_hook_loops();
+                self.push_toast("Vehicle Options", "Vehicle Freeze", if self.veh_frozen { "Freeze requested." } else { "Release requested; No-Clip may still own the vehicle." }, Duration::from_secs(3), false);
             }
             Action::ToggleVehRainbowNeon => {
                 self.veh_rainbow_neon = !self.veh_rainbow_neon;
@@ -8224,8 +8253,12 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::SetPlayerScale(self.player_scale));
             }
             Action::AdjustPlayerAlpha => {
-                self.player_alpha = (self.player_alpha as i32 + step_dir * 15).clamp(0, 255) as u8;
-                let _ = hook::enqueue(MainThreadCmd::SetPlayerAlpha(self.player_alpha));
+                let next = (self.player_alpha as i32 + step_dir * 15).clamp(0, 255) as u8;
+                if hook::enqueue(MainThreadCmd::SetPlayerAlpha(next)) {
+                    self.player_alpha = next;
+                } else {
+                    self.push_toast("Entity Alpha", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(3), false);
+                }
             }
             Action::IgniteSelfOrNearby(nearby) => {
                 if hook::enqueue(MainThreadCmd::IgniteSelfOrNearby { nearby }) {
@@ -8395,8 +8428,12 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleTintParam(self.veh_tint_param));
             }
             Action::AdjustVehAlpha => {
-                self.veh_alpha = (self.veh_alpha as i32 + step_dir * 15).clamp(0, 255) as u8;
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleAlpha(self.veh_alpha));
+                let next = (self.veh_alpha as i32 + step_dir * 15).clamp(0, 255) as u8;
+                if hook::enqueue(MainThreadCmd::SetVehicleAlpha(next)) {
+                    self.veh_alpha = next;
+                } else {
+                    self.push_toast("Entity Alpha", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(3), false);
+                }
             }
             Action::VehicleDoorLatch(door_idx, open) => {
                 let _ = hook::enqueue(MainThreadCmd::VehicleDoorLatch { door_idx, open });
@@ -8983,7 +9020,6 @@ impl MenyooState {
                     self.first_person_mode = false;
                     if self.freecam_enabled {
                         self.freecam_enabled = false;
-                        let _ = hook::enqueue(MainThreadCmd::SetEntityFrozen(false));
                     }
                     hook::reset_detached_cam_seed();
                 }
@@ -9069,6 +9105,10 @@ impl MenyooState {
                 self.push_toast("Orbital Cannon", "Strike Fired!", "5-stage sky-to-ground beam incoming!", Duration::from_secs(3), true);
             }
             Action::ToggleFreezeWorldPhoto => {
+                if !self.freeze_world_photo && (self.freecam_enabled || self.veh_frozen || hook::local_freeze_teardown_pending()) {
+                    self.push_toast("Photo Mode", "Unavailable", "Release No-Clip and Vehicle Freeze; resume gameplay first.", Duration::from_secs(4), false);
+                    return;
+                }
                 if !self.freeze_world_photo && (!hook::is_installed() || self.rvas.fn_phys_freeze == 0 || self.rvas.fn_phys_unfreeze == 0) {
                     self.push_toast("Photo Mode", "Unavailable", "Main-thread hook and freeze/unfreeze RVAs required.", Duration::from_secs(4), false);
                     return;
