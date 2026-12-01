@@ -620,22 +620,34 @@ struct ActiveCamHook {
 // SAFETY: `stub_mem` is process-wide executable memory managed solely under `CAM_HOOK_STATE`.
 unsafe impl Send for ActiveCamHook {}
 
+const VEH_MODEL_STREAM_TIMEOUT: Duration = Duration::from_secs(20);
+const VEH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(8);
+
 #[derive(Clone, Copy, Debug)]
-struct PendingSpawn {
+struct VehicleSpawnRequest {
+    owner: EntityIdentity,
+    epoch: u64,
     hash64: u64,
-    token: u32,
-    prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
-    retries_left: u32,
+    escort: Option<(u64, u32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingSpawn {
+    request: VehicleSpawnRequest,
+    model_id: u32,
+    token: u32,
+    started: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PendingVehDrop {
+    request: VehicleSpawnRequest,
+    model_id: u32,
     prev_handle: u32,
-    keep_prev: bool,
-    warp_inside: bool,
-    ticks_left: u32,
+    token: u32,
+    started: Instant,
 }
 
 const MAX_PED_SPAWN_QUEUE: usize = 32;
@@ -660,14 +672,6 @@ struct QueuedPedSpawn {
     add_to_spooner: bool,
     offset_override: Option<[f32; 3]>,
     escort_seat: Option<(EntityIdentity, i32)>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PendingEscortConvoy {
-    prev_veh_ptr: u64,
-    ped_hash64: u64,
-    weapon_hash32: u32,
-    ticks_left: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -967,8 +971,6 @@ static PENDING_WEP_EQUIP: Mutex<Option<PendingWeaponEquip>> = Mutex::new(None);
 static PENDING_PED_SPAWN: Mutex<Option<PendingPedSpawn>> = Mutex::new(None);
 static PED_SPAWN_QUEUE: Mutex<VecDeque<QueuedPedSpawn>> = Mutex::new(VecDeque::new());
 static HAS_PED_SPAWN_QUEUE: AtomicBool = AtomicBool::new(false);
-static PENDING_ESCORT: Mutex<Option<PendingEscortConvoy>> = Mutex::new(None);
-static HAS_PENDING_ESCORT: AtomicBool = AtomicBool::new(false);
 static BODYGUARDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static ATTACKERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static DEFAULT_PED_WEAPON_HASH: AtomicU32 = AtomicU32::new(0);
@@ -1008,6 +1010,8 @@ static SPOONER_STATE: Mutex<SpoonerState> = Mutex::new(SpoonerState {
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_SPAWN: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_VEH_DROP: AtomicBool = AtomicBool::new(false);
+// An accepted engine callback cannot be cancelled or safely assigned to a later request.
+static VEH_SPAWN_UNCERTAIN: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_WEP_EQUIP: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_PED: AtomicBool = AtomicBool::new(false);
 static HAS_WEAPON_QUEUE: AtomicBool = AtomicBool::new(false);
@@ -1474,7 +1478,11 @@ pub fn spawn_success_count() -> u64 {
 }
 
 pub fn has_pending_spawn() -> bool {
-    HAS_PENDING_SPAWN.load(Ordering::Relaxed) || HAS_PENDING_VEH_DROP.load(Ordering::Relaxed)
+    HAS_PENDING_SPAWN.load(Ordering::Acquire) || HAS_PENDING_VEH_DROP.load(Ordering::Acquire)
+}
+
+pub fn vehicle_spawn_uncertain() -> bool {
+    VEH_SPAWN_UNCERTAIN.load(Ordering::Acquire)
 }
 
 /// Do not discard live model-streaming tokens during normal hook teardown/reload.
@@ -1482,7 +1490,6 @@ pub fn actor_spawn_busy() -> bool {
     has_pending_spawn()
         || HAS_PENDING_PED.load(Ordering::Acquire)
         || HAS_PED_SPAWN_QUEUE.load(Ordering::Acquire)
-        || HAS_PENDING_ESCORT.load(Ordering::Acquire)
 }
 
 pub fn active_loop_mask() -> u64 {
@@ -2423,10 +2430,6 @@ pub fn uninstall() -> Result<(), &'static str> {
         q.clear();
         HAS_PED_SPAWN_QUEUE.store(false, Ordering::Relaxed);
     }
-    if let Ok(mut e) = PENDING_ESCORT.lock() {
-        *e = None;
-        HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
-    }
     if let Ok(mut q) = WEAPON_GIVE_QUEUE.lock() {
         q.clear();
     }
@@ -2571,7 +2574,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_wep_equip = HAS_PENDING_WEP_EQUIP.load(Ordering::Relaxed);
     let pending_ped = HAS_PENDING_PED.load(Ordering::Relaxed);
     let pending_ped_q = HAS_PED_SPAWN_QUEUE.load(Ordering::Relaxed);
-    let pending_escort = HAS_PENDING_ESCORT.load(Ordering::Relaxed);
     let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed);
     let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
     let pending_waypoint = HAS_PENDING_WAYPOINT.load(Ordering::Acquire);
@@ -2658,7 +2660,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_wep_equip = pending_wep_equip && (tick % 2 == 0);
     let need_ped_retry = pending_ped && (tick % 5 == 0);
     let need_ped_queue = pending_ped_q && !pending_ped && (tick % 6 == 0);
-    let need_escort = pending_escort && (tick % 4 == 0);
 
     // Ultra-fast idle path (~10 ns) when no commands, no pending spawns, and no active loops.
     if !commands_pending
@@ -2672,7 +2673,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_wep_equip
         && !need_ped_retry
         && !need_ped_queue
-        && !need_escort
         && !pending_weps
         && !pending_text
         && !pending_waypoint
@@ -2783,9 +2783,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
     if need_ped_queue {
         step_ped_spawn_queue(base, &rvas);
-    }
-    if need_escort {
-        step_pending_escort_convoy(base, &rvas);
     }
 
     // 3. Per-tick `CPlayerInfo + 0x14` reset flags (Explosive Ammo / Fire Ammo / Explosive Melee / Super Jump).
@@ -4212,115 +4209,75 @@ fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64) {
     set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -1.5]);
 }
 
-/// Checks if the async cheat-vehicle callback has written a new valid handle; if so, resolves
-/// `CVehicle*` and drops it right in front of the player!
-fn try_complete_veh_drop(
-    base: u64,
-    rvas: &RvaTable,
-    prev_handle: u32,
-    _keep_prev: bool,
-    warp_inside: bool,
-) -> bool {
-    if rvas.cheat_vehicle_handle == 0 {
-        return false;
-    }
-    let handle_addr = (base + rvas.cheat_vehicle_handle) as usize;
-    let after_handle = trainer::safe_read::<u32>(handle_addr).unwrap_or(0x1_FFFF);
-    let spawned = valid_new_vehicle_handle(prev_handle, after_handle);
-    if !spawned {
-        return false;
-    }
-    if rvas.fn_get_entity_from_handle == 0 {
-        return false;
-    }
-    let get_ent: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
-    let veh = get_ent(after_handle);
-    if !EntityIdentity::capture(base, rvas, veh).is_some_and(|id| id.kind == 2) {
-        return false;
-    }
-    DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
-    drop_vehicle_in_front_of_player(base, rvas, veh);
-    SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
-    if warp_inside && !warp_local_ped_into_vehicle(base, rvas, veh, 0) {
-        report_trainer_notice("Vehicle Spawner", "Vehicle spawned, but driver-seat warp could not be issued.", false);
-    } else {
-        report_trainer_notice("Vehicle Spawner", "New live vehicle verified.", true);
-    }
-    true
-}
-
 fn valid_new_vehicle_handle(previous: u32, current: u32) -> bool {
     current != 0 && (current & 0x1_FFFF) != 0x1_FFFF && current != previous
 }
 
-fn finish_vehicle_spawn_now(
-    base: u64,
-    rvas: &RvaTable,
-    hash64: u64,
-    _prev_handle: u32,
-    keep_prev: bool,
-    warp_inside: bool,
-) -> bool {
-    if rvas.cheat_vehicle_handle == 0 || rvas.fn_spawn_cheat_vehicle == 0 {
-        report_trainer_notice("Vehicle Spawner", "Spawn or handle RVA missing.", false);
-        return false;
-    }
-    let Some(prev_handle) = trainer::safe_read::<u32>((base + rvas.cheat_vehicle_handle) as usize) else {
-        report_trainer_notice("Vehicle Spawner", "Vehicle handle unreadable.", false);
-        return false;
-    };
-    if keep_prev && trainer::detach_last_spawned_vehicle(base, rvas).is_err() {
-        report_trainer_notice("Vehicle Spawner", "Cannot detach previous vehicle handle.", false);
-        return false;
-    }
-    DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
-    let f: extern "system" fn(u64) =
-        unsafe { std::mem::transmute((base + rvas.fn_spawn_cheat_vehicle) as usize) };
-    f(hash64);
-    if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside) {
-        return true;
-    }
-    // `spawn_cheat_vehicle` spawns asynchronously via completion callback; poll up to 60 ticks
-    // so we catch the spawned `CVehicle*` as soon as it materializes and drop it cleanly ahead!
-    if let Ok(mut d) = PENDING_VEH_DROP.try_lock() {
-        *d = Some(PendingVehDrop {
-            prev_handle,
-            keep_prev,
-            warp_inside,
-            ticks_left: 120,
-        });
-        HAS_PENDING_VEH_DROP.store(true, Ordering::Release);
-    }
-    false
+// The handle slot is shared with the engine. A changed handle alone does not
+// prove that the callback created the requested model.
+fn vehicle_model_matches(expected_hash: u64, expected_id: u32, actual_hash: Option<u64>, actual_id: Option<u32>) -> bool {
+    let mask = 0x3F_FFFF;
+    expected_hash != 0 && expected_hash != u64::MAX
+        && expected_id & mask != mask
+        && (actual_hash == Some(expected_hash)
+            || actual_id.is_some_and(|id| id & mask != mask && id & mask == expected_id & mask))
 }
 
-fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
-    let mut job = match PENDING_VEH_DROP.try_lock() {
-        Ok(mut g) => match g.take() {
-            Some(j) => j,
-            None => {
-                HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
-                return;
-            }
-        },
-        Err(_) => return,
+fn try_complete_veh_drop(base: u64, rvas: &RvaTable, job: &PendingVehDrop) -> bool {
+    let Some(after_handle) = trainer::safe_read::<u32>((base + rvas.cheat_vehicle_handle) as usize) else {
+        return false;
     };
-    if try_complete_veh_drop(base, rvas, job.prev_handle, job.keep_prev, job.warp_inside) {
-        HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
-        return;
+    if !valid_new_vehicle_handle(job.prev_handle, after_handle) { return false; }
+    let Some(address) = crate::native_fitness::checked_internal_rva(base, rvas.fn_get_entity_from_handle) else {
+        return false;
+    };
+    let get_ent: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(address) };
+    let veh = get_ent(after_handle);
+    let Some(id) = EntityIdentity::capture(base, rvas, veh).filter(|id| id.kind == 2) else {
+        return false;
+    };
+    let Some(info) = trainer::safe_read::<u64>((veh + 0x20) as usize).filter(|&p| p > 0x10000) else {
+        return false;
+    };
+    let actual_hash = trainer::safe_read::<u64>((info + 0x60) as usize);
+    let actual_id = trainer::safe_read::<u32>((info + 0x5c) as usize);
+    if !vehicle_model_matches(job.request.hash64, job.model_id, actual_hash, actual_id)
+        || !id.is_live(base, rvas)
+    {
+        return false;
     }
-    if job.ticks_left > 1 {
-        job.ticks_left -= 1;
-        if let Ok(mut g) = PENDING_VEH_DROP.try_lock() {
-            *g = Some(job);
+
+    // The engine has produced the expected live model. Do not move it, warp a
+    // different player or create escort crew after a protagonist switch/loading.
+    SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+    if !spawn_owner_matches(base, rvas, job.request.owner, job.request.epoch) {
+        report_trainer_notice("Vehicle Spawner", "Vehicle created; player changed, so placement/warp/escort skipped.", false);
+        return true;
+    }
+    drop_vehicle_in_front_of_player(base, rvas, veh);
+    if !id.is_live(base, rvas) || !spawn_owner_matches(base, rvas, job.request.owner, job.request.epoch) {
+        report_trainer_notice("Vehicle Spawner", "Vehicle created, but identity changed during placement.", false);
+        return true;
+    }
+    DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Release);
+    if let Some((ped_hash, weapon)) = job.request.escort {
+        // Crew belongs to this exact verified vehicle, not a global last-spawn pointer.
+        call_damage_proof(base, rvas, veh, true);
+        if queue_escort_crew_for_vehicle(base, rvas, id, job.request.owner, job.request.epoch, ped_hash, weapon) {
+            report_trainer_notice("Escort Convoy", "Escort vehicle verified; crew queued.", true);
         } else {
-            HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+            report_trainer_notice("Escort Convoy", "Vehicle verified, but crew could not be queued.", false);
+        }
+    } else if job.request.warp_inside {
+        if warp_local_ped_into_vehicle(base, rvas, veh, 0) {
+            report_trainer_notice("Vehicle Spawner", "Vehicle verified; driver-seat warp issued.", true);
+        } else {
+            report_trainer_notice("Vehicle Spawner", "Vehicle verified, but driver-seat warp could not be issued.", false);
         }
     } else {
-        HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
-        report_trainer_notice("Vehicle Spawner", "Timed out waiting for a new live vehicle handle.", false);
+        report_trainer_notice("Vehicle Spawner", "New live vehicle model verified.", true);
     }
+    true
 }
 
 fn start_vehicle_spawn(
@@ -4330,115 +4287,149 @@ fn start_vehicle_spawn(
     keep_prev: bool,
     warp_inside: bool,
 ) {
-    if rvas.fn_spawn_cheat_vehicle == 0 || hash64 == 0 || rvas.cheat_vehicle_handle == 0
-        || rvas.fn_get_entity_from_handle == 0 || rvas.vehicle_pool == 0
-    {
-        report_trainer_notice("Vehicle Spawner", "Missing spawn/handle/pool RVA or invalid model.", false);
+    start_vehicle_spawn_with_escort(base, rvas, hash64, keep_prev, warp_inside, None);
+}
+
+fn start_vehicle_spawn_with_escort(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    keep_prev: bool,
+    warp_inside: bool,
+    escort: Option<(u64, u32)>,
+) {
+    if vehicle_spawn_uncertain() {
+        report_trainer_notice("Vehicle Spawner", "Previous engine callback unresolved; restart before another vehicle spawn.", false);
         return;
     }
-    if HAS_PENDING_SPAWN.load(Ordering::Acquire) || HAS_PENDING_VEH_DROP.load(Ordering::Acquire) {
+    if has_pending_spawn() {
         report_trainer_notice("Vehicle Spawner", "A vehicle spawn is still pending; retry after it finishes.", false);
         return;
     }
-
-    let handle_addr = if rvas.cheat_vehicle_handle != 0 {
-        (base + rvas.cheat_vehicle_handle) as usize
-    } else {
-        0
-    };
-    let prev_handle = if handle_addr != 0 {
-        trainer::safe_read::<u32>(handle_addr).unwrap_or(0x1_FFFF)
-    } else {
-        0x1_FFFF
-    };
-
-    // Pin the vehicle model with a persistent `strRequest` token so it finishes streaming before spawn
-    // (`spawn_cheat_vehicle` aborts immediately if the model isn't already resident in memory).
-    let model_id = resolve_model_id_any(base, rvas, hash64);
-    DIAG_LAST_VEH_MODEL_ID.store(model_id, Ordering::Relaxed);
-    if (model_id & 0x3F_FFFF) == 0x3F_FFFF
-        || rvas.fn_request_model_by_id == 0
-        || rvas.fn_has_model_loaded == 0
+    if hash64 == 0 || hash64 == u64::MAX || rvas.cheat_vehicle_handle == 0 || rvas.vehicle_pool == 0
+        || [rvas.fn_spawn_cheat_vehicle, rvas.fn_get_entity_from_handle, rvas.fn_get_model_id_from_hash64,
+            rvas.fn_request_model_by_id, rvas.fn_has_model_loaded, rvas.fn_release_model_request]
+            .iter().any(|&rva| crate::native_fitness::checked_internal_rva(base, rva).is_none())
     {
-        let _ = finish_vehicle_spawn_now(base, rvas, hash64, prev_handle, keep_prev, warp_inside);
+        report_trainer_notice("Vehicle Spawner", "Missing verified vehicle spawn/streaming RVA or invalid model.", false);
         return;
     }
-
-    let mut token: u32 = 0;
+    let Some(owner) = spawn_owner(base, rvas) else {
+        report_trainer_notice("Vehicle Spawner", "No verified active player.", false);
+        return;
+    };
+    if crate::native_fitness::skin_busy() {
+        report_trainer_notice("Vehicle Spawner", "Wait for the player model swap to finish.", false);
+        return;
+    }
+    let Ok(mut slot) = PENDING_SPAWN.try_lock() else {
+        report_trainer_notice("Vehicle Spawner", "Vehicle streaming slot busy.", false);
+        return;
+    };
+    if slot.is_some() || has_pending_spawn() { return; }
+    HAS_PENDING_SPAWN.store(true, Ordering::Release);
+    let request = VehicleSpawnRequest {
+        owner, epoch: crate::native_fitness::configuration_epoch(), hash64, keep_prev, warp_inside, escort,
+    };
+    DIAG_LAST_VEH_LOADED.store(0, Ordering::Relaxed);
+    let model_id = resolve_model_id_any(base, rvas, hash64);
+    DIAG_LAST_VEH_MODEL_ID.store(model_id, Ordering::Relaxed);
+    if model_id & 0x3F_FFFF == 0x3F_FFFF {
+        HAS_PENDING_SPAWN.store(false, Ordering::Release);
+        report_trainer_notice("Vehicle Spawner", "Vehicle model could not be resolved.", false);
+        return;
+    }
+    let mut token = 0u32;
     let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
         unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
     req(&mut token, model_id);
-
-    let has_loaded: extern "system" fn(*const u32) -> u8 =
-        unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
-    let loaded = has_loaded(&token);
-    DIAG_LAST_VEH_LOADED.store(u32::from(loaded), Ordering::Relaxed);
-    if loaded != 0 {
-        let _ = finish_vehicle_spawn_now(base, rvas, hash64, prev_handle, keep_prev, warp_inside);
-        release_str_request(base, rvas, &mut token);
-    } else if let Ok(mut p) = PENDING_SPAWN.try_lock() {
-        *p = Some(PendingSpawn {
-            hash64,
-            token,
-            prev_handle,
-            keep_prev,
-            warp_inside,
-            retries_left: 240,
-        });
-        HAS_PENDING_SPAWN.store(true, Ordering::Release);
-    } else {
-        release_str_request(base, rvas, &mut token);
-    }
+    *slot = Some(PendingSpawn { request, model_id, token, started: Instant::now() });
 }
 
 fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
-    let mut job = match PENDING_SPAWN.try_lock() {
-        Ok(mut g) => match g.take() {
-            Some(j) => j,
-            None => {
-                HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
-                return;
-            }
-        },
-        Err(_) => return,
+    let Ok(mut slot) = PENDING_SPAWN.try_lock() else { return; };
+    let Some(mut job) = *slot else {
+        HAS_PENDING_SPAWN.store(false, Ordering::Release);
+        return;
     };
-    if rvas.fn_spawn_cheat_vehicle == 0 || rvas.fn_has_model_loaded == 0 || job.retries_left == 0 {
-        release_str_request(base, rvas, &mut job.token);
-        HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+    let same_config = is_installed() && job.request.epoch == crate::native_fitness::configuration_epoch();
+    let failure = if !same_config {
+        Some("RVA configuration changed during vehicle streaming; token not called through new mapping.")
+    } else if !spawn_owner_matches(base, rvas, job.request.owner, job.request.epoch) || crate::native_fitness::skin_busy() {
+        Some("Player changed during vehicle streaming; request cancelled before submission.")
+    } else if job.started.elapsed() >= VEH_MODEL_STREAM_TIMEOUT {
+        Some("Vehicle model streaming timed out before submission.")
+    } else {
+        None
+    };
+    if let Some(reason) = failure {
+        if same_config { release_str_request(base, rvas, &mut job.token); }
+        *slot = None;
+        HAS_PENDING_SPAWN.store(false, Ordering::Release);
+        report_trainer_notice("Vehicle Spawner", reason, false);
         return;
     }
-
-    // ONLY poll `has_model_loaded(&job.token)` — NEVER re-call `request_model_by_id` (which resets token)!
     let has_loaded: extern "system" fn(*const u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
     let loaded = has_loaded(&job.token);
     DIAG_LAST_VEH_LOADED.store(u32::from(loaded), Ordering::Relaxed);
-    if loaded != 0 {
-        let _ = finish_vehicle_spawn_now(
-            base,
-            rvas,
-            job.hash64,
-            job.prev_handle,
-            job.keep_prev,
-            job.warp_inside,
-        );
-        release_str_request(base, rvas, &mut job.token);
-        HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
-    } else {
-        job.retries_left -= 1;
-        if job.retries_left > 0 {
-            if let Ok(mut g) = PENDING_SPAWN.try_lock() {
-                *g = Some(job);
-            } else {
-                release_str_request(base, rvas, &mut job.token);
-                HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+    if loaded == 0 { return; }
+
+    // Reserve the callback slot before touching the shared handle or invoking spawn.
+    let Ok(mut drop_slot) = PENDING_VEH_DROP.try_lock() else { return; };
+    if drop_slot.is_some() || HAS_PENDING_VEH_DROP.load(Ordering::Acquire) { return; }
+    let handle_addr = (base + rvas.cheat_vehicle_handle) as usize;
+    let issue = (|| -> Result<u32, &'static str> {
+        let prev = trainer::safe_read::<u32>(handle_addr).ok_or("Vehicle handle unreadable.")?;
+        if job.request.keep_prev {
+            trainer::detach_last_spawned_vehicle(base, rvas)?;
+            if !trainer::safe_read::<u32>(handle_addr).is_some_and(|h| h & 0x1_FFFF == 0x1_FFFF) {
+                return Err("Previous vehicle detach could not be verified.");
             }
-        } else {
-            release_str_request(base, rvas, &mut job.token);
-            HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
-            report_trainer_notice("Vehicle Spawner", "Model streaming timed out.", false);
         }
+        Ok(prev)
+    })();
+    let prev_handle = match issue {
+        Ok(prev) => prev,
+        Err(reason) => {
+            release_str_request(base, rvas, &mut job.token);
+            *slot = None;
+            HAS_PENDING_SPAWN.store(false, Ordering::Release);
+            report_trainer_notice("Vehicle Spawner", reason, false);
+            return;
+        }
+    };
+    DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Release);
+    // Transfer the streaming token into the accepted callback job. The model
+    // stays pinned until verification or timeout.
+    *drop_slot = Some(PendingVehDrop {
+        request: job.request, model_id: job.model_id, prev_handle, token: job.token, started: Instant::now(),
+    });
+    HAS_PENDING_VEH_DROP.store(true, Ordering::Release);
+    let spawn: extern "system" fn(u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_spawn_cheat_vehicle) as usize) };
+    spawn(job.request.hash64);
+    *slot = None;
+    HAS_PENDING_SPAWN.store(false, Ordering::Release);
+}
+
+fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
+    let Ok(mut slot) = PENDING_VEH_DROP.try_lock() else { return; };
+    let Some(mut job) = *slot else {
+        HAS_PENDING_VEH_DROP.store(false, Ordering::Release);
+        return;
+    };
+    let same_config = is_installed() && job.request.epoch == crate::native_fitness::configuration_epoch();
+    // Read the callback once more at the deadline before declaring uncertainty.
+    let complete = same_config && try_complete_veh_drop(base, rvas, &job);
+    if !complete && same_config && job.started.elapsed() < VEH_CALLBACK_TIMEOUT { return; }
+    if same_config { release_str_request(base, rvas, &mut job.token); }
+    if !complete {
+        VEH_SPAWN_UNCERTAIN.store(true, Ordering::Release);
+        report_trainer_notice("Vehicle Spawner", "Vehicle callback unresolved; no further spawn until game restart.", false);
     }
+    *slot = None;
+    HAS_PENDING_VEH_DROP.store(false, Ordering::Release);
 }
 
 fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
@@ -5156,8 +5147,8 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
     {
         return Err("Disable camera, freeze, noclip, invisibility and physique lock before swapping skin.");
     }
-    if HAS_PENDING_PED.load(Ordering::Acquire) || HAS_PED_SPAWN_QUEUE.load(Ordering::Acquire) {
-        return Err("Another ped spawn is pending.");
+    if actor_spawn_busy() {
+        return Err("Another vehicle or NPC spawn is pending.");
     }
     Ok(())
 }
@@ -11709,84 +11700,34 @@ fn apply_spawn_escort_convoy(
     } else {
         rvas.builtin_vehicles.first().map(|v| v.hash64).unwrap_or(0)
     };
-    let prev_veh = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
-    if use_veh_hash != 0 {
-        start_vehicle_spawn(base, rvas, use_veh_hash, true, false);
-        let immediate = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
-        if immediate > 0x10000 && immediate != prev_veh {
-            call_damage_proof(base, rvas, immediate, true);
-            queue_escort_crew_for_vehicle(base, rvas, immediate, use_ped_hash, use_wep);
-        } else if let Ok(mut slot) = PENDING_ESCORT.try_lock() {
-            *slot = Some(PendingEscortConvoy {
-                prev_veh_ptr: prev_veh,
-                ped_hash64: use_ped_hash,
-                weapon_hash32: use_wep,
-                ticks_left: 120,
-            });
-            HAS_PENDING_ESCORT.store(true, Ordering::Release);
-        }
-    } else if let Some(v) = active_or_last_vehicle(base, rvas) {
-        queue_escort_crew_for_vehicle(base, rvas, v, use_ped_hash, use_wep);
-    }
-}
-
-fn queue_escort_crew_for_vehicle(base: u64, rvas: &RvaTable, veh_ptr: u64, ped_hash64: u64, weapon_hash32: u32) {
-    let Some(owner) = spawn_owner(base, rvas) else { return; };
-    let Some(vehicle) = EntityIdentity::capture(base, rvas, veh_ptr).filter(|id| id.kind == 2) else { return; };
-    if ped_hash64 == 0 { return; }
-    let epoch = crate::native_fitness::configuration_epoch();
-    if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
-        if !ped_queue_has_capacity(q.len(), 2) {
-            report_trainer_notice("Escort Convoy", "NPC queue full; neither crew member queued.", false);
-            return;
-        }
-        for seat in [0i32, 1i32] {
-            q.push_back(QueuedPedSpawn {
-                owner, epoch,
-                hash64: ped_hash64,
-                role: 1,
-                weapon_hash32,
-                invincible: true,
-                add_to_spooner: false,
-                offset_override: Some([2.5 + (seat as f32) * 1.5, 4.0, 0.2]),
-                escort_seat: Some((vehicle, seat)),
-            });
-        }
-        HAS_PED_SPAWN_QUEUE.store(true, Ordering::Release);
-    }
-}
-
-fn step_pending_escort_convoy(base: u64, rvas: &RvaTable) {
-    let mut job = match PENDING_ESCORT.try_lock() {
-        Ok(mut g) => match g.take() {
-            Some(j) => j,
-            None => {
-                HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
-                return;
-            }
-        },
-        Err(_) => return,
-    };
-    let cur_spawned = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
-    if cur_spawned > 0x10000 && cur_spawned != job.prev_veh_ptr {
-        HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
-        call_damage_proof(base, rvas, cur_spawned, true);
-        queue_escort_crew_for_vehicle(base, rvas, cur_spawned, job.ped_hash64, job.weapon_hash32);
+    if use_veh_hash == 0 {
+        report_trainer_notice("Escort Convoy", "No escort vehicle model selected; current vehicle will not be reused.", false);
         return;
     }
-    if job.ticks_left > 1 {
-        job.ticks_left -= 1;
-        if let Ok(mut g) = PENDING_ESCORT.try_lock() {
-            *g = Some(job);
-        } else {
-            HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
-        }
-    } else {
-        HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
-        if let Some(fallback_v) = active_or_last_vehicle(base, rvas) {
-            queue_escort_crew_for_vehicle(base, rvas, fallback_v, job.ped_hash64, job.weapon_hash32);
-        }
+    start_vehicle_spawn_with_escort(base, rvas, use_veh_hash, true, false, Some((use_ped_hash, use_wep)));
+}
+
+fn queue_escort_crew_for_vehicle(
+    base: u64, rvas: &RvaTable, vehicle: EntityIdentity, owner: EntityIdentity, epoch: u64,
+    ped_hash64: u64, weapon_hash32: u32,
+) -> bool {
+    if !spawn_owner_matches(base, rvas, owner, epoch)
+        || vehicle.kind != 2 || !vehicle.is_live(base, rvas) || ped_hash64 == 0
+    {
+        return false;
     }
+    let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() else { return false; };
+    if !ped_queue_has_capacity(q.len(), 2) { return false; }
+    for seat in [0i32, 1i32] {
+        q.push_back(QueuedPedSpawn {
+            owner, epoch, hash64: ped_hash64, role: 1, weapon_hash32,
+            invincible: true, add_to_spooner: false,
+            offset_override: Some([2.5 + (seat as f32) * 1.5, 4.0, 0.2]),
+            escort_seat: Some((vehicle, seat)),
+        });
+    }
+    HAS_PED_SPAWN_QUEUE.store(true, Ordering::Release);
+    true
 }
 
 /// Applies Showroom Gloss / Wet Sheen (`0.0` dry .. `1.0` mirror gloss) via `veh_set_shader_wetness`.
@@ -14184,6 +14125,16 @@ mod tests {
         active = Arc::new(RvaTable { local_player_ped: 2, ..Default::default() });
         assert_eq!(tick.local_player_ped, 1);
         assert_eq!(active.local_player_ped, 2);
+    }
+
+    #[test]
+    fn vehicle_callback_requires_requested_model_evidence() {
+        assert!(vehicle_model_matches(0x1234, 17, Some(0x1234), None));
+        assert!(vehicle_model_matches(0x1234, 17, None, Some(0x400011)));
+        assert!(!vehicle_model_matches(0x1234, 17, Some(0x4321), Some(18)));
+        assert!(!vehicle_model_matches(0x1234, 17, None, None));
+        assert!(!vehicle_model_matches(0x1234, 0x3F_FFFF, Some(0x1234), None));
+        assert!(!vehicle_model_matches(0, 17, None, Some(17)));
     }
 
     #[test]
