@@ -2684,7 +2684,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
-    let need_protection = (protection_requested(loops) || PROTECTION_TRACKED.load(Ordering::Acquire)) && tick % 15 == 0;
+    let need_protection = PROTECTION_DIRTY.load(Ordering::Acquire)
+        || ((protection_requested(loops) || PROTECTION_TRACKED.load(Ordering::Acquire)) && tick % 15 == 0);
     let need_periodic = (loops & PERIODIC_MASK) != 0 && (tick % 15 == 0);
     let need_meteor = (loops & LOOP_METEOR_SHOWER) != 0 && (tick % 22 == 0);
     let need_spawn_retry = pending_spawn && (tick % 5 == 0);
@@ -2983,9 +2984,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
 
     // Ownership teardown must still run after the last requested loop is off.
-    if (need_protection || batch_len != 0)
-        && (protection_requested(loops) || PROTECTION_TRACKED.load(Ordering::Acquire))
-    {
+    if need_protection || PROTECTION_DIRTY.load(Ordering::Acquire) {
         step_owned_protection(base, &rvas, loops, native_epoch);
     }
     // 6. Periodic (~0.25s) protection, weapon & maintenance loops.
@@ -3181,6 +3180,7 @@ static PROTECTION_STATE: Mutex<ProtectionState> = Mutex::new(ProtectionState {
     player: None, vehicle: None, ragdoll: None, error: None,
 });
 static PROTECTION_TRACKED: AtomicBool = AtomicBool::new(false);
+static PROTECTION_DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn protection_requested(loops: u64) -> bool {
     loops & (PROTECTION_LOOP_MASK | LOOP_SEATBELT) != 0
@@ -3189,11 +3189,16 @@ fn protection_requested(loops: u64) -> bool {
 
 pub fn protection_teardown_pending() -> bool {
     is_installed() && (protection_requested(LOOP_MASK.load(Ordering::Acquire))
-        || PROTECTION_TRACKED.load(Ordering::Acquire))
+        || PROTECTION_TRACKED.load(Ordering::Acquire)
+        || PROTECTION_DIRTY.load(Ordering::Acquire)
+        || PROTECTION_STATE.try_lock().is_err())
 }
 
 pub fn protection_status() -> String {
     let Ok(s) = PROTECTION_STATE.try_lock() else { return "Busy".into(); };
+    if !protection_requested(LOOP_MASK.load(Ordering::Acquire)) && !PROTECTION_TRACKED.load(Ordering::Acquire) {
+        return "Idle".into();
+    }
     if let Some(reason) = s.error { return reason.into(); }
     let p = s.player.map_or(0, |v| v.owned);
     let v = s.vehicle.map_or(0, |v| v.owned);
@@ -3203,6 +3208,7 @@ pub fn protection_status() -> String {
 fn set_requested_loop(bit: u64, on: bool) {
     if on { LOOP_MASK.fetch_or(bit, Ordering::AcqRel); }
     else { LOOP_MASK.fetch_and(!bit, Ordering::AcqRel); }
+    PROTECTION_DIRTY.store(true, Ordering::Release);
 }
 
 
@@ -3401,6 +3407,13 @@ fn update_ragdoll_override(base: u64, rvas: &RvaTable, slot: &mut Option<Ragdoll
 fn step_owned_protection(base: u64, rvas: &RvaTable, loops: u64, epoch: u64) {
     if epoch != crate::native_fitness::configuration_epoch() || !is_installed() { return; }
     let Ok(mut state) = PROTECTION_STATE.try_lock() else { return; };
+    PROTECTION_DIRTY.store(false, Ordering::Release);
+    if !protection_requested(loops) && !PROTECTION_TRACKED.load(Ordering::Acquire) {
+        state.error = None;
+        return;
+    }
+    // Publish ownership-in-progress before the first potentially mutating call.
+    PROTECTION_TRACKED.store(true, Ordering::Release);
     let player = spawn_owner(base, rvas).map(|id| TrackedActor { base, epoch, identity: id });
     let vehicle = if loops & LOOP_VEH_GOD != 0 {
         active_or_last_vehicle(base, rvas)
@@ -3415,7 +3428,7 @@ fn step_owned_protection(base: u64, rvas: &RvaTable, loops: u64, epoch: u64) {
     let p = update_proof_override(base, rvas, &mut state.player, player, player_mask, &DIAG_PED_PROOF_COMP);
     let v = update_proof_override(base, rvas, &mut state.vehicle, vehicle, vehicle_mask, &DIAG_VEH_PROOF_COMP);
     let r = update_ragdoll_override(base, rvas, &mut state.ragdoll, if want_ragdoll { player } else { None });
-    let error = p.err().or(v.err()).or(r.err());
+    let error = p.as_ref().err().copied().or(v.as_ref().err().copied()).or(r.as_ref().err().copied());
     if error != state.error {
         if let Some(reason) = error { report_trainer_notice("Protection", reason, false); }
         state.error = error;
@@ -4891,7 +4904,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 } else {
                     PLAYER_INDIVIDUAL_PROOFS.fetch_and(!(1u32 << flag), Ordering::Relaxed);
                 }
-
+                PROTECTION_DIRTY.store(true, Ordering::Release);
             }
         }
         MainThreadCmd::ForcePlayerSkyfall => apply_player_skyfall(base, rvas),
