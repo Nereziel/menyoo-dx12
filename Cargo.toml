@@ -22,7 +22,6 @@ name = "menyoo-preview"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1.0"
 tracing = "0.1"
 zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 

@@ -2001,7 +2001,7 @@ pub fn direct_set_clock_paused(
         return Err("clock_pause_flag RVA missing in rvas.json");
     }
     let addr = (base + rvas.clock_pause_flag) as usize;
-    let cur = safe_read::<u8>(addr).unwrap_or(0);
+    let cur = safe_read::<u8>(addr).ok_or("Clock pause flag unreadable")?;
     let next = if paused { cur | 1 } else { cur & !1 };
     if safe_write::<u8>(addr, next) {
         Ok(())

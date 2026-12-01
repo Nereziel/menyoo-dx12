@@ -397,10 +397,48 @@ pub struct SpoonerHudInfo {
     pub pending_spawn: bool,
 }
 
+// Pool membership plus entity ID and vtable guard against most stale/recycled pointers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntityIdentity {
+    ptr: u64,
+    entity_id: u32,
+    vtable: u64,
+    kind: u8,
+}
+
+impl EntityIdentity {
+    fn capture(base: u64, rvas: &RvaTable, ptr: u64) -> Option<Self> {
+        if ptr < 0x10000 || rvas.entity_type == 0 || rvas.ped_entity_id == 0 {
+            return None;
+        }
+        let kind = trainer::safe_read::<u8>((ptr + rvas.entity_type) as usize)?;
+        let pool = match kind {
+            2 => rvas.vehicle_pool,
+            3 => rvas.ped_pool,
+            4 => rvas.object_pool,
+            _ => return None,
+        };
+        if !trainer::is_entity_live_in_pool(base, rvas, pool, ptr) {
+            return None;
+        }
+        Some(Self {
+            ptr,
+            entity_id: trainer::safe_read::<u32>((ptr + rvas.ped_entity_id) as usize)?,
+            vtable: trainer::safe_read::<u64>(ptr as usize)?,
+            kind,
+        })
+    }
+
+    fn is_live(self, base: u64, rvas: &RvaTable) -> bool {
+        Self::capture(base, rvas, self.ptr) == Some(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SpoonerEntity {
     kind: u8, // 0=Prop, 1=Vehicle, 2=Ped
     ptr: u64,
+    identity: Option<EntityIdentity>,
     hash64: u64,
     frozen: bool,
     invincible: bool,
@@ -412,6 +450,12 @@ struct SpoonerEntity {
     alpha: u8,
     scale: f32,
     collision: bool,
+}
+
+impl SpoonerEntity {
+    fn is_live(&self, base: u64, rvas: &RvaTable) -> bool {
+        self.identity.is_some_and(|id| id.is_live(base, rvas))
+    }
 }
 
 #[derive(Default)]
@@ -594,7 +638,42 @@ pub fn nudge_detached_cam(dx: f32, dy: f32, dz: f32) -> bool {
     DETACHED_CAM_Z_BITS.store(nz.to_bits(), Ordering::Relaxed);
     true
 }
+const COMMAND_QUEUE_CAPACITY: usize = 64;
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
+
+#[derive(Clone, Copy)]
+pub struct TrainerNotice {
+    pub feature: &'static str,
+    pub message: &'static str,
+    pub success: bool,
+}
+
+static TRAINER_NOTICES: Mutex<VecDeque<TrainerNotice>> = Mutex::new(VecDeque::new());
+
+fn report_trainer_notice(feature: &'static str, message: &'static str, success: bool) {
+    if success {
+        tracing::info!(feature, message, "Trainer operation");
+    } else {
+        tracing::warn!(feature, message, "Trainer operation refused or failed");
+    }
+    let mut q = TRAINER_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 16 {
+        q.pop_front();
+    }
+    q.push_back(TrainerNotice { feature, message, success });
+}
+
+pub fn take_trainer_notice() -> Option<TrainerNotice> {
+    TRAINER_NOTICES.try_lock().ok()?.pop_front()
+}
+
+fn push_bounded<T>(q: &mut VecDeque<T>, value: T, capacity: usize) -> bool {
+    if q.len() >= capacity {
+        return false;
+    }
+    q.push_back(value);
+    true
+}
 
 // One waypoint operation at a time. Unlike the lossy general-purpose command queue,
 // this mailbox stays pending until the simulation thread verifies the result or fails.
@@ -1260,9 +1339,11 @@ pub fn bodyguard_count() -> usize {
 /// Captures all currently tracked Spooner entities into a saveable `SavedSpoonerScene`.
 pub fn export_spooner_scene(name: &str, rvas: &RvaTable) -> trainer::SavedSpoonerScene {
     let mut entities = Vec::new();
+    let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
     if let Ok(s) = SPOONER_STATE.lock() {
         for e in &s.entities {
-            if let Some((right, forward, up, pos)) = trainer::read_entity_basis_and_pos(e.ptr, rvas)
+            if e.is_live(base, rvas)
+                && let Some((right, forward, up, pos)) = trainer::read_entity_basis_and_pos(e.ptr, rvas)
             {
                 let h = if e.hash64 != 0 {
                     e.hash64
@@ -1318,18 +1399,16 @@ pub fn spooner_hud_snapshot() -> SpoonerHudInfo {
 
 /// Queues a batch of `(weapon_hash32, award_hash32, ammo_award_hash32)` triples to be granted smoothly (4 per main-thread tick).
 pub fn enqueue_give_weapon_list(items: &[(u32, u32, u32)]) -> bool {
-    if !is_installed() || items.is_empty() {
+    let batch: Vec<_> = items.iter().copied().filter(|(h, _, _)| *h != 0).take(160).collect();
+    if batch.is_empty() || !is_installed() {
         return false;
     }
     let mut q = WEAPON_GIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    for &(h, aw, ammo_aw) in items.iter().take(160) {
-        if h != 0 && q.len() < 200 {
-            q.push_back((h, aw, ammo_aw));
-        }
+    if !is_installed() || q.len() + batch.len() > 200 {
+        return false;
     }
-    if !q.is_empty() {
-        HAS_WEAPON_QUEUE.store(true, Ordering::Release);
-    }
+    q.extend(batch);
+    HAS_WEAPON_QUEUE.store(true, Ordering::Release);
     true
 }
 
@@ -1381,15 +1460,18 @@ fn cancel_waypoint_teleport(reason: &'static str) {
     }
 }
 
-/// Pushes a command to execute on the very next main-thread game tick.
-/// Returns `true` if the hook is installed (will execute immediately on next frame).
+/// Returns true only if the command was actually accepted, not if it has executed.
 pub fn enqueue(cmd: MainThreadCmd) -> bool {
     if !is_installed() {
         return false;
     }
     let mut q = CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() < 64 {
-        q.push_back(cmd);
+    if !is_installed() {
+        return false;
+    }
+    if !push_bounded(&mut q, cmd, COMMAND_QUEUE_CAPACITY) {
+        tracing::warn!("Main-thread command queue full; command rejected");
+        return false;
     }
     true
 }
@@ -1890,10 +1972,14 @@ fn install_raw_callsite(
 /// Restores the exact original 4-byte `rel32` displacement cleanly.
 pub fn uninstall() -> Result<(), &'static str> {
     let mut guard = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if WORLD_FROZEN_ACTIVE.load(Ordering::Acquire) {
+        return Err("Turn off Freeze World and resume gameplay before disabling the hook.");
+    }
     let Some(h) = guard.take() else {
         return Ok(());
     };
     HOOK_INSTALLED.store(false, Ordering::Release);
+    CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     cancel_waypoint_teleport("Main-thread hook was disabled.");
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
@@ -2104,12 +2190,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
     let pending_waypoint = HAS_PENDING_WAYPOINT.load(Ordering::Acquire);
 
-    let mut batch: Vec<MainThreadCmd> = Vec::new();
-    if let Ok(mut q) = CMD_QUEUE.try_lock() {
-        while let Some(c) = q.pop_front() {
-            batch.push(c);
-        }
-    }
+    // Do not remove any commands until a usable hook snapshot has been acquired.
+    let commands_pending = CMD_QUEUE.try_lock().map(|q| !q.is_empty()).unwrap_or(true);
 
     const PER_TICK_MASK: u64 = LOOP_EXPLOSIVE_AMMO
         | LOOP_FIRE_AMMO
@@ -2176,7 +2258,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
 
-    let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip;
+    let need_per_tick = (loops & PER_TICK_MASK) != 0 || need_density || need_ex || need_custom_grip
+        || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
     let need_periodic = (loops & PERIODIC_MASK) != 0 && (tick % 15 == 0);
@@ -2191,7 +2274,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_escort = pending_escort && (tick % 4 == 0);
 
     // Ultra-fast idle path (~10 ns) when no commands, no pending spawns, and no active loops.
-    if batch.is_empty()
+    if !commands_pending
         && !need_per_tick
         && !need_two_tick
         && !need_four_tick
@@ -2213,9 +2296,14 @@ extern "system" fn menyoo_main_tick_trampoline() {
         return;
     }
 
-    let (base, rvas) = match HOOK_STATE.try_lock() {
+    let (base, rvas, batch) = match HOOK_STATE.try_lock() {
         Ok(g) => match g.as_ref() {
-            Some(h) => (h.base, h.rvas.clone()),
+            Some(h) => {
+                let batch: Vec<MainThreadCmd> = CMD_QUEUE.try_lock()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
+                (h.base, h.rvas.clone(), batch)
+            },
             None => {
                 MAIN_TICKS.store(tick, Ordering::Release);
                 return;
@@ -2496,7 +2584,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
             apply_weapon_damage_mult(base, &rvas, m);
         }
         if (loops & LOOP_SPOONER_MODE) != 0 {
-            refresh_spooner_hud(rvas.ped_pos_packed);
+            refresh_spooner_hud(base, &rvas);
         }
         if (loops & LOOP_JUMP_AROUND) != 0 && tick % 30 == 0 {
             step_jump_around(base, &rvas);
@@ -2586,11 +2674,13 @@ fn read_current_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
 /// Lazily allocates the entity's DamageProof component when enabling, null-checks it before writing,
 /// and toggles the 6 core `eDamageProofFlags` bits (Bullets=0, Flames=1, Collisions=2, Melee=3,
 /// NotDamagedByAnything=4, IgnoresExplosions=6) at `[comp + 0x10]`.
+const GOD_PROOF_FLAGS: [u32; 6] = [0, 1, 2, 3, DPF_NOT_DAMAGED_BY_ANYTHING, 6];
+static PLAYER_INDIVIDUAL_PROOFS: AtomicU32 = AtomicU32::new(0);
+
 fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u64 {
     if entity < 0x10000 {
         return 0;
     }
-    const GOD_PROOF_FLAGS: [u32; 6] = [0, 1, 2, 3, DPF_NOT_DAMAGED_BY_ANYTHING, 6];
     if rvas.fn_set_damage_proof_comp_flag != 0
         && rvas.fn_get_damage_proof_comp != 0
         && rvas.fn_get_or_create_damage_proof_comp != 0
@@ -2638,6 +2728,14 @@ fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
         return;
     };
     let comp = call_damage_proof(base, rvas, ped, enable);
+    if !enable {
+        let selected = PLAYER_INDIVIDUAL_PROOFS.load(Ordering::Relaxed);
+        for flag in GOD_PROOF_FLAGS {
+            if selected & (1u32 << flag) != 0 {
+                apply_player_single_proof(base, rvas, flag, true);
+            }
+        }
+    }
     if comp > 0x10000 {
         DIAG_PED_PROOF_COMP.store(comp, Ordering::Relaxed);
     }
@@ -3013,24 +3111,27 @@ fn step_waypoint_teleport(base: u64, rvas: &RvaTable) {
 }
 
 fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) {
-    if let Some(veh) = read_current_vehicle(base, rvas) {
-        let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
-        let freecam = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) != 0;
-        if !freecam {
-            if rvas.fn_phys_unfreeze != 0 {
-                let unfreeze: extern "system" fn(u64) =
-                    unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
-                unfreeze(veh);
-            }
-            // Gentle downward settle velocity ensures vehicles drop smoothly onto ground instead of floating!
-            if reset_vel {
-                set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.8]);
-            }
-        } else if reset_vel {
-            set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 0.0]);
+    let Some((ent, in_vehicle)) = waypoint_mover(base, rvas) else {
+        report_trainer_notice("Menyoo Teleport", "Player/current vehicle unavailable.", false);
+        return;
+    };
+    let expected = if in_vehicle { 2 } else { 3 };
+    if rvas.entity_type == 0 || rvas.ped_pos_packed == 0
+        || trainer::safe_read::<u8>((ent + rvas.entity_type) as usize) != Some(expected)
+        || !teleport_entity_native_impl(base, rvas, ent, pos, None, reset_vel, false)
+    {
+        report_trainer_notice("Menyoo Teleport", "Engine warp unavailable; no raw position write attempted.", false);
+        return;
+    }
+    if in_vehicle && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) == 0 {
+        if rvas.fn_phys_unfreeze != 0 {
+            let unfreeze: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            unfreeze(ent);
         }
-    } else if let Some(ped) = read_local_ped(base, rvas) {
-        let _ = teleport_entity_native(base, rvas, ped, pos, None, reset_vel);
+        if reset_vel {
+            set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, -0.8]);
+        }
     }
 }
 
@@ -3218,6 +3319,87 @@ fn step_first_person_and_detached_cam(
 }
 
 static WORLD_FROZEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct PhotoFreezeState {
+    original_clock_paused: Option<bool>,
+    entities: Vec<EntityIdentity>,
+}
+
+static PHOTO_FREEZE_STATE: Mutex<PhotoFreezeState> = Mutex::new(PhotoFreezeState {
+    original_clock_paused: None,
+    entities: Vec::new(),
+});
+
+pub fn photo_freeze_active() -> bool {
+    WORLD_FROZEN_ACTIVE.load(Ordering::Acquire)
+}
+
+fn step_photo_freeze(base: u64, rvas: &RvaTable, want: bool, tick: u64) {
+    if !want && !photo_freeze_active() {
+        return;
+    }
+    let mut state = PHOTO_FREEZE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !want {
+        if rvas.fn_phys_unfreeze == 0 && !state.entities.is_empty() {
+            return; // Cannot safely abandon the recorded entities.
+        }
+        if rvas.fn_phys_unfreeze != 0 {
+            let unfreeze: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            for identity in state.entities.drain(..) {
+                if identity.is_live(base, rvas) {
+                    unfreeze(identity.ptr);
+                }
+            }
+        }
+        if let Some(original) = state.original_clock_paused {
+            if trainer::direct_set_clock_paused(base, rvas, original).is_err() {
+                return;
+            }
+            state.original_clock_paused = None;
+        }
+        WORLD_FROZEN_ACTIVE.store(false, Ordering::Release);
+        report_trainer_notice("Photo Mode", "Recorded nearby entities released; original clock state restored.", true);
+        return;
+    }
+    if rvas.fn_phys_freeze == 0 || rvas.fn_phys_unfreeze == 0 {
+        return;
+    }
+    let entered = !WORLD_FROZEN_ACTIVE.swap(true, Ordering::AcqRel);
+    if entered {
+        state.original_clock_paused = if rvas.clock_pause_flag != 0 {
+            trainer::safe_read::<u8>((base + rvas.clock_pause_flag) as usize).map(|v| v & 1 != 0)
+        } else { None };
+    }
+    if !entered && tick % 20 != 0 {
+        return;
+    }
+    if state.original_clock_paused.is_some() {
+        let _ = trainer::direct_set_clock_paused(base, rvas, true);
+    }
+    state.entities.retain(|id| id.is_live(base, rvas));
+    let Some(ped) = read_local_ped(base, rvas) else { return };
+    let Some((_, _, _, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else { return };
+    let mut exclude = vec![ped];
+    if let Some(veh) = read_current_vehicle(base, rvas) { exclude.push(veh); }
+    if let Ok(bgs) = BODYGUARDS.try_lock() { exclude.extend(bgs.iter().copied()); }
+    if let Ok(s) = SPOONER_STATE.try_lock() { exclude.extend(s.entities.iter().map(|e| e.ptr)); }
+    let freeze: extern "system" fn(u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+    for pool in [rvas.vehicle_pool, rvas.ped_pool] {
+        for (_, ptr) in trainer::find_nearby_entities_in_pool(base, rvas, pool, pos, 95.0, &exclude, 24) {
+            if state.entities.len() >= 512 { break; }
+            if let Some(id) = EntityIdentity::capture(base, rvas, ptr)
+                && !state.entities.contains(&id)
+            {
+                freeze(ptr);
+                state.entities.push(id);
+            }
+        }
+    }
+}
+
 static HULK_SLAM_PREV_KEY: AtomicBool = AtomicBool::new(false);
 
 fn step_extra_powers_and_photo_freeze(
@@ -3227,21 +3409,7 @@ fn step_extra_powers_and_photo_freeze(
     tick: u64,
     menu_open: bool,
 ) {
-    // 1. Freeze World (Mannequin Photo Mode): freezes nearby NPC peds/vehicles + pauses world clock,
-    //    then cleanly unfreezes everything & resumes clock the instant it turns OFF!
-    let want_freeze = (loops_ex & LOOP_EX_FREEZE_WORLD) != 0;
-    if want_freeze {
-        let entered = !WORLD_FROZEN_ACTIVE.swap(true, Ordering::Relaxed);
-        if entered || tick % 20 == 0 {
-            apply_freeze_nearby_vehicles(base, rvas, 95.0, true);
-            apply_freeze_nearby_peds(base, rvas, 95.0, true);
-            let _ = trainer::direct_set_clock_paused(base, rvas, true);
-        }
-    } else if WORLD_FROZEN_ACTIVE.swap(false, Ordering::Relaxed) {
-        apply_freeze_nearby_vehicles(base, rvas, 140.0, false);
-        apply_freeze_nearby_peds(base, rvas, 140.0, false);
-        let _ = trainer::direct_set_clock_paused(base, rvas, false);
-    }
+    step_photo_freeze(base, rvas, (loops_ex & LOOP_EX_FREEZE_WORLD) != 0, tick);
 
     // 2. Mayhem / Aggressive Traffic Loop: floors nearby NPC vehicles forward at high speed!
     if (loops_ex & LOOP_EX_MAYHEM_TRAFFIC) != 0 && tick % 2 == 0 {
@@ -3509,7 +3677,7 @@ fn try_complete_veh_drop(
     base: u64,
     rvas: &RvaTable,
     prev_handle: u32,
-    keep_prev: bool,
+    _keep_prev: bool,
     warp_inside: bool,
 ) -> bool {
     if rvas.cheat_vehicle_handle == 0 {
@@ -3517,25 +3685,32 @@ fn try_complete_veh_drop(
     }
     let handle_addr = (base + rvas.cheat_vehicle_handle) as usize;
     let after_handle = trainer::safe_read::<u32>(handle_addr).unwrap_or(0x1_FFFF);
-    let spawned =
-        (after_handle & 0x1_FFFF) != 0x1_FFFF && (keep_prev || after_handle != prev_handle);
+    let spawned = valid_new_vehicle_handle(prev_handle, after_handle);
     if !spawned {
         return false;
     }
-    if rvas.fn_get_entity_from_handle != 0 {
-        let get_ent: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
-        let veh = get_ent(after_handle);
-        if veh > 0x10000 {
-            DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
-            drop_vehicle_in_front_of_player(base, rvas, veh);
-            if warp_inside {
-                let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
-            }
-        }
+    if rvas.fn_get_entity_from_handle == 0 {
+        return false;
     }
+    let get_ent: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_entity_from_handle) as usize) };
+    let veh = get_ent(after_handle);
+    if !EntityIdentity::capture(base, rvas, veh).is_some_and(|id| id.kind == 2) {
+        return false;
+    }
+    DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
+    drop_vehicle_in_front_of_player(base, rvas, veh);
     SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+    if warp_inside && !warp_local_ped_into_vehicle(base, rvas, veh, 0) {
+        report_trainer_notice("Vehicle Spawner", "Vehicle spawned, but driver-seat warp could not be issued.", false);
+    } else {
+        report_trainer_notice("Vehicle Spawner", "New live vehicle verified.", true);
+    }
     true
+}
+
+fn valid_new_vehicle_handle(previous: u32, current: u32) -> bool {
+    current != 0 && (current & 0x1_FFFF) != 0x1_FFFF && current != previous
 }
 
 fn finish_vehicle_spawn_now(
@@ -3546,17 +3721,20 @@ fn finish_vehicle_spawn_now(
     keep_prev: bool,
     warp_inside: bool,
 ) -> bool {
-    if keep_prev {
-        let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+    let Some(prev_handle) = trainer::safe_read::<u32>((base + rvas.cheat_vehicle_handle) as usize)
+        .or(Some(prev_handle).filter(|_| rvas.cheat_vehicle_handle != 0))
+    else {
+        report_trainer_notice("Vehicle Spawner", "Vehicle handle unreadable.", false);
+        return false;
+    };
+    if keep_prev && trainer::detach_last_spawned_vehicle(base, rvas).is_err() {
+        report_trainer_notice("Vehicle Spawner", "Cannot detach previous vehicle handle.", false);
+        return false;
     }
     DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
     let f: extern "system" fn(u64) =
         unsafe { std::mem::transmute((base + rvas.fn_spawn_cheat_vehicle) as usize) };
     f(hash64);
-    if rvas.cheat_vehicle_handle == 0 {
-        SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
     if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside) {
         return true;
     }
@@ -3598,6 +3776,7 @@ fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
         }
     } else {
         HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+        report_trainer_notice("Vehicle Spawner", "Timed out waiting for a new live vehicle handle.", false);
     }
 }
 
@@ -3608,19 +3787,15 @@ fn start_vehicle_spawn(
     keep_prev: bool,
     warp_inside: bool,
 ) {
-    if rvas.fn_spawn_cheat_vehicle == 0 || hash64 == 0 {
+    if rvas.fn_spawn_cheat_vehicle == 0 || hash64 == 0 || rvas.cheat_vehicle_handle == 0
+        || rvas.fn_get_entity_from_handle == 0 || rvas.vehicle_pool == 0
+    {
+        report_trainer_notice("Vehicle Spawner", "Missing spawn/handle/pool RVA or invalid model.", false);
         return;
     }
-    // Release any prior pending streaming request token before starting a new one!
-    if let Ok(mut p) = PENDING_SPAWN.try_lock()
-        && let Some(mut old) = p.take()
-    {
-        release_str_request(base, rvas, &mut old.token);
-        HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
-    }
-    if let Ok(mut d) = PENDING_VEH_DROP.try_lock() {
-        *d = None;
-        HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
+    if HAS_PENDING_SPAWN.load(Ordering::Acquire) || HAS_PENDING_VEH_DROP.load(Ordering::Acquire) {
+        report_trainer_notice("Vehicle Spawner", "A vehicle spawn is still pending; retry after it finishes.", false);
+        return;
     }
 
     let handle_addr = if rvas.cheat_vehicle_handle != 0 {
@@ -3718,6 +3893,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
         } else {
             release_str_request(base, rvas, &mut job.token);
             HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
+            report_trainer_notice("Vehicle Spawner", "Model streaming timed out.", false);
         }
     }
 }
@@ -3877,7 +4053,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         } => {
             start_prop_spawn(base, rvas, hash64, dynamic, invincible);
         }
-        MainThreadCmd::SpoonerSelectDelta(delta) => spooner_select_delta(rvas, delta),
+        MainThreadCmd::SpoonerSelectDelta(delta) => spooner_select_delta(base, rvas, delta),
         MainThreadCmd::SpoonerGrabNearest => spooner_grab_nearest(base, rvas),
         MainThreadCmd::SpoonerNudge {
             dx,
@@ -3928,7 +4104,15 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_vehicle_doors(base, rvas, mode, door_idx);
         }
         MainThreadCmd::SetPlayerDamageProofFlag { flag, enable } => {
-            apply_player_single_proof(base, rvas, flag, enable);
+            if flag < 32 {
+                if enable {
+                    PLAYER_INDIVIDUAL_PROOFS.fetch_or(1u32 << flag, Ordering::Relaxed);
+                } else {
+                    PLAYER_INDIVIDUAL_PROOFS.fetch_and(!(1u32 << flag), Ordering::Relaxed);
+                }
+                let master_on = LOOP_MASK.load(Ordering::Acquire) & LOOP_PLAYER_GOD != 0;
+                apply_player_single_proof(base, rvas, flag, enable || (master_on && GOD_PROOF_FLAGS.contains(&flag)));
+            }
         }
         MainThreadCmd::ForcePlayerSkyfall => apply_player_skyfall(base, rvas),
         MainThreadCmd::RandomizePlayerWardrobe => apply_randomize_player_wardrobe(base, rvas),
@@ -4006,7 +4190,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::MakeNearbyPedsSurrender { radius } => {
             apply_make_nearby_peds_surrender(base, rvas, radius);
         }
-        MainThreadCmd::SpoonerSelectIndex(idx) => spooner_select_index(rvas, idx),
+        MainThreadCmd::SpoonerSelectIndex(idx) => spooner_select_index(base, rvas, idx),
         MainThreadCmd::SpoonerTeleportToSelected => spooner_teleport_to_selected(base, rvas),
         MainThreadCmd::SpoonerBringSelected => spooner_bring_selected(base, rvas),
         MainThreadCmd::SpoonerTaskSelectedPed {
@@ -4023,7 +4207,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             dyaw_deg,
         } => spooner_rotate_3d(base, rvas, dpitch_deg, droll_deg, dyaw_deg),
         MainThreadCmd::SpoonerCloneSelected => spooner_clone_selected(base, rvas),
-        MainThreadCmd::SpoonerToggleAttachPlayer => spooner_toggle_attach_player(rvas),
+        MainThreadCmd::SpoonerToggleAttachPlayer => spooner_toggle_attach_player(base, rvas),
         MainThreadCmd::SpoonerTrackLastVehicle => spooner_track_last_vehicle(base, rvas),
         MainThreadCmd::SpoonerSpawnPlacedProp {
             hash64,
@@ -4181,7 +4365,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_weapon_never_degrade(base, rvas, on);
         }
         MainThreadCmd::SpoonerSetAttachTarget(target) => {
-            spooner_set_attach_target(rvas, target);
+            spooner_set_attach_target(base, rvas, target);
         }
         MainThreadCmd::SpoonerAdjustAttachRot {
             dpitch_deg,
@@ -4299,7 +4483,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             spooner_set_selected_alpha(base, rvas, alpha);
         }
         MainThreadCmd::SpoonerSetSelectedScale(scale) => {
-            spooner_set_selected_scale(rvas, scale);
+            spooner_set_selected_scale(base, rvas, scale);
         }
         MainThreadCmd::SpoonerToggleSelectedCollision => {
             spooner_toggle_selected_collision(base, rvas);
@@ -5648,6 +5832,7 @@ fn try_attach_spawned_prop(
         s.entities.push(SpoonerEntity {
             kind: 0,
             ptr: obj_ptr,
+            identity: EntityIdentity::capture(base, rvas, obj_ptr),
             hash64,
             frozen,
             invincible,
@@ -5662,7 +5847,7 @@ fn try_attach_spawned_prop(
         });
         s.selected = s.entities.len() - 1;
         s.hud.pending_spawn = false;
-        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        sync_spooner_hud_locked(&mut s, base, rvas);
     }
     true
 }
@@ -5701,12 +5886,13 @@ fn step_pending_prop_locate(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn sync_spooner_hud_locked(s: &mut SpoonerState, pos_off: u64) {
-    s.entities
-        .retain(|e| e.ptr > 0x10000 && trainer::safe_read::<u64>(e.ptr as usize).is_some_and(|v| v > 0x10000));
-    if s.entities.is_empty() {
-        s.selected = 0;
-        s.hud.total_count = 0;
+fn sync_spooner_hud_locked(s: &mut SpoonerState, base: u64, rvas: &RvaTable) {
+    let selected = s.entities.get(s.selected).and_then(|e| e.identity);
+    s.entities.retain(|e| e.is_live(base, rvas));
+    s.selected = selected.and_then(|id| s.entities.iter().position(|e| e.identity == Some(id)))
+        .unwrap_or(s.entities.len());
+    if s.selected >= s.entities.len() {
+        s.hud.total_count = s.entities.len();
         s.hud.selected_idx = 0;
         s.hud.selected_ptr = 0;
         s.hud.selected_hash64 = 0;
@@ -5716,11 +5902,8 @@ fn sync_spooner_hud_locked(s: &mut SpoonerState, pos_off: u64) {
         s.hud.attached = false;
         return;
     }
-    if s.selected >= s.entities.len() {
-        s.selected = s.entities.len() - 1;
-    }
     let ent = s.entities[s.selected];
-    let pos = trainer::safe_read::<[u32; 4]>((ent.ptr + pos_off) as usize)
+    let pos = trainer::safe_read::<[u32; 4]>((ent.ptr + rvas.ped_pos_packed) as usize)
         .map(trainer::unpack_sector_pos)
         .unwrap_or([0.0; 3]);
     s.hud.total_count = s.entities.len();
@@ -5733,19 +5916,20 @@ fn sync_spooner_hud_locked(s: &mut SpoonerState, pos_off: u64) {
     s.hud.attached = ent.attached;
 }
 
-fn refresh_spooner_hud(pos_off: u64) {
+fn refresh_spooner_hud(base: u64, rvas: &RvaTable) {
     if let Ok(mut s) = SPOONER_STATE.try_lock() {
-        sync_spooner_hud_locked(&mut s, pos_off);
+        sync_spooner_hud_locked(&mut s, base, rvas);
     }
 }
 
-fn spooner_select_delta(rvas: &RvaTable, delta: i32) {
+fn spooner_select_delta(base: u64, rvas: &RvaTable, delta: i32) {
     if let Ok(mut s) = SPOONER_STATE.try_lock() {
-        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        sync_spooner_hud_locked(&mut s, base, rvas);
         if !s.entities.is_empty() {
             let n = s.entities.len() as i32;
-            s.selected = ((s.selected as i32 + delta).rem_euclid(n)) as usize;
-            sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+            let previous = if s.selected < s.entities.len() { s.selected as i32 } else { -1 };
+            s.selected = ((previous + delta).rem_euclid(n)) as usize;
+            sync_spooner_hud_locked(&mut s, base, rvas);
         }
     }
 }
@@ -5773,6 +5957,7 @@ fn spooner_grab_nearest(base: u64, rvas: &RvaTable) {
             s.entities.push(SpoonerEntity {
                 kind: 0,
                 ptr: obj_ptr,
+                identity: EntityIdentity::capture(base, rvas, obj_ptr),
                 hash64: 0,
                 frozen: false,
                 invincible: false,
@@ -5787,7 +5972,7 @@ fn spooner_grab_nearest(base: u64, rvas: &RvaTable) {
             });
             s.selected = s.entities.len() - 1;
         }
-        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        sync_spooner_hud_locked(&mut s, base, rvas);
     }
 }
 
@@ -5802,7 +5987,7 @@ fn spooner_nudge_selected(
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
         return;
     };
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
     let Some(&ent) = s.entities.get(s.selected) else {
         return;
     };
@@ -5821,14 +6006,14 @@ fn spooner_nudge_selected(
         };
         let _ = teleport_entity_native(base, rvas, ent.ptr, pos, basis, true);
     }
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
 }
 
 fn spooner_toggle_freeze(base: u64, rvas: &RvaTable) {
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
         return;
     };
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
     let sel = s.selected;
     let Some(ent) = s.entities.get_mut(sel) else {
         return;
@@ -5843,21 +6028,21 @@ fn spooner_toggle_freeze(base: u64, rvas: &RvaTable) {
         let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
         f(ent.ptr);
     }
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
 }
 
 fn spooner_toggle_god(base: u64, rvas: &RvaTable) {
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
         return;
     };
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
     let sel = s.selected;
     let Some(ent) = s.entities.get_mut(sel) else {
         return;
     };
     ent.invincible = !ent.invincible;
     call_damage_proof(base, rvas, ent.ptr, ent.invincible);
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
 }
 
 fn spooner_delete_selected(base: u64, rvas: &RvaTable) {
@@ -5867,16 +6052,18 @@ fn spooner_delete_selected(base: u64, rvas: &RvaTable) {
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
         return;
     };
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
-    if s.entities.is_empty() {
+    sync_spooner_hud_locked(&mut s, base, rvas);
+    if s.selected >= s.entities.len() {
         return;
     }
     let sel = s.selected;
     let ent = s.entities.remove(sel);
+    // Deletion must not select an unrelated entity automatically.
+    s.selected = s.entities.len();
     let destroy: extern "system" fn(u64, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
     destroy(ent.ptr, 0);
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
 }
 
 fn spooner_clear_all(base: u64, rvas: &RvaTable) {
@@ -5889,11 +6076,11 @@ fn spooner_clear_all(base: u64, rvas: &RvaTable) {
     let destroy: extern "system" fn(u64, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
     for ent in s.entities.drain(..) {
-        if ent.ptr > 0x10000 && trainer::safe_read::<u64>(ent.ptr as usize).is_some_and(|v| v > 0x10000) {
+        if ent.is_live(base, rvas) {
             destroy(ent.ptr, 0);
         }
     }
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
 }
 
 /// Live Spooner placement keys when Spooner Mode is ON and menu is closed:
@@ -7157,6 +7344,10 @@ fn apply_player_single_proof(base: u64, rvas: &RvaTable, flag: u32, enable: bool
                 unsafe { std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize) };
             set_flag(comp, flag, u8::from(enable));
         }
+    } else if rvas.fn_set_entity_damage_proof != 0 {
+        let set_flag: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_damage_proof) as usize) };
+        set_flag(ped, flag, u8::from(enable));
     }
 }
 
@@ -7273,6 +7464,7 @@ fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
 /// directly into the player's live `[inv + 0x10]` SwissTable currency entry, with transaction fallback.
 fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: bool) {
     if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
+        report_trainer_notice("Cash & Bank", "Invalid amount or missing currency hash.", false);
         return;
     }
     let add_amount = amount_dollars.clamp(1, 100_000_000);
@@ -7288,6 +7480,7 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
         invs.push(a);
     }
     if invs.is_empty() {
+        report_trainer_notice("Cash & Bank", "Player inventory unavailable.", false);
         return;
     }
 
@@ -7332,148 +7525,66 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
                     && reader.read::<u32>((meta + 8) as usize) == Some(rvas.currency_cash_hash)
                 {
                     let slot_h = reader.read::<u32>((item_ptr + 0x40) as usize).unwrap_or(0);
-                    let val = reader.read::<i64>((item_ptr + 0x18) as usize).unwrap_or(0);
+                    let Some(val) = reader.read::<i64>((item_ptr + 0x18) as usize) else { continue };
                     if !cash_items.iter().any(|&(p, _, _)| p == item_ptr) {
                         cash_items.push((item_ptr, slot_h, val));
                     }
                 }
             }
         }
-        // Stop early once primary inventory already yielded both pocket & bank entries!
-        if cash_items.len() >= 2 {
-            break;
-        }
     }
 
-    const CASH_HOLDING_SLOT: u32 = 0x0606_76cb;
-    const CASH_SAFE_SLOT: u32 = 0xa176_8710;
-    // Query current bank & pocket/wallet balances so we always disambiguate bank vs pocket/wallet
-    // entries even when leaf items use `default_slot_hash` or container-internal slot hashes!
-    let (cur_bank_bal, cur_pocket_bal) = if rvas.fn_inv_get_currency_balance != 0 {
-        let get_bal: extern "system" fn(u64, u32, u32) -> i64 =
-            unsafe { std::mem::transmute((base + rvas.fn_inv_get_currency_balance) as usize) };
-        let b = if rvas.cash_bank_slot != 0 {
-            inv_primary
-                .map(|p| {
-                    get_bal(p, rvas.currency_cash_hash, rvas.cash_bank_slot)
-                        .saturating_add(get_bal(p, rvas.currency_cash_hash, CASH_SAFE_SLOT))
-                })
-                .unwrap_or(-1)
-        } else {
-            -1
-        };
-        let p_bal = inv_primary
-            .map(|p| {
-                let pocket = if rvas.cash_pocket_slot != 0 {
-                    get_bal(p, rvas.currency_cash_hash, rvas.cash_pocket_slot)
-                } else {
-                    0
-                };
-                let wallet = if rvas.cash_wallet_slot != 0 {
-                    get_bal(p, rvas.currency_cash_hash, rvas.cash_wallet_slot)
-                } else {
-                    0
-                };
-                let holding = get_bal(p, rvas.currency_cash_hash, CASH_HOLDING_SLOT);
-                if pocket > 0 {
-                    pocket
-                } else if wallet > 0 {
-                    wallet
-                } else {
-                    holding
-                }
-            })
-            .unwrap_or(-1);
-        (b, p_bal)
+    let primary = if bank { rvas.cash_bank_slot } else { rvas.cash_pocket_slot };
+    let aliases = if bank { [0xA176_8710, 0] } else { [rvas.cash_wallet_slot, 0x0606_76CB] };
+    let forbidden = if bank {
+        [rvas.cash_pocket_slot, rvas.cash_wallet_slot, 0x0606_76CB]
     } else {
-        (-1, -1)
+        [rvas.cash_bank_slot, 0xA176_8710, 0]
     };
-    let is_bank_slot = |sh: u32| sh == rvas.cash_bank_slot || sh == CASH_SAFE_SLOT;
-    let is_pocket_slot = |sh: u32| {
-        sh == rvas.cash_pocket_slot || sh == rvas.cash_wallet_slot || sh == CASH_HOLDING_SLOT
+    let Some((item_ptr, slot_h, cur_val)) = choose_cash_item(&cash_items, primary, &aliases, &forbidden) else {
+        DIAG_LAST_CASH_TX.store(0, Ordering::Relaxed);
+        report_trainer_notice("Cash & Bank", "Requested account missing or ambiguous; no money written.", false);
+        refresh_cash_balances(base, rvas);
+        return;
     };
-    let balances_distinct = cur_bank_bal >= 0 && cur_pocket_bal >= 0 && cur_bank_bal != cur_pocket_bal;
-    let chosen = if bank {
-        cash_items
-            .iter()
-            .find(|&&(_, sh, _)| is_bank_slot(sh))
-            .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    cur_bank_bal >= 0
-                        && val == cur_bank_bal
-                        && (balances_distinct || !is_pocket_slot(sh))
-                })
-            })
-            .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    !is_pocket_slot(sh) && !(cur_pocket_bal > 0 && val == cur_pocket_bal)
-                })
-            })
-            .or_else(|| cash_items.iter().find(|&&(_, sh, _)| !is_pocket_slot(sh)))
-            .or_else(|| cash_items.first())
+    let Some(next_val) = cur_val.checked_add(add_amount) else {
+        report_trainer_notice("Cash & Bank", "Balance overflow; no money written.", false);
+        return;
+    };
+    let addr = (item_ptr + 0x18) as usize;
+    if trainer::safe_read::<i64>(addr) == Some(cur_val)
+        && trainer::safe_write::<i64>(addr, next_val)
+        && trainer::safe_read::<i64>(addr) == Some(next_val)
+    {
+        DIAG_LAST_CASH_TX.store(slot_h, Ordering::Relaxed);
+        report_trainer_notice("Cash & Bank", "Requested account balance write verified.", true);
     } else {
-        cash_items
-            .iter()
-            .find(|&&(_, sh, _)| sh == rvas.cash_pocket_slot)
-            .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    (sh == rvas.cash_wallet_slot || sh == CASH_HOLDING_SLOT)
-                        && !(balances_distinct && val == cur_bank_bal)
-                })
-            })
-            .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    !is_bank_slot(sh)
-                        && cur_pocket_bal >= 0
-                        && val == cur_pocket_bal
-                        && (balances_distinct || !is_bank_slot(sh))
-                })
-            })
-            .or_else(|| {
-                cash_items.iter().find(|&&(_, sh, val)| {
-                    !is_bank_slot(sh) && !(cur_bank_bal > 0 && val == cur_bank_bal)
-                })
-            })
-            .or_else(|| cash_items.first())
-    };
-
-    if let Some(&(item_ptr, slot_h, cur_val)) = chosen {
-        let next_val = cur_val.saturating_add(add_amount);
-        tracing::info!(
-            bank,
-            items = cash_items.len(),
-            cur_bank_bal,
-            cur_pocket_bal,
-            chosen_slot = format_args!("{slot_h:#x}"),
-            cur_val,
-            next_val,
-            "Menyoo story cash update"
-        );
-        if trainer::safe_write::<i64>((item_ptr + 0x18) as usize, next_val) {
-            DIAG_LAST_CASH_TX.store(slot_h.max(1), Ordering::Relaxed);
-            refresh_cash_balances(base, rvas);
-            return;
-        }
-    }
-
-    // 2. Fallback if no existing currency item is in SwissTable yet.
-    if rvas.fn_inv_add_item_direct_slot != 0 {
-        let inv = invs[0];
-        let reason = if rvas.give_loadout_reason != 0 {
-            rvas.give_loadout_reason
-        } else {
-            rvas.add_item_reason
-        };
-        let mut tx_out: u32 = 0;
-        let zero_flags = [0u8; 16];
-        let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
-        add_direct(inv, &mut tx_out, rvas.currency_cash_hash, add_amount, reason, zero_flags.as_ptr());
-        if tx_out != 0 {
-            DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
-        }
+        DIAG_LAST_CASH_TX.store(0, Ordering::Relaxed);
+        report_trainer_notice("Cash & Bank", "Balance changed or write/readback failed.", false);
     }
     refresh_cash_balances(base, rvas);
+}
+
+// Prefer a uniquely configured slot. Aliases may be used only when unambiguous,
+// never if they also identify the other account. Zero is not a valid slot hash.
+fn choose_cash_item(
+    items: &[(u64, u32, i64)],
+    primary: u32,
+    aliases: &[u32],
+    forbidden: &[u32],
+) -> Option<(u64, u32, i64)> {
+    let eligible = |slot: u32| slot != 0 && !forbidden.contains(&slot);
+    let unique = |slots: &[u32]| {
+        let mut matches = items.iter().copied().filter(|&(_, slot, value)| {
+            eligible(slot) && slots.contains(&slot) && value >= 0
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    };
+    if eligible(primary) && items.iter().any(|&(_, slot, _)| slot == primary) {
+        return unique(&[primary]);
+    }
+    unique(aliases)
 }
 
 /// Writes live Underglow Neon RGB to `[veh_shader_effect + veh_shader_neon_rgb]` (`+0x124`) & commits.
@@ -7594,6 +7705,7 @@ fn spooner_grab_aimed(base: u64, rvas: &RvaTable) {
             s.entities.push(SpoonerEntity {
                 kind,
                 ptr: ent_ptr,
+                identity: EntityIdentity::capture(base, rvas, ent_ptr),
                 hash64,
                 frozen: false,
                 invincible: false,
@@ -7608,7 +7720,7 @@ fn spooner_grab_aimed(base: u64, rvas: &RvaTable) {
             });
             s.selected = s.entities.len() - 1;
         }
-        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        sync_spooner_hud_locked(&mut s, base, rvas);
     }
 }
 
@@ -8279,6 +8391,7 @@ fn finish_ped_spawn_now(
             s.entities.push(SpoonerEntity {
                 kind: 2,
                 ptr: new_ped,
+                identity: EntityIdentity::capture(base, rvas, new_ped),
                 hash64,
                 frozen: false,
                 invincible,
@@ -8292,7 +8405,7 @@ fn finish_ped_spawn_now(
                 collision: true,
             });
             s.selected = s.entities.len() - 1;
-            sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+            sync_spooner_hud_locked(&mut s, base, rvas);
         }
     }
 }
@@ -8654,7 +8767,7 @@ fn spooner_rotate_3d(
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
         return;
     };
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
     let Some(&ent) = s.entities.get(s.selected) else {
         return;
     };
@@ -8712,7 +8825,7 @@ fn spooner_rotate_3d(
         }
     }
     set_entity_velocity_native(base, rvas, ent.ptr, [0.0, 0.0, 0.0]);
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
 }
 
 fn spooner_clone_selected(base: u64, rvas: &RvaTable) {
@@ -8720,7 +8833,7 @@ fn spooner_clone_selected(base: u64, rvas: &RvaTable) {
         let Ok(mut s) = SPOONER_STATE.try_lock() else {
             return;
         };
-        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        sync_spooner_hud_locked(&mut s, base, rvas);
         s.entities.get(s.selected).copied()
     };
     let Some(ent) = info else {
@@ -8754,11 +8867,11 @@ fn spooner_clone_selected(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn spooner_toggle_attach_player(rvas: &RvaTable) {
+fn spooner_toggle_attach_player(base: u64, rvas: &RvaTable) {
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
         return;
     };
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
     let sel = s.selected;
     if let Some(ent) = s.entities.get_mut(sel) {
         ent.attached = !ent.attached;
@@ -8771,7 +8884,7 @@ fn spooner_toggle_attach_player(rvas: &RvaTable) {
         };
         LOOP_MASK.store(next, Ordering::Release);
     }
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
 }
 
 fn bone_preset_offset(bone: u8) -> [f32; 3] {
@@ -8795,12 +8908,12 @@ fn step_spooner_attached(base: u64, rvas: &RvaTable) {
             s.entities
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.attached && e.attach_target != 0)
+                .filter(|(_, e)| e.attached && e.attach_target != 0 && e.is_live(base, rvas))
                 .map(|(idx, e)| {
                     let prev = if idx > 0 {
-                        s.entities.get(idx - 1).map(|p| p.ptr).unwrap_or(0)
+                        s.entities.get(idx - 1).filter(|p| p.is_live(base, rvas)).map(|p| p.ptr).unwrap_or(0)
                     } else {
-                        s.entities.iter().find(|p| !p.attached).map(|p| p.ptr).unwrap_or(0)
+                        s.entities.iter().find(|p| !p.attached && p.is_live(base, rvas)).map(|p| p.ptr).unwrap_or(0)
                     };
                     (
                         e.ptr,
@@ -8887,12 +9000,12 @@ fn step_spooner_attached(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn spooner_select_index(rvas: &RvaTable, idx: usize) {
+fn spooner_select_index(base: u64, rvas: &RvaTable, idx: usize) {
     if let Ok(mut s) = SPOONER_STATE.try_lock() {
-        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        sync_spooner_hud_locked(&mut s, base, rvas);
         if idx < s.entities.len() {
             s.selected = idx;
-            sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+            sync_spooner_hud_locked(&mut s, base, rvas);
         }
     }
 }
@@ -8901,7 +9014,7 @@ fn spooner_teleport_to_selected(base: u64, rvas: &RvaTable) {
     let target_ptr = SPOONER_STATE
         .try_lock()
         .ok()
-        .and_then(|s| s.entities.get(s.selected).map(|e| e.ptr))
+        .and_then(|s| s.entities.get(s.selected).filter(|e| e.is_live(base, rvas)).map(|e| e.ptr))
         .unwrap_or(0);
     if target_ptr < 0x10000 {
         return;
@@ -8918,7 +9031,7 @@ fn spooner_bring_selected(base: u64, rvas: &RvaTable) {
     let target_ptr = SPOONER_STATE
         .try_lock()
         .ok()
-        .and_then(|s| s.entities.get(s.selected).map(|e| e.ptr))
+        .and_then(|s| s.entities.get(s.selected).filter(|e| e.is_live(base, rvas)).map(|e| e.ptr))
         .unwrap_or(0);
     if target_ptr < 0x10000 {
         return;
@@ -8944,7 +9057,7 @@ fn spooner_task_selected_ped(base: u64, rvas: &RvaTable, role: u8, weapon_hash32
     let Some(ent) = info else {
         return;
     };
-    if ent.kind != 2 || ent.ptr < 0x10000 {
+    if ent.kind != 2 || !ent.is_live(base, rvas) {
         return;
     }
     match role {
@@ -9012,6 +9125,7 @@ fn spooner_track_last_vehicle(base: u64, rvas: &RvaTable) {
             s.entities.push(SpoonerEntity {
                 kind: 1,
                 ptr: veh,
+                identity: EntityIdentity::capture(base, rvas, veh),
                 hash64,
                 frozen: false,
                 invincible: false,
@@ -9026,7 +9140,7 @@ fn spooner_track_last_vehicle(base: u64, rvas: &RvaTable) {
             });
             s.selected = s.entities.len() - 1;
         }
-        sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+        sync_spooner_hud_locked(&mut s, base, rvas);
     }
 }
 
@@ -9077,7 +9191,7 @@ fn apply_photobooth_stage(
         2 => SPOONER_STATE
             .try_lock()
             .ok()
-            .and_then(|s| s.entities.get(s.selected).map(|e| e.ptr))
+            .and_then(|s| s.entities.get(s.selected).filter(|e| e.is_live(base, rvas)).map(|e| e.ptr))
             .unwrap_or(0),
         3 => ped,
         _ => 0,
@@ -9127,9 +9241,9 @@ fn spawn_placed_prop(
     spawn_pos: [f32; 3],
     dynamic: bool,
     invincible: bool,
-) {
+) -> bool {
     if hash64 == 0 || rvas.fn_object_params_init == 0 || rvas.fn_create_object_direct == 0 {
-        return;
+        return false;
     }
     let model_id = resolve_model_id_any(base, rvas, hash64);
     let mut params = trainer::ObjectCreationParams::default();
@@ -9168,7 +9282,7 @@ fn spawn_placed_prop(
         trainer::collect_objects_in_pool_by_hash(base, rvas, spawn_pos, 8.5, hash64);
     let req_id = create_direct(&mut params, &z, &z, &z, &z);
     if req_id != -1 {
-        let _ = try_attach_spawned_prop(
+        return try_attach_spawned_prop(
             base,
             rvas,
             hash64,
@@ -9178,6 +9292,7 @@ fn spawn_placed_prop(
             &pre_existing,
         );
     }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -10523,27 +10638,25 @@ fn issue_task_use_nearest_scenario(base: u64, rvas: &RvaTable, ped: u64, radius:
 
 fn apply_autopilot_drive_to_waypoint(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
+        report_trainer_notice("Auto-Pilot AI", "Player unavailable.", false);
         return;
     };
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some((dest, true)) = trainer::read_active_waypoint(base, rvas) else {
+        report_trainer_notice("Auto-Pilot AI", "Set an active map waypoint first.", false);
         return;
     };
-    if read_current_vehicle(base, rvas) != Some(veh) {
-        let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
-    }
+    let Some(veh) = read_current_vehicle(base, rvas)
+        .filter(|&v| trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v))
+    else {
+        report_trainer_notice("Auto-Pilot AI", "Enter a live vehicle first.", false);
+        return;
+    };
     let speed = f32::from_bits(AUTOPILOT_SPEED_BITS.load(Ordering::Relaxed));
     let style = autopilot_driving_flags();
-    let dest = trainer::read_active_waypoint(base, rvas).map(|([x, y, _], _)| {
-        let z = trainer::probe_ground_z_near_xy(base, rvas, x, y, 20.0);
-        [x, y, z]
-    });
-    if let Some(d) = dest {
-        let _ = issue_task_vehicle_drive_to_coord(base, rvas, ped, veh, d, speed, style);
-    } else if let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
-        // No map waypoint set -> drive 250m ahead along current heading!
-        let len = fwd[0].hypot(fwd[1]).max(0.001);
-        let d = [pos[0] + (fwd[0] / len) * 250.0, pos[1] + (fwd[1] / len) * 250.0, pos[2]];
-        let _ = issue_task_vehicle_drive_to_coord(base, rvas, ped, veh, d, speed, style);
+    if issue_task_vehicle_drive_to_coord(base, rvas, ped, veh, dest, speed, style) {
+        report_trainer_notice("Auto-Pilot AI", "Drive-to-waypoint task issued; route completion not verified.", true);
+    } else {
+        report_trainer_notice("Auto-Pilot AI", "Driving task unavailable; check native RVAs and handles.", false);
     }
 }
 
@@ -11115,14 +11228,14 @@ fn step_rainbow_traffic(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn spooner_set_attach_target(rvas: &RvaTable, target: u32) {
+fn spooner_set_attach_target(base: u64, rvas: &RvaTable, target: u32) {
     let mode = target.min(3);
     SPOONER_ATTACH_TARGET.store(mode, Ordering::Relaxed);
     DIAG_SPOONER_ATTACH_MODE.store(mode, Ordering::Relaxed);
     let Ok(mut s) = SPOONER_STATE.try_lock() else {
         return;
     };
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
     let sel = s.selected;
     if let Some(ent) = s.entities.get_mut(sel) {
         ent.attached = mode != 0;
@@ -11139,7 +11252,7 @@ fn spooner_set_attach_target(rvas: &RvaTable, target: u32) {
         };
         LOOP_MASK.store(next, Ordering::Release);
     }
-    sync_spooner_hud_locked(&mut s, rvas.ped_pos_packed);
+    sync_spooner_hud_locked(&mut s, base, rvas);
 }
 
 fn spooner_adjust_attach_rot(dpitch_deg: f32, droll_deg: f32, dyaw_deg: f32) {
@@ -12490,6 +12603,7 @@ fn spooner_set_selected_alpha(base: u64, rvas: &RvaTable, alpha: u8) {
         .and_then(|mut s| {
             let sel = s.selected;
             let e = s.entities.get_mut(sel)?;
+            if !e.is_live(base, rvas) { return None; }
             e.alpha = alpha;
             Some(e.ptr)
         })
@@ -12499,7 +12613,7 @@ fn spooner_set_selected_alpha(base: u64, rvas: &RvaTable, alpha: u8) {
     }
 }
 
-fn spooner_set_selected_scale(rvas: &RvaTable, scale: f32) {
+fn spooner_set_selected_scale(base: u64, rvas: &RvaTable, scale: f32) {
     let sc = scale.clamp(0.35, 3.0);
     let ptr = SPOONER_STATE
         .try_lock()
@@ -12507,6 +12621,7 @@ fn spooner_set_selected_scale(rvas: &RvaTable, scale: f32) {
         .and_then(|mut s| {
             let sel = s.selected;
             let e = s.entities.get_mut(sel)?;
+            if !e.is_live(base, rvas) { return None; }
             e.scale = sc;
             Some(e.ptr)
         })
@@ -12516,26 +12631,9 @@ fn spooner_set_selected_scale(rvas: &RvaTable, scale: f32) {
     }
 }
 
-fn spooner_toggle_selected_collision(base: u64, rvas: &RvaTable) {
-    let info = SPOONER_STATE.try_lock().ok().and_then(|mut s| {
-        let sel = s.selected;
-        let e = s.entities.get_mut(sel)?;
-        e.collision = !e.collision;
-        Some((e.ptr, e.collision))
-    });
-    if let Some((ptr, col)) = info
-        && ptr > 0x10000
-    {
-        if !col && rvas.fn_phys_freeze != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
-            f(ptr);
-        } else if col && rvas.fn_phys_unfreeze != 0 {
-            let u: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
-            u(ptr);
-        }
-    }
+fn spooner_toggle_selected_collision(_base: u64, _rvas: &RvaTable) {
+    // Freeze/unfreeze is not a collision toggle. No verified collision setter is available.
+    report_trainer_notice("Object Spooner", "Collision toggle unavailable: verified collision native required.", false);
 }
 
 fn spooner_drop_portal(base: u64, rvas: &RvaTable, mode: u8) {
@@ -12601,7 +12699,10 @@ fn spawn_placed_prop_ex(
     scale: f32,
     collision: bool,
 ) {
-    spawn_placed_prop(base, rvas, hash64, spawn_pos, dynamic, invincible);
+    if !spawn_placed_prop(base, rvas, hash64, spawn_pos, dynamic, invincible) {
+        tracing::warn!(hash64, "Placed prop not yet resolved; refusing to alter the previous Spooner selection");
+        return;
+    }
     // Apply saved Menya-Car 6-DOF attachment, bone, alpha & scale onto the freshly spawned Spooner entity!
     if let Ok(mut s) = SPOONER_STATE.try_lock() {
         let sel = s.selected;
@@ -12613,7 +12714,13 @@ fn spawn_placed_prop_ex(
             ent.attached = attach_target != 0;
             ent.alpha = alpha;
             ent.scale = scale.clamp(0.25, 4.0);
-            ent.collision = collision;
+            if !ent.is_live(base, rvas) {
+                return;
+            }
+            // Preserve scene data compatibility, but never claim collision was changed.
+            if !collision {
+                tracing::warn!("Saved prop collision override unavailable");
+            }
             let ptr = ent.ptr;
             if attach_target != 0 {
                 let cur = LOOP_MASK.load(Ordering::Relaxed);
@@ -13004,6 +13111,35 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_queue_rejects_full_without_dropping_existing_commands() {
+        let mut q = VecDeque::new();
+        assert!(push_bounded(&mut q, 10, 2));
+        assert!(push_bounded(&mut q, 20, 2));
+        assert!(!push_bounded(&mut q, 30, 2));
+        assert_eq!(q.pop_front(), Some(10));
+        assert_eq!(q.pop_front(), Some(20));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn cash_account_selection_never_uses_an_unrelated_or_ambiguous_slot() {
+        let pocket = (0x10000, 10, 100);
+        let bank = (0x20000, 20, 100);
+        assert_eq!(choose_cash_item(&[pocket, bank], 20, &[], &[10]), Some(bank));
+        assert_eq!(choose_cash_item(&[pocket], 20, &[], &[10]), None);
+        assert_eq!(choose_cash_item(&[bank, (0x30000, 20, 5)], 20, &[], &[10]), None);
+        assert_eq!(choose_cash_item(&[pocket], 0, &[10], &[10]), None);
+    }
+
+    #[test]
+    fn vehicle_spawn_requires_a_changed_valid_handle() {
+        assert!(!valid_new_vehicle_handle(123, 123));
+        assert!(!valid_new_vehicle_handle(123, 0));
+        assert!(!valid_new_vehicle_handle(123, 0x1_FFFF));
+        assert!(valid_new_vehicle_handle(123, 456));
+    }
 
     #[test]
     fn waypoint_verification_checks_vertical_and_horizontal_position() {

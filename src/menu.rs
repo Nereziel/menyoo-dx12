@@ -1002,7 +1002,7 @@ pub const FPS_CAPS: &[(u32, &str)] = &[
 
 pub const FUN_GUN_MODES: &[&str] = &[
     "Off",
-    "Teleport Gun (Aim Ray)",
+    "Teleport Gun (Approximate Aim)",
     "Explosive Impact Gun",
     "Delete Gun (Aim Ray)",
     "Vehicle Launcher Gun",
@@ -1850,6 +1850,10 @@ impl MenyooState {
     /// Hot-reloads `menyooConfig.ini`, `rvas.json`, `Favourites.ini`, and `Sounds/*.wav`
     /// without restarting the game (`Ctrl+F7`).
     pub fn hot_reload_all(&mut self) {
+        if self.freeze_world_photo || hook::photo_freeze_active() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Turn off Freeze World and resume gameplay before reloading RVAs.", Duration::from_secs(4), false);
+            return;
+        }
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
         hook::refresh_rvas(&self.rvas);
@@ -2871,6 +2875,13 @@ impl MenyooState {
             self.dirty = true;
         }
 
+        if let Some(notice) = hook::take_trainer_notice() {
+            if !notice.success {
+                sound::play(MenuSound::Error);
+            }
+            self.push_toast(notice.feature, if notice.success { "Status" } else { "Failed" },
+                notice.message, Duration::from_secs(5), notice.success);
+        }
         if let Some(result) = hook::take_waypoint_teleport_result() {
             match result {
                 Ok((target, is_map)) => {
@@ -4411,7 +4422,7 @@ impl MenyooState {
                 items.push(MenuItem::option("Reset Attach Transform", Action::SpoonerResetAttachTransform, "Resets 6-DOF attachment offsets & angles back to default!", true));
                 items.push(MenuItem::slider("Selected Opacity (Alpha)", format!("{}", self.spooner_sel_alpha), Action::SpoonerAdjustSelectedAlpha, "Per-entity SetEntityAlpha transparency (0 Invisible - 255 Solid), saved in JSON!", true));
                 items.push(MenuItem::slider("Selected Entity Scale", format!("{:.2}x", self.spooner_sel_scale), Action::SpoonerAdjustSelectedScale, "Per-entity 3D basis scale (0.35x - 3.00x), persisted in Spooner JSON!", true));
-                items.push(MenuItem::toggle("Selected Entity Collision", self.spooner_sel_collision, Action::SpoonerToggleSelectedCollision, "Toggles physics collision / freeze state on selected Spooner entity!", true));
+                items.push(MenuItem::option("Selected Entity Collision (Unavailable)", Action::SpoonerToggleSelectedCollision, "Requires a verified collision setter; Freeze Position is a separate operation.", false));
                 items.push(MenuItem::slider("Ped Task Sequence Runner", SPOONER_TASK_SEQS[self.spooner_task_seq_idx % SPOONER_TASK_SEQS.len()].into(), Action::SpoonerCycleTaskSeq, "Runs continuous multi-step AI task loops on selected Spooner Ped!", true));
                 items.push(MenuItem::sep(&format!("---Teleporter Portal Pair ({portals_cnt}/2)---")));
                 items.push(MenuItem::option("Drop Portal A Here", Action::SpoonerDropPortal(0), "Drops Portal A at your current XYZ (walk onto A to warp to B)!", true));
@@ -5053,9 +5064,13 @@ impl MenyooState {
                 }
             }
             Action::TogglePlayerInvincible => {
-                self.player_invincible = !self.player_invincible;
+                let next = !self.player_invincible;
+                if !hook::enqueue(MainThreadCmd::SetPlayerGodMode(next)) {
+                    self.push_toast("Player God Mode", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.player_invincible = next;
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetPlayerGodMode(self.player_invincible));
                 self.push_toast(
                     "",
                     "",
@@ -5198,15 +5213,15 @@ impl MenyooState {
             Action::TogglePlayerProof(flag) => {
                 let bit = 1u32 << flag;
                 let next_on = (self.player_proofs_mask & bit) == 0;
+                if !hook::enqueue(MainThreadCmd::SetPlayerDamageProofFlag { flag, enable: next_on }) {
+                    self.push_toast("Damage Proofs", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
                 if next_on {
                     self.player_proofs_mask |= bit;
                 } else {
                     self.player_proofs_mask &= !bit;
                 }
-                let _ = hook::enqueue(MainThreadCmd::SetPlayerDamageProofFlag {
-                    flag,
-                    enable: next_on,
-                });
                 self.push_toast(
                     "Damage Proofs",
                     if next_on { "Enabled" } else { "Disabled" },
@@ -5241,9 +5256,9 @@ impl MenyooState {
                     self.push_toast(
                         "Cash & Bank",
                         "CURRENCY_CASH",
-                        &format!("Added +${amount} directly to Story Mode inventory!"),
+                        &format!("Requested +${amount}; waiting for account validation."),
                         Duration::from_secs(4),
-                        true,
+                        false,
                     );
                 } else {
                     self.push_toast("Cash & Bank", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
@@ -5807,19 +5822,18 @@ impl MenyooState {
                 if let Some([x, y, z]) = self.world.player_xyz {
                     let [fx, fy] = self.world.forward_xy.unwrap_or([1.0, 0.0]);
                     let target = [x + fx * 5.0, y + fy * 5.0, z + 0.35];
-                    let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                     let res = if hook::enqueue(MainThreadCmd::Teleport(target)) {
                         Ok(())
                     } else {
-                        trainer::direct_teleport(base, &self.rvas, target)
+                        Err("Main-thread hook unavailable or command queue full.")
                     };
                     match res {
                         Ok(()) => {
                             if self.geofence_alert_mode {
                                 sound::play(MenuSound::Error);
-                                self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence boundary alert! (Warped +5m anyway.)", Duration::from_secs(4), false);
+                                self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence boundary alert! (Forward warp requested.)", Duration::from_secs(4), false);
                             } else {
-                                self.push_toast("", "", "Teleported +5.0m forward along facing heading.", Duration::from_secs(3), false);
+                                self.push_toast("", "", "Queued +5.0m forward warp.", Duration::from_secs(3), false);
                             }
                         }
                         Err(e) => self.push_toast("Menyoo Teleport", "Status", e, Duration::from_secs(3), false),
@@ -5840,7 +5854,7 @@ impl MenyooState {
             }
             Action::TeleportNearestVehicle => {
                 if hook::enqueue(MainThreadCmd::TeleportIntoNearestVehicle) {
-                    self.push_toast("Menyoo Teleport", "Nearest Vehicle", "Warped into closest vehicle's driver seat!", Duration::from_secs(3), true);
+                    self.push_toast("Menyoo Teleport", "Nearest Vehicle", "Queued nearest-vehicle entry request.", Duration::from_secs(3), true);
                 } else {
                     self.push_toast("Menyoo Teleport", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
@@ -5848,14 +5862,13 @@ impl MenyooState {
             Action::TeleportPreset(idx) => {
                 if let Some((name, c)) = METRO_LOCATIONS.get(idx) {
                     self.custom_coords = *c;
-                    let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                     let res = if hook::enqueue(MainThreadCmd::Teleport(*c)) {
                         Ok(())
                     } else {
-                        trainer::direct_teleport(base, &self.rvas, *c)
+                        Err("Main-thread hook unavailable or command queue full.")
                     };
                     match res {
-                        Ok(()) => self.push_toast("Menyoo Teleport", "LIVE Warp", &format!("Warped -> {name}"), Duration::from_secs(3), true),
+                        Ok(()) => self.push_toast("Menyoo Teleport", "Warp Pending", &format!("Requested -> {name}"), Duration::from_secs(3), true),
                         Err(e) => self.push_toast("Menyoo Teleport", name, e, Duration::from_secs(3), false),
                     }
                 }
@@ -5879,18 +5892,17 @@ impl MenyooState {
                 }
             }
             Action::ApplyCustomCoords => {
-                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 let res = if hook::enqueue(MainThreadCmd::Teleport(self.custom_coords)) {
                     Ok(())
                 } else {
-                    trainer::direct_teleport(base, &self.rvas, self.custom_coords)
+                    Err("Main-thread hook unavailable or command queue full.")
                 };
                 match res {
                     Ok(()) => self.push_toast(
                         "Menyoo Teleport",
-                        "LIVE Direct Teleport",
+                        "Warp Pending",
                         &format!(
-                            "Warped to {:.1}, {:.1}, {:.1}",
+                            "Requested {:.1}, {:.1}, {:.1}",
                             self.custom_coords[0], self.custom_coords[1], self.custom_coords[2]
                         ),
                         Duration::from_secs(3),
@@ -5911,14 +5923,13 @@ impl MenyooState {
             Action::ApplyFavouriteCoord(idx) => {
                 if let Some(fav) = self.favourite_coords.get(idx).cloned() {
                     self.custom_coords = fav.coords;
-                    let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                     let res = if hook::enqueue(MainThreadCmd::Teleport(fav.coords)) {
                         Ok(())
                     } else {
-                        trainer::direct_teleport(base, &self.rvas, fav.coords)
+                        Err("Main-thread hook unavailable or command queue full.")
                     };
                     match res {
-                        Ok(()) => self.push_toast("Menyoo Teleport", "LIVE Warp", &format!("Warped -> {}", fav.name), Duration::from_secs(3), true),
+                        Ok(()) => self.push_toast("Menyoo Teleport", "Warp Pending", &format!("Requested -> {}", fav.name), Duration::from_secs(3), true),
                         Err(e) => self.push_toast("Menyoo Teleport", &fav.name, e, Duration::from_secs(3), false),
                     }
                 }
@@ -6322,7 +6333,7 @@ impl MenyooState {
             }
             Action::TogglePauseClock => {
                 self.time_paused = !self.time_paused;
-                if !hook::enqueue(MainThreadCmd::SetClockPaused(self.time_paused)) {
+                if !hook::enqueue(MainThreadCmd::SetClockPaused(self.time_paused)) && !hook::is_installed() {
                     let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                     let _ = trainer::direct_set_clock_paused(base, &self.rvas, self.time_paused);
                 }
@@ -6481,7 +6492,7 @@ impl MenyooState {
                 self.moon_gravity = !self.moon_gravity;
                 self.world_gravity = if self.moon_gravity { 0.25 } else { 1.0 };
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                if !hook::enqueue(MainThreadCmd::SetWorldGravity(self.world_gravity)) {
+                if !hook::enqueue(MainThreadCmd::SetWorldGravity(self.world_gravity)) && !hook::is_installed() {
                     let _ = trainer::direct_set_world_gravity(base, &self.rvas, self.world_gravity);
                 }
                 self.push_toast(
@@ -6497,7 +6508,7 @@ impl MenyooState {
                 self.world_gravity = self.world_gravity.clamp(0.05, 2.50);
                 self.moon_gravity = self.world_gravity < 0.5;
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                if !hook::enqueue(MainThreadCmd::SetWorldGravity(self.world_gravity)) {
+                if !hook::enqueue(MainThreadCmd::SetWorldGravity(self.world_gravity)) && !hook::is_installed() {
                     let _ = trainer::direct_set_world_gravity(base, &self.rvas, self.world_gravity);
                 }
             }
@@ -6505,7 +6516,7 @@ impl MenyooState {
                 self.moon_gravity = false;
                 self.world_gravity = 1.0;
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                if !hook::enqueue(MainThreadCmd::SetWorldGravity(1.0)) {
+                if !hook::enqueue(MainThreadCmd::SetWorldGravity(1.0)) && !hook::is_installed() {
                     let _ = trainer::direct_set_world_gravity(base, &self.rvas, 1.0);
                 }
                 self.push_toast("World Physics", "Gravity Reset", "Restored 1.00x Earth gravity (9.8 m/s^2).", Duration::from_secs(3), false);
@@ -6855,8 +6866,10 @@ impl MenyooState {
             Action::HotReloadAll => self.hot_reload_all(),
             Action::ToggleMainHook => {
                 if hook::is_installed() {
-                    let _ = hook::uninstall();
-                    self.push_toast("Main-Thread Hook", "Uninstalled", "Restored exact original CALL rel32 bytes.", Duration::from_secs(3), false);
+                    match hook::uninstall() {
+                        Ok(()) => self.push_toast("Main-Thread Hook", "Uninstalled", "Restored original CALL rel32 bytes.", Duration::from_secs(3), false),
+                        Err(reason) => self.push_toast("Main-Thread Hook", "Cannot uninstall", reason, Duration::from_secs(4), false),
+                    }
                 } else {
                     let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                     match hook::install(base, &self.rvas) {
@@ -6916,7 +6929,7 @@ impl MenyooState {
                 self.decrease_peds = !self.decrease_peds;
                 self.ped_density = if self.decrease_peds { 0.15 } else { 1.0 };
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) {
+                if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) && !hook::is_installed() {
                     let _ = trainer::direct_set_ped_density(base, &self.rvas, self.ped_density);
                 }
                 self.push_toast(
@@ -6931,7 +6944,7 @@ impl MenyooState {
                 self.decrease_vehs = !self.decrease_vehs;
                 self.veh_density = if self.decrease_vehs { 0.15 } else { 1.0 };
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) {
+                if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) && !hook::is_installed() {
                     let _ = trainer::direct_set_veh_density(base, &self.rvas, self.veh_density);
                 }
                 self.push_toast(
@@ -6947,7 +6960,7 @@ impl MenyooState {
                 self.ped_density = self.ped_density.clamp(0.0, 2.0);
                 self.decrease_peds = self.ped_density < 0.5;
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) {
+                if !hook::enqueue(MainThreadCmd::SetPedDensity(self.ped_density)) && !hook::is_installed() {
                     let _ = trainer::direct_set_ped_density(base, &self.rvas, self.ped_density);
                 }
             }
@@ -6956,7 +6969,7 @@ impl MenyooState {
                 self.veh_density = self.veh_density.clamp(0.0, 2.0);
                 self.decrease_vehs = self.veh_density < 0.5;
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) {
+                if !hook::enqueue(MainThreadCmd::SetVehDensity(self.veh_density)) && !hook::is_installed() {
                     let _ = trainer::direct_set_veh_density(base, &self.rvas, self.veh_density);
                 }
             }
@@ -7477,7 +7490,9 @@ impl MenyooState {
             }
             Action::AutoPilotDriveToWaypoint => {
                 if hook::enqueue(MainThreadCmd::AutoPilotDriveToWaypoint) {
-                    self.push_toast("Auto-Pilot AI", "Driving To Waypoint", "Native TASK_VEHICLE_DRIVE_TO_COORD engaged!", Duration::from_secs(4), true);
+                    self.push_toast("Auto-Pilot AI", "Pending", "Drive-to-waypoint request queued.", Duration::from_secs(4), false);
+                } else {
+                    self.push_toast("Auto-Pilot AI", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
                 }
             }
             Action::AutoPilotDriveWander => {
@@ -7763,8 +7778,12 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::TriggerVehicleAlarm(self.veh_alarm_on));
             }
             Action::ToggleVehRadioMute => {
-                self.veh_radio_muted = !self.veh_radio_muted;
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleRadioMute(self.veh_radio_muted));
+                let next = !self.veh_radio_muted;
+                if hook::enqueue(MainThreadCmd::SetVehicleRadioMute(next)) {
+                    self.veh_radio_muted = next;
+                } else {
+                    self.push_toast("Vehicle Radio", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                }
             }
             Action::AdjustVehTintParam => {
                 self.veh_tint_param = ((self.veh_tint_param + step_dir as f32 * 0.1) * 10.0).round() / 10.0;
@@ -7938,8 +7957,7 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::SpoonerSetSelectedScale(self.spooner_sel_scale));
             }
             Action::SpoonerToggleSelectedCollision => {
-                self.spooner_sel_collision = !self.spooner_sel_collision;
-                let _ = hook::enqueue(MainThreadCmd::SpoonerToggleSelectedCollision);
+                self.push_toast("Object Spooner", "Unavailable", "Collision native not verified. Use Freeze Position to freeze physics.", Duration::from_secs(4), false);
             }
             Action::SpoonerDropPortal(mode) => {
                 if hook::enqueue(MainThreadCmd::SpoonerDropPortal(mode)) {
@@ -8254,22 +8272,13 @@ impl MenyooState {
             }
             Action::TeleportPlayerToPhotoCam => {
                 if let Some(pos) = hook::detached_cam_pos() {
-                    hook::enqueue(MainThreadCmd::Teleport(pos));
-                    self.push_toast(
-                        "Photo / Drone Cam",
-                        "Teleported!",
-                        &format!("Warped player to {:.1}, {:.1}, {:.1}", pos[0], pos[1], pos[2]),
-                        Duration::from_secs(3),
-                        true,
-                    );
+                    if hook::enqueue(MainThreadCmd::Teleport(pos)) {
+                        self.push_toast("Photo / Drone Cam", "Warp Pending", "Camera position warp queued.", Duration::from_secs(3), false);
+                    } else {
+                        self.push_toast("Photo / Drone Cam", "Warp Failed", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    }
                 } else {
-                    self.push_toast(
-                        "Photo / Drone Cam",
-                        "Not Active",
-                        "Enable Detached Photo / Drone Cam first.",
-                        Duration::from_secs(3),
-                        false,
-                    );
+                    self.push_toast("Photo / Drone Cam", "Not Active", "Enable Detached Photo / Drone Cam first.", Duration::from_secs(3), false);
                 }
             }
             Action::ToggleMayhemTraffic => {
@@ -8330,15 +8339,19 @@ impl MenyooState {
                 self.push_toast("Orbital Cannon", "Strike Fired!", "5-stage sky-to-ground beam incoming!", Duration::from_secs(3), true);
             }
             Action::ToggleFreezeWorldPhoto => {
+                if !hook::is_installed() || self.rvas.fn_phys_freeze == 0 || self.rvas.fn_phys_unfreeze == 0 {
+                    self.push_toast("Photo Mode", "Unavailable", "Main-thread hook and freeze/unfreeze RVAs required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.freeze_world_photo = !self.freeze_world_photo;
                 self.sync_hook_loops();
                 self.push_toast(
                     "Photo Mode",
-                    if self.freeze_world_photo { "World Frozen" } else { "World Resumed" },
+                    if self.freeze_world_photo { "Freeze requested" } else { "Release requested" },
                     if self.freeze_world_photo {
-                        "Froze nearby NPCs, traffic & world clock!"
+                        "Game thread will freeze tracked nearby NPCs and traffic."
                     } else {
-                        "Unfroze NPCs, traffic & resumed clock."
+                        "Waiting for recorded entities and original clock state to be restored."
                     },
                     Duration::from_secs(3),
                     self.freeze_world_photo,
@@ -8409,7 +8422,7 @@ impl MenyooState {
             hour: h,
             minute: m,
             second: s,
-        }) {
+        }) && !hook::is_installed() {
             let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
             let _ = trainer::direct_set_clock_time(base, &self.rvas, h, m, s);
         }
