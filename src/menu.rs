@@ -2871,6 +2871,29 @@ impl MenyooState {
             self.dirty = true;
         }
 
+        if let Some(result) = hook::take_waypoint_teleport_result() {
+            match result {
+                Ok((target, is_map)) => {
+                    self.custom_coords = target;
+                    if self.geofence_alert_mode {
+                        sound::play(MenuSound::Error);
+                        self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence alert! (Waypoint position verified.)", Duration::from_secs(4), false);
+                    } else {
+                        let src = if is_map { "Map Waypoint" } else { "GPS Objective" };
+                        self.push_toast(
+                            "Menyoo Teleport", src,
+                            &format!("Position verified at {:.0}, {:.0}, {:.0}.", target[0], target[1], target[2]),
+                            Duration::from_secs(4), true,
+                        );
+                    }
+                }
+                Err(reason) => {
+                    sound::play(MenuSound::Error);
+                    self.push_toast("Menyoo Teleport", "Waypoint Failed", reason, Duration::from_secs(5), false);
+                }
+            }
+        }
+
         // Poll read-only live world telemetry (~8 Hz when speedo/compass/xyzh active, ~4 Hz otherwise).
         let need_world = self.is_open
             || self.cfg.display_telemetry
@@ -4008,7 +4031,7 @@ impl MenyooState {
             SubmenuId::TeleportOptions => {
                 items.push(MenuItem::option("Forward", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
                 let wp_desc = match self.world.waypoint_xyz {
-                    Some([x, y, _]) => format!("LIVE Teleport to active map waypoint ({x:.0}, {y:.0}) with Ground-Z probe!"),
+                    Some([x, y, _]) => format!("Teleport to active waypoint ({x:.0}, {y:.0}) with simulation-thread position verification"),
                     None => "LIVE Teleport to active Metro map waypoint (or GPS objective)".into(),
                 };
                 items.push(MenuItem::option("Waypoint", Action::TeleportWaypoint, &wp_desc, true));
@@ -5806,47 +5829,13 @@ impl MenyooState {
                 }
             }
             Action::TeleportWaypoint => {
-                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
-                if base == 0 {
+                if BRIDGE.title_image_base.load(Ordering::Relaxed) == 0 {
                     self.push_toast("Menyoo Teleport", "Preview Mode", "Launch game & drop a map waypoint to warp live.", Duration::from_secs(3), false);
-                } else if let Some((wp, is_map)) = trainer::read_active_waypoint(base, &self.rvas) {
-                    let fallback_z = self
-                        .world
-                        .player_xyz
-                        .map_or(20.0, |p| (p[2] + 1.5).clamp(12.0, 45.0));
-                    let safe_z = if wp[2].abs() >= 0.5 {
-                        wp[2] + 1.0
-                    } else {
-                        trainer::probe_ground_z_near_xy(base, &self.rvas, wp[0], wp[1], fallback_z)
-                    };
-                    let target = [wp[0], wp[1], safe_z];
-                    self.custom_coords = target;
-                    let res = if hook::enqueue(MainThreadCmd::Teleport(target)) {
-                        Ok(())
-                    } else {
-                        trainer::direct_teleport(base, &self.rvas, target)
-                    };
-                    match res {
-                        Ok(()) => {
-                            if self.geofence_alert_mode {
-                                sound::play(MenuSound::Error);
-                                self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence alert! (Warped to waypoint anyway.)", Duration::from_secs(4), false);
-                            } else {
-                                let src = if is_map { "Map Waypoint" } else { "GPS Objective" };
-                                self.push_toast(
-                                    "Menyoo Teleport",
-                                    src,
-                                    &format!("Warped to {:.0}, {:.0}, {:.0}!", target[0], target[1], target[2]),
-                                    Duration::from_secs(4),
-                                    true,
-                                );
-                            }
-                        }
-                        Err(e) => self.push_toast("Menyoo Teleport", "Waypoint", e, Duration::from_secs(3), false),
-                    }
                 } else {
-                    sound::play(MenuSound::Error);
-                    self.push_toast("Menyoo Teleport", "No Waypoint", "Set a purple waypoint on the Metro pause map first!", Duration::from_secs(4), false);
+                    match hook::request_waypoint_teleport() {
+                        Ok(()) => self.push_toast("Menyoo Teleport", "Waypoint Pending", "Waiting for the game thread and target position verification.", Duration::from_secs(4), false),
+                        Err(reason) => self.push_toast("Menyoo Teleport", "Waypoint", reason, Duration::from_secs(4), false),
+                    }
                 }
             }
             Action::TeleportNearestVehicle => {

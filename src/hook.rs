@@ -595,6 +595,39 @@ pub fn nudge_detached_cam(dx: f32, dy: f32, dz: f32) -> bool {
     true
 }
 static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
+
+// One waypoint operation at a time. Unlike the lossy general-purpose command queue,
+// this mailbox stays pending until the simulation thread verifies the result or fails.
+type WaypointTeleportResult = Result<([f32; 3], bool), &'static str>;
+
+#[derive(Clone, Copy)]
+enum WaypointTeleportState {
+    Idle,
+    Queued { id: u64 },
+    Verifying {
+        id: u64,
+        entity: u64,
+        target: [f32; 3],
+        is_map: bool,
+        started: Instant,
+        near_since: Option<Instant>,
+    },
+    Complete(WaypointTeleportResult),
+}
+
+impl WaypointTeleportState {
+    fn active_id(self) -> Option<u64> {
+        match self {
+            Self::Queued { id } | Self::Verifying { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+}
+
+static WAYPOINT_TELEPORT: Mutex<WaypointTeleportState> = Mutex::new(WaypointTeleportState::Idle);
+static WAYPOINT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static HAS_PENDING_WAYPOINT: AtomicBool = AtomicBool::new(false);
+static HAS_WAYPOINT_RESULT: AtomicBool = AtomicBool::new(false);
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
 static PENDING_WEP_EQUIP: Mutex<Option<PendingWeaponEquip>> = Mutex::new(None);
@@ -1307,6 +1340,45 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     {
         h.rvas = rvas.clone();
     }
+    cancel_waypoint_teleport("RVA configuration changed during teleport.");
+}
+
+/// Queue a waypoint job without a raw-memory fallback when the hook is off or busy.
+pub fn request_waypoint_teleport() -> Result<(), &'static str> {
+    let mut state = WAYPOINT_TELEPORT.try_lock().map_err(|_| "Waypoint teleport busy.")?;
+    if !is_installed() {
+        return Err("Enable Main-Thread Cheat Hook in RVA Inspector first.");
+    }
+    if !matches!(*state, WaypointTeleportState::Idle) {
+        return Err("A waypoint teleport is already pending.");
+    }
+    let id = WAYPOINT_SEQUENCE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    *state = WaypointTeleportState::Queued { id };
+    HAS_PENDING_WAYPOINT.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn take_waypoint_teleport_result() -> Option<WaypointTeleportResult> {
+    if !HAS_WAYPOINT_RESULT.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut state = WAYPOINT_TELEPORT.try_lock().ok()?;
+    if let WaypointTeleportState::Complete(result) = *state {
+        *state = WaypointTeleportState::Idle;
+        HAS_WAYPOINT_RESULT.store(false, Ordering::Release);
+        Some(result)
+    } else {
+        None
+    }
+}
+
+fn cancel_waypoint_teleport(reason: &'static str) {
+    let mut state = WAYPOINT_TELEPORT.lock().unwrap_or_else(|e| e.into_inner());
+    if state.active_id().is_some() {
+        *state = WaypointTeleportState::Complete(Err(reason));
+        HAS_PENDING_WAYPOINT.store(false, Ordering::Release);
+        HAS_WAYPOINT_RESULT.store(true, Ordering::Release);
+    }
 }
 
 /// Pushes a command to execute on the very next main-thread game tick.
@@ -1822,6 +1894,7 @@ pub fn uninstall() -> Result<(), &'static str> {
         return Ok(());
     };
     HOOK_INSTALLED.store(false, Ordering::Release);
+    cancel_waypoint_teleport("Main-thread hook was disabled.");
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
     HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
@@ -2029,6 +2102,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_escort = HAS_PENDING_ESCORT.load(Ordering::Relaxed);
     let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed);
     let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
+    let pending_waypoint = HAS_PENDING_WAYPOINT.load(Ordering::Acquire);
 
     let mut batch: Vec<MainThreadCmd> = Vec::new();
     if let Ok(mut q) = CMD_QUEUE.try_lock() {
@@ -2133,6 +2207,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_escort
         && !pending_weps
         && !pending_text
+        && !pending_waypoint
     {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
@@ -2175,6 +2250,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     for cmd in batch {
         run_cmd_on_main_thread(base, &rvas, cmd);
         CMDS_EXECUTED.fetch_add(1, Ordering::Relaxed);
+    }
+    if pending_waypoint {
+        step_waypoint_teleport(base, &rvas);
     }
     let cmd_ms = t_cmd0.elapsed().as_millis();
     // Reload loop masks AFTER one-shot commands (e.g. `WipeAllCrimeHeat` clearing `LOOP_EX_SIX_STAR_LOCK`)
@@ -2699,6 +2777,18 @@ fn teleport_entity_native(
     basis_override: Option<([f32; 3], [f32; 3])>,
     reset_vel: bool,
 ) -> bool {
+    teleport_entity_native_impl(base, rvas, ent, pos, basis_override, reset_vel, true)
+}
+
+fn teleport_entity_native_impl(
+    base: u64,
+    rvas: &RvaTable,
+    ent: u64,
+    pos: [f32; 3],
+    basis_override: Option<([f32; 3], [f32; 3])>,
+    reset_vel: bool,
+    allow_raw_fallback: bool,
+) -> bool {
     if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
         return false;
     }
@@ -2785,6 +2875,9 @@ fn teleport_entity_native(
         }
     }
     if !called_vtable {
+        if !allow_raw_fallback {
+            return false;
+        }
         let _ = trainer::safe_write::<[u32; 4]>((ent + rvas.ped_pos_packed) as usize, mat.pos_packed);
     }
     DIAG_TELEPORTS.fetch_add(1, Ordering::Relaxed);
@@ -2816,6 +2909,107 @@ fn teleport_entity_native(
         set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
     }
     called_vtable
+}
+
+fn waypoint_mover(base: u64, rvas: &RvaTable) -> Option<(u64, bool)> {
+    let ped = read_local_ped(base, rvas)?;
+    // A missing/unreadable vehicle global is not evidence that the player is on foot.
+    if rvas.current_vehicle == 0 {
+        return None;
+    }
+    let vehicle = trainer::safe_read::<u64>((base + rvas.current_vehicle) as usize)?;
+    if vehicle == 0 {
+        Some((ped, false))
+    } else if vehicle > 0x10000 {
+        Some((vehicle, true))
+    } else {
+        None
+    }
+}
+
+fn begin_waypoint_teleport(
+    base: u64,
+    rvas: &RvaTable,
+    id: u64,
+) -> Result<WaypointTeleportState, &'static str> {
+    let (target, is_map) = trainer::waypoint_teleport_target(base, rvas)?;
+    let (entity, in_vehicle) = waypoint_mover(base, rvas)
+        .ok_or("Player or current vehicle pointer unavailable.")?;
+    if rvas.ped_pos_packed == 0 || rvas.entity_type == 0 {
+        return Err("Missing entity position/type offsets.");
+    }
+    let expected_type = if in_vehicle { 2u8 } else { 3u8 };
+    if trainer::safe_read::<u8>((entity + rvas.entity_type) as usize) != Some(expected_type) {
+        return Err("Player or vehicle entity type did not match.");
+    }
+    // Use the existing engine teleport path, not a position-only write on the render thread.
+    if !teleport_entity_native_impl(base, rvas, entity, target, None, true, false) {
+        return Err("Engine teleport unavailable; no raw position write attempted.");
+    }
+    if in_vehicle && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) == 0 {
+        if rvas.fn_phys_unfreeze != 0 {
+            let unfreeze: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            unfreeze(entity);
+        }
+        set_entity_velocity_native(base, rvas, entity, [0.0, 0.0, -0.8]);
+    }
+    tracing::info!(?target, is_map, "Waypoint warp issued; verifying position");
+    Ok(WaypointTeleportState::Verifying {
+        id, entity, target, is_map, started: Instant::now(), near_since: None,
+    })
+}
+
+fn waypoint_near_target(pos: [f32; 3], target: [f32; 3]) -> bool {
+    (pos[0] - target[0]).hypot(pos[1] - target[1]) <= 5.0
+        && (pos[2] - target[2]).abs() <= 5.0
+}
+
+/// Observe subsequent simulation ticks. Position verification is not a guarantee of
+/// collision readiness, but avoids reporting a queued call or immediate snap-back as success.
+fn step_waypoint_teleport(base: u64, rvas: &RvaTable) {
+    let state = *WAYPOINT_TELEPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(id) = state.active_id() else { return };
+    let next = match state {
+        WaypointTeleportState::Queued { .. } => {
+            if !is_installed() {
+                WaypointTeleportState::Complete(Err("Main-thread hook disabled."))
+            } else {
+                begin_waypoint_teleport(base, rvas, id)
+                    .unwrap_or_else(|reason| WaypointTeleportState::Complete(Err(reason)))
+            }
+        }
+        WaypointTeleportState::Verifying { entity, target, is_map, started, near_since, .. } => {
+            let now = Instant::now();
+            if waypoint_mover(base, rvas).map(|(ent, _)| ent) != Some(entity) {
+                WaypointTeleportState::Complete(Err("Player or vehicle changed during teleport."))
+            } else if now.duration_since(started) >= Duration::from_secs(10) {
+                WaypointTeleportState::Complete(Err("Target position not stable; check waypoint height and collision streaming."))
+            } else {
+                let near = trainer::read_entity_basis_and_pos(entity, rvas)
+                    .is_some_and(|(_, _, _, pos)| waypoint_near_target(pos, target));
+                let near_since = if near { Some(near_since.unwrap_or(now)) } else { None };
+                if near_since.is_some_and(|since| now.duration_since(since) >= Duration::from_millis(750)) {
+                    WaypointTeleportState::Complete(Ok((target, is_map)))
+                } else {
+                    WaypointTeleportState::Verifying { id, entity, target, is_map, started, near_since }
+                }
+            }
+        }
+        _ => return,
+    };
+    // Do not hold the mailbox lock across engine calls. A hot reload or uninstall may
+    // have cancelled this job while it was executing; never overwrite that result.
+    let mut state = WAYPOINT_TELEPORT.lock().unwrap_or_else(|e| e.into_inner());
+    if state.active_id() != Some(id) {
+        return;
+    }
+    *state = next;
+    if let WaypointTeleportState::Complete(result) = next {
+        tracing::info!(?result, "Waypoint teleport finished");
+        HAS_PENDING_WAYPOINT.store(false, Ordering::Release);
+        HAS_WAYPOINT_RESULT.store(true, Ordering::Release);
+    }
 }
 
 fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) {
@@ -12810,6 +13004,15 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waypoint_verification_checks_vertical_and_horizontal_position() {
+        let target = [1000.0, -2000.0, 31.0];
+        assert!(waypoint_near_target([1001.0, -2001.0, 30.0], target));
+        assert!(!waypoint_near_target([1000.0, -2000.0, 10.0], target));
+        assert!(!waypoint_near_target([1100.0, -2000.0, 31.0], target));
+        assert!(!waypoint_near_target([f32::NAN, -2000.0, 31.0], target));
+    }
 
     static ORIG_HITS: AtomicU32 = AtomicU32::new(0);
     static CB_HITS: AtomicU32 = AtomicU32::new(0);
