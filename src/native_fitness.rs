@@ -7,7 +7,7 @@
 use crate::trainer::{self, RvaTable, FastSafeReader, safe_read};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use minhook::MinHook;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW;
@@ -26,9 +26,10 @@ pub enum FitnessAction {
     RefillStamina,
     RefillHealth,
     SetArmor,
+    GrantCash(i64),
 }
 pub const ACTIVE_CHARACTER: u8 = 2;
-pub const NAMES: [&str; 4] = ["Health", "Stamina / Cardio", "Melee / Strength", "Focus"];
+pub const NAMES: [&str; 4] = ["Health", "Stamina", "Melee", "Focus"];
 const CHARACTERS: [u32; 2] = [0x2FE5_AF54, 0x257E_5BAC]; // Lucia, Jason
 const STAT_SCOPES: [u32; 2] = [0xB363_4B85, 0x2535_0E5C];
 const ATTRIBUTE_ITEMS: [u32; 4] = [0x9DCA_FF51, 0xBCE5_4899, 0x5370_CE85, 0x3FCF_821A];
@@ -200,11 +201,33 @@ fn find_update_all(base: u64, text: CodeRange) -> Result<u64, &'static str> {
 
 static INSTALLED_BASE: Mutex<Option<u64>> = Mutex::new(None);
 static ORIGINAL_UPDATE: AtomicUsize = AtomicUsize::new(0);
-struct Request { base: u64, action: FitnessAction, epoch: u64, queued: Instant }
+struct Request {
+    base: u64,
+    action: FitnessAction,
+    epoch: u64,
+    queued: Instant,
+    cash: Option<CashTransaction>,
+}
 static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+static CASH_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CASH_COOLDOWN: Mutex<Option<Instant>> = Mutex::new(None);
 
-fn notify(message: &'static str, success: bool) {
-    crate::hook::report_trainer_notice("Fitness / Buffs", message, success);
+pub fn cash_busy() -> bool {
+    CASH_ACTIVE.load(Ordering::Acquire)
+        || CASH_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|until| Instant::now() < until)
+}
+
+fn finish_cash(uncertain: bool) {
+    if uncertain {
+        *CASH_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + Duration::from_secs(10));
+    }
+    CASH_ACTIVE.store(false, Ordering::Release);
+}
+
+fn notify(action: FitnessAction, message: &'static str, success: bool) {
+    let feature = if matches!(action, FitnessAction::GrantCash(_)) { "Cash Transaction" } else { "Fitness / Buffs" };
+    crate::hook::report_trainer_notice(feature, message, success);
 }
 
 fn install_script_hook(base: u64) -> Result<(), &'static str> {
@@ -253,12 +276,21 @@ fn install_script_hook(base: u64) -> Result<(), &'static str> {
 pub fn clear() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut q) = REQUEST.try_lock() { *q = None; }
+    if CASH_ACTIVE.load(Ordering::Acquire) {
+        // An accepted engine reward cannot be revoked. Do not immediately allow
+        // another cash write while a cancelled transaction may still complete.
+        finish_cash(true);
+    }
     *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     STATUS.store(8, Ordering::Release);
 }
 
 pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'static str> {
     if !enabled(r) { return Err("Experimental native backend disabled in rvas.json."); }
+    if let FitnessAction::GrantCash(amount) = action {
+        if !(1..=10_000_000).contains(&amount) { return Err("Cash grant must be between 1 and 10,000,000."); }
+        if cash_busy() { return Err("A cash transaction is pending or cooling down."); }
+    }
     let epoch = EPOCH.load(Ordering::Acquire);
     let mut pending = REQUEST.try_lock().map_err(|_| "Script native dispatcher busy.")?;
     if pending.as_ref().is_some_and(|p| p.epoch == epoch) { return Err("A script-native request is already pending."); }
@@ -267,7 +299,10 @@ pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'st
         return Err(reason);
     }
     if EPOCH.load(Ordering::Acquire) != epoch { return Err("RVA configuration changed during script hook setup."); }
-    *pending = Some(Request { base, action, epoch, queued: Instant::now() });
+    if matches!(action, FitnessAction::GrantCash(_)) {
+        CASH_ACTIVE.store(true, Ordering::Release);
+    }
+    *pending = Some(Request { base, action, epoch, queued: Instant::now(), cash: None });
     STATUS.store(2, Ordering::Release);
     Ok(())
 }
@@ -275,12 +310,19 @@ pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'st
 pub fn poll_timeout() {
     if let Ok(mut q) = REQUEST.try_lock()
         && q.as_ref().is_some_and(|r| r.queued.elapsed() >= Duration::from_secs(10))
+        && let Some(job) = q.take()
     {
-        *q = None;
         STATUS.store(6, Ordering::Release);
-        notify("No script UpdateAll tick within 10 seconds; request cancelled.", false);
+        if matches!(job.action,FitnessAction::GrantCash(_)) {
+            finish_cash(job.cash.is_some());
+            notify(job.action,"Cash request timed out; no batch retried. Inspect actual balance.",false);
+        } else {
+            notify(job.action,"No script UpdateAll tick within 10 seconds; request cancelled.",false);
+        }
     }
 }
+
+enum Step { Pending, Complete(&'static str) }
 
 extern "system" fn update_detour(collection: *mut c_void) {
     let addr = ORIGINAL_UPDATE.load(Ordering::Acquire);
@@ -291,23 +333,51 @@ extern "system" fn update_detour(collection: *mut c_void) {
     // Reentrant/parallel UpdateAll calls do not drain the same job. No main-hook
     // lock is held, and the engine's original update is always called first.
     let Ok(mut pending) = REQUEST.try_lock() else { return; };
-    let Some(job) = pending.take() else { return; };
-    if job.epoch != EPOCH.load(Ordering::Acquire) { return; }
+    let Some(mut job) = pending.take() else { return; };
+    let cash = matches!(job.action, FitnessAction::GrantCash(_));
+    if job.epoch != EPOCH.load(Ordering::Acquire) {
+        if cash { finish_cash(job.cash.is_some()); }
+        return;
+    }
     if job.queued.elapsed() >= Duration::from_secs(10) {
         STATUS.store(6, Ordering::Release);
-        notify("Script-native request expired before execution.", false);
+        if cash { finish_cash(job.cash.is_some()); }
+        notify(job.action,"Script request timed out; no pending batch retried.",false);
         return;
     }
     STATUS.store(3, Ordering::Release);
-    let result = Session::open(job.base).and_then(|s| run_action(&s, job.action));
+    let result = Session::open(job.base).and_then(|s| {
+        if let FitnessAction::GrantCash(amount) = job.action {
+            tick_cash(&s,&mut job,amount)
+        } else {
+            run_action(&s,job.action).map(Step::Complete)
+        }
+    });
     if EPOCH.load(Ordering::Acquire) != job.epoch {
+        if cash { finish_cash(true); }
         *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         STATUS.store(8, Ordering::Release);
         return;
     }
     match result {
-        Ok(message) => { STATUS.store(4, Ordering::Release); notify(message, true); }
-        Err(reason) => { STATUS.store(5, Ordering::Release); notify(reason, false); }
+        Ok(Step::Pending) => {
+            STATUS.store(2, Ordering::Release);
+            *pending = Some(job);
+        }
+        Ok(Step::Complete(message)) => {
+            if cash {
+                finish_cash(false);
+                // Balance UI remains on the existing main-thread read path.
+                let _ = crate::hook::enqueue(crate::hook::MainThreadCmd::RefreshCashBalances);
+            }
+            STATUS.store(4, Ordering::Release);
+            notify(job.action,message,true);
+        }
+        Err(reason) => {
+            if cash { finish_cash(true); }
+            STATUS.store(5, Ordering::Release);
+            notify(job.action,reason,false);
+        }
     }
 }
 
@@ -522,7 +592,156 @@ fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&
             Ok("Health refill verified.")
         }
         FitnessAction::SetArmor => refill_armor(session,ped),
+        FitnessAction::GrantCash(_) => Err("Cash request must use the transaction dispatcher."),
     }
+}
+
+// GTAVI Master reward transaction port. See src/player_progress.cpp at the
+// pinned source commit and docs/licenses/gta6master-MIT.txt. The source's
+// constructor and submit worker establish a 0x40-byte request and a copied
+// reward array; do not confuse this with an ordinary inventory add signature.
+const CASH_INVENTORY_GET: u64 = 0x02ED_E700;
+const CASH_BALANCE_GET: u64 = 0x00B1_EF00;
+const CASH_REWARD_SUBMIT: u64 = 0x01BD_FAB0;
+const CASH_REQUEST_VTABLE: u64 = 0x0670_ED20;
+const CASH_INVALID_TRANSACTION: u64 = 0x0AB3_CD80;
+const CASH_BATCH: i64 = 100_000;
+const CASH_MAX: i64 = 2_000_000_000;
+
+#[repr(C)]
+struct CashReward { hash: u32, amount: f32, flags: u32 }
+#[repr(C)]
+struct RewardRequest {
+    vtable: u64,
+    context: u64,
+    kind: u32,
+    flags: u32,
+    reason: u32,
+    reserved: u32,
+    capacity: u32,
+    count: u32,
+    rewards: *const CashReward,
+    extra_capacity: u32,
+    extra_count: u32,
+    extra: *const c_void,
+}
+
+struct CashTransaction {
+    ped: [u64;2],
+    inventory: u64,
+    remaining: i64,
+    expected: i64,
+    transaction: u32,
+    submitted: Instant,
+}
+
+fn function_entry(base: u64, rva: u64, text: CodeRange) -> bool {
+    if !text.contains(rva,1) || !executable_address(base+rva) { return false; }
+    let Some((directory,count)) = exception_directory(base) else { return false; };
+    let mut lo = 0usize;
+    let mut hi = count;
+    // Windows x64 exception directory is sorted by BeginAddress.
+    let mut reader = FastSafeReader::new();
+    while lo < hi {
+        let mid = lo + (hi-lo)/2;
+        let Some([start,end,_]) = reader.read::<[u32;3]>((directory+12*mid as u64) as usize) else { return false; };
+        let start = u64::from(start);
+        if start == rva { return u64::from(end)>start && text.contains(start,u64::from(end)-start); }
+        if start < rva { lo=mid+1; } else { hi=mid; }
+    }
+    false
+}
+
+fn cash_preflight(s: &Session) -> Result<(), &'static str> {
+    for rva in [CASH_INVENTORY_GET,CASH_BALANCE_GET,CASH_REWARD_SUBMIT] {
+        if !function_entry(s.base,rva,s.text) {
+            tracing::warn!(rva,"Cash reward worker is not a validated executable function entry");
+            return Err("Cash reward worker address failed executable validation.");
+        }
+    }
+    let vtable = s.base+CASH_REQUEST_VTABLE;
+    let first = safe_read::<u64>(vtable as usize).ok_or("Cash request vtable unreadable.")?;
+    if !first.checked_sub(s.base).is_some_and(|rva| s.text.contains(rva,1))
+        || !executable_address(first)
+        || safe_read::<u32>((s.base+CASH_INVALID_TRANSACTION) as usize).is_none()
+    { return Err("Cash reward request metadata failed validation."); }
+    Ok(())
+}
+
+fn cash_inventory(s: &Session) -> Result<u64,&'static str> {
+    let get: extern "system" fn()->u64 = unsafe { std::mem::transmute((s.base+CASH_INVENTORY_GET) as usize) };
+    let inv=get();
+    if inv<0x10000 || safe_read::<u64>(inv as usize).is_none() {
+        return Err("Player inventory unavailable.");
+    }
+    Ok(inv)
+}
+
+fn cash_balance(s: &Session, inventory: u64) -> Result<i64,&'static str> {
+    let get: extern "system" fn(u64,u32,u32)->i64 = unsafe { std::mem::transmute((s.base+CASH_BALANCE_GET) as usize) };
+    let amount = get(inventory,0x7C40_7083,0x96F2_DE61);
+    if !(0..=CASH_MAX).contains(&amount) { return Err("Cash balance outside supported range."); }
+    Ok(amount)
+}
+
+fn cash_batch(balance: i64, remaining: i64) -> Option<(i64,i64)> {
+    if !(0..=CASH_MAX).contains(&balance) || remaining<=0 { return None; }
+    if balance.checked_add(remaining)? > CASH_MAX { return None; }
+    let amount=remaining.min(CASH_BATCH);
+    Some((amount,balance+amount))
+}
+
+fn submit_cash_batch(s: &Session, state: &mut CashTransaction, epoch: u64) -> Result<(),&'static str> {
+    if EPOCH.load(Ordering::Acquire)!=epoch { return Err("Cash request cancelled before next reward."); }
+    if s.ped()?!=state.ped || cash_inventory(s)?!=state.inventory {
+        return Err("Player or inventory changed; no further cash batches submitted.");
+    }
+    let before=cash_balance(s,state.inventory)?;
+    let (amount,expected)=cash_batch(before,state.remaining).ok_or("Cash grant would exceed the supported balance limit.")?;
+    let invalid=safe_read::<u32>((s.base+CASH_INVALID_TRANSACTION) as usize).ok_or("Cash transaction sentinel unavailable.")?;
+    let reward=CashReward { hash:0x64C3_5A35,amount:amount as f32,flags:0 };
+    let request=RewardRequest {
+        vtable:s.base+CASH_REQUEST_VTABLE,context:0,kind:0xBC94_03C8,flags:0,
+        reason:0xE945_8527,reserved:0,capacity:1,count:1,rewards:&reward,
+        extra_capacity:0,extra_count:0,extra:std::ptr::null(),
+    };
+    let submit: extern "system" fn(u64,*mut u32,*const RewardRequest,u8) =
+        unsafe { std::mem::transmute((s.base+CASH_REWARD_SUBMIT) as usize) };
+    let mut transaction=invalid;
+    submit(state.inventory,&mut transaction,&request,2);
+    if transaction==invalid { return Err("Cash reward submission not confirmed; inspect actual balance."); }
+    state.transaction=transaction;
+    state.remaining-=amount;
+    state.expected=expected;
+    state.submitted=Instant::now();
+    tracing::info!(transaction,amount,expected,remaining=state.remaining,"Cash reward submitted; awaiting balance");
+    Ok(())
+}
+
+fn tick_cash(s: &Session, job: &mut Request, amount: i64) -> Result<Step,&'static str> {
+    if job.cash.is_none() {
+        cash_preflight(s)?;
+        let ped=s.ped()?;
+        let inventory=cash_inventory(s)?;
+        let mut state=CashTransaction { ped,inventory,remaining:amount,expected:0,transaction:0,submitted:Instant::now() };
+        submit_cash_batch(s,&mut state,job.epoch)?;
+        job.queued=state.submitted;
+        job.cash=Some(state);
+        return Ok(Step::Pending);
+    }
+    let state=job.cash.as_mut().ok_or("Cash transaction state unavailable.")?;
+    if s.ped()?!=state.ped || cash_inventory(s)?!=state.inventory {
+        return Err("Cash transaction interrupted by player/inventory change; previous reward may still complete.");
+    }
+    let actual=cash_balance(s,state.inventory)?;
+    if actual==state.expected {
+        if state.remaining==0 { return Ok(Step::Complete("All cash reward batches confirmed by balance readback.")); }
+        submit_cash_batch(s,state,job.epoch)?;
+        job.queued=state.submitted;
+    } else if state.submitted.elapsed()>=Duration::from_secs(10) {
+        return Err("Cash reward balance not confirmed; stopped without retrying.");
+    }
+    Ok(Step::Pending)
 }
 
 #[cfg(test)]
@@ -543,6 +762,16 @@ mod tests {
         assert_eq!(progress_target(97,100,false),Some(100));
         assert_eq!(progress_target(1,1,true),Some(100));
         assert_eq!(progress_target(101,100,false),None);
+    }
+    #[test]
+    fn reward_request_and_batch_layout() {
+        assert_eq!(std::mem::size_of::<CashReward>(),12);
+        assert_eq!(std::mem::size_of::<RewardRequest>(),0x40);
+        assert_eq!(std::mem::offset_of!(RewardRequest,rewards),0x28);
+        assert_eq!(cash_batch(200,120_000),Some((100_000,100_200)));
+        assert_eq!(cash_batch(100,50),Some((50,150)));
+        assert_eq!(cash_batch(CASH_MAX-1,2),None);
+        assert_eq!(cash_batch(0,0),None);
     }
     #[test]
     fn protagonist_keys_match_upstream() {

@@ -4316,7 +4316,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::FitnessNative(action) => {
             if let Err(reason) = crate::native_fitness::submit(base, rvas, action) {
-                report_trainer_notice("Fitness / Buffs", reason, false);
+                let feature = if matches!(action, crate::native_fitness::FitnessAction::GrantCash(_)) { "Cash Transaction" } else { "Fitness / Buffs" };
+                report_trainer_notice(feature, reason, false);
             }
         }
         MainThreadCmd::CleanPedDamage => {
@@ -7528,6 +7529,10 @@ fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
 /// Change one validated inventory item; the signature-checked cash backend can also
 /// read the title's true balances and publish its wallet-changed HUD notification.
 fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: bool) {
+    if crate::native_fitness::cash_busy() {
+        report_trainer_notice("Cash & Bank", "Wait for the pending cash reward or cooldown before direct writes.", false);
+        return;
+    }
     DIAG_LAST_CASH_TX.store(0, Ordering::Relaxed);
     if amount_dollars <= 0 {
         report_trainer_notice("Cash & Bank", "Invalid cash amount.", false);

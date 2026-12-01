@@ -3505,6 +3505,12 @@ impl MenyooState {
                 items.push(MenuItem::option("Add $100,000 Cash", Action::AddStoryCash { amount: 100_000, bank: false }, "Adds +$100,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
                 items.push(MenuItem::option("Add $1,000,000 Cash", Action::AddStoryCash { amount: 1_000_000, bank: false }, "Adds +$1,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
                 items.push(MenuItem::option("Add $10,000,000 Cash", Action::AddStoryCash { amount: 10_000_000, bank: false }, "Adds +$10,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
+                items.push(MenuItem::sep("---Game-owned cash rewards (Experimental)---"));
+                let tx_enabled = crate::native_fitness::enabled(&self.rvas) && hook::is_installed() && !crate::native_fitness::cash_busy();
+                items.push(MenuItem::tag("Cash Transaction", if crate::native_fitness::cash_busy() { "Pending / cooldown".into() } else { "Idle".into() }, "A failed/timeout reward is never retried automatically", true));
+                for (amount,label) in [(10_000,"Grant $10,000 (Transaction)"),(100_000,"Grant $100,000 (Transaction)"),(1_000_000,"Grant $1,000,000 (Transaction)"),(10_000_000,"Grant $10,000,000 (Transaction)")] {
+                    items.push(MenuItem::option(label,Action::FitnessNative(crate::native_fitness::FitnessAction::GrantCash(amount)),"Game inventory reward requests, max 100,000 per batch; await exact balance",tx_enabled));
+                }
                 items.push(MenuItem::sep("---Direct Bank Deposits (LIVE)---"));
                 items.push(MenuItem::option("Deposit $100,000 to Bank", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 directly into live Story Mode Bank account slot!", true));
                 items.push(MenuItem::option("Deposit $1,000,000 to Bank", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 directly into live Story Mode Bank account slot!", true));
@@ -7084,12 +7090,15 @@ impl MenyooState {
                 }
             }
             Action::FitnessNative(action) => {
+                let feature = if matches!(action, crate::native_fitness::FitnessAction::GrantCash(_)) { "Cash Transaction" } else { "Fitness / Buffs" };
                 if !crate::native_fitness::enabled(&self.rvas) {
-                    self.push_toast("Fitness / Buffs", "Disabled", "Enable experimental_fitness_native only for a verified build.", Duration::from_secs(4), false);
+                    self.push_toast(feature, "Disabled", "Enable experimental_fitness_native only for a verified build.", Duration::from_secs(4), false);
+                } else if matches!(action, crate::native_fitness::FitnessAction::GrantCash(_)) && crate::native_fitness::cash_busy() {
+                    self.push_toast(feature, "Busy", "Wait for the previous transaction or cooldown.", Duration::from_secs(3), false);
                 } else if hook::enqueue(MainThreadCmd::FitnessNative(action)) {
-                    self.push_toast("Fitness / Buffs", "Pending", "Queued for the separate script UpdateAll dispatcher.", Duration::from_secs(3), false);
+                    self.push_toast(feature, "Pending", "Queued for the separate script UpdateAll dispatcher.", Duration::from_secs(3), false);
                 } else {
-                    self.push_toast("Fitness / Buffs", "Unavailable", "Hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    self.push_toast(feature, "Unavailable", "Hook unavailable or command queue full.", Duration::from_secs(4), false);
                 }
             }
             Action::RefillSurvival(mask) => {
