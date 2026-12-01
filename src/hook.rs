@@ -129,6 +129,21 @@ pub const REFILL_FOCUS: u8 = 1 << 5;
 pub const REFILL_METABOLISM: u8 = 1 << 6;
 pub const REFILL_ALL: u8 = REFILL_HEALTH | REFILL_ARMOR | REFILL_STAMINA | REFILL_CORES
     | REFILL_SPECIAL_CORES | REFILL_FOCUS | REFILL_METABOLISM;
+pub(crate) const REFILL_NATIVE_BARS: u8 = REFILL_HEALTH | REFILL_ARMOR | REFILL_STAMINA | REFILL_FOCUS;
+const REFILL_ENGINE_ONLY: u8 = REFILL_ALL & !REFILL_NATIVE_BARS;
+
+fn native_refill_mask(loops: u64, ex: u64) -> u8 {
+    if loops & LOOP_INF_CORES_SPECIAL != 0 { return REFILL_NATIVE_BARS; }
+    let mut mask = 0;
+    if loops & LOOP_INF_STAMINA != 0 { mask |= REFILL_STAMINA; }
+    if ex & LOOP_EX_INF_ARMOR != 0 { mask |= REFILL_ARMOR; }
+    if ex & LOOP_EX_EAGLE_EYE != 0 { mask |= REFILL_FOCUS; }
+    mask
+}
+
+pub(crate) fn active_native_refill_mask() -> u8 {
+    native_refill_mask(LOOP_MASK.load(Ordering::Acquire), LOOP_MASK_EX.load(Ordering::Acquire))
+}
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -2535,12 +2550,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
         return;
     }
 
-    let (base, rvas, batch) = match HOOK_STATE.try_lock() {
+    let (base, rvas, batch, native_epoch) = match HOOK_STATE.try_lock() {
         Ok(g) => match g.as_ref() {
             Some(h) => {
                 let batch = CMD_QUEUE.try_drain();
                 // A tick keeps its own immutable snapshot across an RVA hot-reload.
-                (h.base, Arc::clone(&h.rvas), batch)
+                (h.base, Arc::clone(&h.rvas), batch, crate::native_fitness::configuration_epoch())
             },
             None => {
                 MAIN_TICKS.store(tick, Ordering::Release);
@@ -2601,6 +2616,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     // so a cleared lock NEVER runs with a stale mask on the very same tick!
     let loops = LOOP_MASK.load(Ordering::Acquire);
     let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
+    if native_refill_mask(loops, loops_ex) != 0 {
+        crate::native_fitness::prepare_periodic_refills(base, &rvas, native_epoch);
+    }
 
     // 1b. Drain batched Give All Weapons queue smoothly (4 weapons/tick = zero frame hitch!).
     let wep_q_ms = if pending_weps || need_wep_equip {
@@ -2848,8 +2866,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
             step_jump_around(base, &rvas);
         }
         if (loops & LOOP_INF_CORES_SPECIAL) != 0 {
-            apply_ped_replenish_all_cores(base, &rvas);
-        } else if (loops & LOOP_INF_STAMINA) != 0 {
+            let mask = if crate::native_fitness::enabled(&rvas) { REFILL_ENGINE_ONLY } else { REFILL_ALL };
+            let _ = apply_survival_refill(base, &rvas, mask);
+        } else if (loops & LOOP_INF_STAMINA) != 0 && !crate::native_fitness::enabled(&rvas) {
             apply_ped_replenish_stamina_only(base, &rvas);
         }
         if (loops & LOOP_VEH_INF_FUEL) != 0 {
@@ -4677,7 +4696,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             spooner_grab_aimed(base, rvas);
         }
         MainThreadCmd::ReplenishAllCores => {
-            report_survival_refill(base, rvas, REFILL_ALL);
+            request_all_survival_refills(base, rvas);
         }
         MainThreadCmd::RefillSurvival(mask) => {
             report_survival_refill(base, rvas, mask);
@@ -10031,8 +10050,19 @@ fn report_survival_refill(base: u64, rvas: &RvaTable, requested: u8) {
 fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
     let _ = apply_survival_refill(base, rvas, REFILL_STAMINA);
 }
-fn apply_ped_replenish_all_cores(base: u64, rvas: &RvaTable) {
-    let _ = apply_survival_refill(base, rvas, REFILL_ALL);
+fn request_all_survival_refills(base: u64, rvas: &RvaTable) {
+    if !crate::native_fitness::enabled(rvas) {
+        report_survival_refill(base, rvas, REFILL_ALL);
+        return;
+    }
+    let action = crate::native_fitness::FitnessAction::RefillAllBars;
+    if let Err(reason) = crate::native_fitness::submit(base, rvas, action) {
+        crate::native_fitness::report_submit_error(action, reason);
+        return;
+    }
+    // Separate thread/backend for the remaining configured core/timer helpers.
+    // The engine issue mask is diagnostic, not native bar readback.
+    report_survival_refill(base, rvas, REFILL_ENGINE_ONLY);
 }
 
 /// Clears blood, dirt, and wound decals from the local player ped via `ped_clean_damage`.
@@ -12136,7 +12166,7 @@ fn apply_sky_launch_parachute(base: u64, rvas: &RvaTable) {
 fn apply_max_all_player_stats(base: u64, rvas: &RvaTable) {
     // Legacy action name retained for compatibility. Refilling resources is not
     // permanent fitness progression; do not modify unrelated combat config flags.
-    report_survival_refill(base, rvas, REFILL_ALL);
+    request_all_survival_refills(base, rvas);
 }
 
 /// Native 12-byte `MetaPedOutfitHandle` (`PedVariationSaveData + 0x70`, initialized by the configured RVA / the configured RVA).
@@ -13444,7 +13474,9 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
     }
 
     // Focus and armor loops are separate from health and the all-cores refill.
-    if LOOP_MASK.load(Ordering::Relaxed) & LOOP_INF_CORES_SPECIAL == 0 && tick % 10 == 0 {
+    if !crate::native_fitness::enabled(rvas)
+        && LOOP_MASK.load(Ordering::Relaxed) & LOOP_INF_CORES_SPECIAL == 0 && tick % 10 == 0
+    {
         let mut refill = 0;
         if ex & LOOP_EX_EAGLE_EYE != 0 { refill |= REFILL_FOCUS; }
         if ex & LOOP_EX_INF_ARMOR != 0 { refill |= REFILL_ARMOR; }
@@ -13709,6 +13741,16 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_periodic_refill_masks_keep_resources_separate() {
+        assert_eq!(native_refill_mask(0, 0), 0);
+        assert_eq!(native_refill_mask(0, LOOP_EX_EAGLE_EYE), REFILL_FOCUS);
+        assert_eq!(native_refill_mask(LOOP_INF_STAMINA, LOOP_EX_INF_ARMOR), REFILL_STAMINA | REFILL_ARMOR);
+        assert_eq!(native_refill_mask(LOOP_INF_CORES_SPECIAL, LOOP_EX_EAGLE_EYE), REFILL_NATIVE_BARS);
+        assert_eq!(REFILL_NATIVE_BARS & REFILL_ENGINE_ONLY, 0);
+        assert_eq!(REFILL_NATIVE_BARS | REFILL_ENGINE_ONLY, REFILL_ALL);
+    }
 
     #[test]
     fn survival_refill_availability_does_not_substitute_health_for_focus_or_stamina() {

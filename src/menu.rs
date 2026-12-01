@@ -3600,7 +3600,9 @@ impl MenyooState {
                 items.push(MenuItem::tag("Active Character", nf::active_character().filter(|_| native_active).map(nf::character_name).unwrap_or("Not detected").into(), "Automatically follows the current Story Mode character", true));
                 items.push(MenuItem::submenu("Fitness & Attributes", SubmenuId::FitnessStats, "Bar capacities and read-only Fitness level stats for the active character", true));
                 items.push(MenuItem::sep("---Resource Refills---"));
-                items.push(MenuItem::option("Refill All Survival Bars (Engine)", Action::ReplenishAllCores, "Request all mapped engine refills; does not increase permanent attributes", true));
+                items.push(MenuItem::option("Refill All Survival Bars", Action::ReplenishAllCores,
+                    if native_enabled { "Native Health/Stamina/Armor/Focus + separate engine cores/metabolism; see both results" } else { "Request all mapped engine refills; does not increase permanent attributes" },
+                    hook::is_installed() && (native_enabled || available != 0)));
                 for (flag, name, desc, native) in [
                     (hook::REFILL_HEALTH, "Refill Health", "Restore health", Some(F::RefillHealth)),
                     (hook::REFILL_ARMOR, "Refill Body Armor / Vest", "Restore equipped armor; does not spawn a vest", Some(F::SetArmor)),
@@ -3616,12 +3618,22 @@ impl MenyooState {
                         items.push(MenuItem::option(name, Action::RefillSurvival(flag), desc, available & flag != 0));
                     }
                 }
-                items.push(MenuItem::sep("---Infinite Resources (Engine)---"));
-                items.push(MenuItem::toggle("Infinite Body Armor", self.player_inf_armor, Action::ToggleInfArmor, "Repeat armor refill without enabling God Mode", available & hook::REFILL_ARMOR != 0));
-                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Legacy refill loop; turn it off when testing native multipliers", available & hook::REFILL_STAMINA != 0));
+                items.push(MenuItem::sep(if native_enabled { "---Infinite Resources (Native + Engine)---" } else { "---Infinite Resources (Engine)---" }));
+                items.push(MenuItem::toggle("Infinite Body Armor", self.player_inf_armor, Action::ToggleInfArmor,
+                    if native_enabled { "Refill equipped armor parts on idle script ticks" } else { "Repeat engine armor refill without God Mode" },
+                    self.player_inf_armor || native_active || available & hook::REFILL_ARMOR != 0));
+                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina,
+                    "Periodic refill; native stamina modifiers take priority when active",
+                    self.player_inf_stamina || native_active || available & hook::REFILL_STAMINA != 0));
                 items.push(MenuItem::submenu("Stamina Modifiers (Native)", SubmenuId::StaminaModifiers, "Adjust depletion/recharge without constantly refilling stamina", true));
-                items.push(MenuItem::toggle("Infinite Focus / Eagle Eye", self.player_eagle_eye, Action::ToggleEagleEye, "Periodic legacy engine Focus refill; separate from native one-shot refill", available & hook::REFILL_FOCUS != 0));
-                items.push(MenuItem::toggle("Infinite Cores & Special", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Periodically request all configured engine refills", true));
+                items.push(MenuItem::toggle("Infinite Focus / Eagle Eye", self.player_eagle_eye, Action::ToggleEagleEye,
+                    if native_enabled { "Refill enabled Focus slots on idle script ticks; does not unlock abilities" } else { "Periodic legacy engine Focus refill" },
+                    self.player_eagle_eye || native_active || available & hook::REFILL_FOCUS != 0));
+                items.push(MenuItem::toggle("Infinite Cores & Special", self.player_inf_cores_special, Action::ToggleInfCoresSpecial,
+                    "Periodically refill all available bars and mapped engine cores", self.player_inf_cores_special || native_active || available != 0));
+                if native_enabled {
+                    items.push(MenuItem::tag("Native Auto Refill", nf::periodic_refill_status(), "Verified/requested mask: health 01, armor 02, stamina 04, focus 20. Explicit jobs take priority.", true));
+                }
                 items.push(MenuItem::sep("---Temporary Buffs---"));
                 items.push(MenuItem::option("Apply All Buffs", Action::FitnessNative(F::AllBuffs { on: true }), "One script request: Health, Stamina and Focus", native_active));
                 items.push(MenuItem::option("Remove All Buffs", Action::FitnessNative(F::AllBuffs { on: false }), "May remove naturally acquired boosts", native_active));
@@ -5718,8 +5730,8 @@ impl MenyooState {
                 );
             }
             Action::ToggleInfStamina => {
-                if !self.player_inf_stamina && (!hook::is_installed() || hook::survival_refill_available(&self.rvas) & hook::REFILL_STAMINA == 0) {
-                    self.push_toast("Player Options", "Unavailable", "Stamina getter/refill RVAs and game hook required.", Duration::from_secs(4), false);
+                if !self.player_inf_stamina && (!hook::is_installed() || (!crate::native_fitness::enabled(&self.rvas) && hook::survival_refill_available(&self.rvas) & hook::REFILL_STAMINA == 0)) {
+                    self.push_toast("Player Options", "Unavailable", "Native backend or stamina refill RVAs, and game hook required.", Duration::from_secs(4), false);
                     return;
                 }
                 self.player_inf_stamina = !self.player_inf_stamina;
@@ -7524,8 +7536,8 @@ impl MenyooState {
                 }
             }
             Action::ToggleInfArmor => {
-                if !self.player_inf_armor && (!hook::is_installed() || hook::survival_refill_available(&self.rvas) & hook::REFILL_ARMOR == 0) {
-                    self.push_toast("Body Armor", "Unavailable", "Armor refill RVA and game hook required.", Duration::from_secs(4), false);
+                if !self.player_inf_armor && (!hook::is_installed() || (!crate::native_fitness::enabled(&self.rvas) && hook::survival_refill_available(&self.rvas) & hook::REFILL_ARMOR == 0)) {
+                    self.push_toast("Body Armor", "Unavailable", "Native backend or armor refill RVA, and game hook required.", Duration::from_secs(4), false);
                     return;
                 }
                 self.player_inf_armor = !self.player_inf_armor;
@@ -7544,15 +7556,12 @@ impl MenyooState {
                 }
             }
             Action::ToggleInfCoresSpecial => {
-                if !self.player_inf_cores_special && (!hook::is_installed() || hook::survival_refill_available(&self.rvas) == 0) {
+                if !self.player_inf_cores_special && (!hook::is_installed() || (!crate::native_fitness::enabled(&self.rvas) && hook::survival_refill_available(&self.rvas) == 0)) {
                     self.push_toast("Survival & Cores", "Unavailable", "No refill RVAs or main-thread hook.", Duration::from_secs(4), false);
                     return;
                 }
                 self.player_inf_cores_special = !self.player_inf_cores_special;
                 self.sync_hook_loops();
-                if self.player_inf_cores_special {
-                    let _ = hook::enqueue(MainThreadCmd::ReplenishAllCores);
-                }
                 self.push_toast("Survival & Cores", "Infinite Cores & Special", if self.player_inf_cores_special { "Periodic refill of available survival components requested." } else { "Infinite cores loop OFF." }, Duration::from_secs(3), false);
             }
             Action::ToggleNoWitnesses => {
@@ -8174,8 +8183,8 @@ impl MenyooState {
                 self.push_toast("Underwater", if self.player_scuba_dive { "Scuba Deep Dive ON" } else { "Scuba Mode OFF" }, if self.player_scuba_dive { "Infinite oxygen + hold W underwater for jet dive propulsion!" } else { "Normal diving restored." }, Duration::from_secs(3), false);
             }
             Action::ToggleEagleEye => {
-                if !self.player_eagle_eye && (!hook::is_installed() || hook::survival_refill_available(&self.rvas) & hook::REFILL_FOCUS == 0) {
-                    self.push_toast("Focus", "Unavailable", "Special component getter/refill RVA and hook required.", Duration::from_secs(4), false);
+                if !self.player_eagle_eye && (!hook::is_installed() || (!crate::native_fitness::enabled(&self.rvas) && hook::survival_refill_available(&self.rvas) & hook::REFILL_FOCUS == 0)) {
+                    self.push_toast("Focus", "Unavailable", "Native backend or special refill RVA, and game hook required.", Duration::from_secs(4), false);
                     return;
                 }
                 self.player_eagle_eye = !self.player_eagle_eye;

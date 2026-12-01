@@ -26,6 +26,7 @@ pub enum FitnessAction {
     Boost { kind: u8, on: bool },
     AllBuffs { on: bool },
     RefillFocus,
+    RefillAllBars,
     RefillStamina,
     ReadStaminaModifiers,
     ApplyStaminaModifiers { depletion: f32, recharge: f32 },
@@ -352,6 +353,64 @@ static REQUEST_PENDING: AtomicBool = AtomicBool::new(false);
 static CASH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CASH_COOLDOWN: Mutex<Option<Instant>> = Mutex::new(None);
 
+// The periodic service has no request-mailbox entry. Only the script detour
+// executes it, on idle ticks, under the same exclusion lock as explicit jobs.
+static PERIODIC_BASE: AtomicU64 = AtomicU64::new(0);
+static PERIODIC_EPOCH: AtomicU64 = AtomicU64::new(0);
+const PERIODIC_INTERVAL: Duration = Duration::from_millis(500);
+struct PeriodicRefillState {
+    epoch: u64,
+    last: Option<Instant>,
+    requested: u8,
+    verified: u8,
+    status: &'static str,
+}
+static PERIODIC_REFILL: Mutex<PeriodicRefillState> = Mutex::new(PeriodicRefillState {
+    epoch: 0, last: None, requested: 0, verified: 0, status: "Not run",
+});
+
+pub(crate) fn configuration_epoch() -> u64 { EPOCH.load(Ordering::Acquire) }
+
+pub(crate) fn prepare_periodic_refills(base: u64, r: &RvaTable, epoch: u64) {
+    if !enabled(r) || epoch != configuration_epoch() || !crate::hook::is_installed()
+        || crate::hook::active_native_refill_mask() == 0
+        || PERIODIC_EPOCH.load(Ordering::Acquire) == epoch
+        || AUTO_INSTALL_FAILED.load(Ordering::Acquire)
+    { return; }
+    // Installation is performed on the existing main-thread path, never from
+    // inside UpdateAll. If the mailbox is occupied, defer to a later tick.
+    let Ok(queue) = REQUEST.try_lock() else { return; };
+    if queue.is_some() || epoch != configuration_epoch() { return; }
+    if let Err(reason) = install_script_hook(base) {
+        AUTO_INSTALL_FAILED.store(true, Ordering::Release);
+        STATUS.store(7, Ordering::Release);
+        tracing::warn!(reason, "Periodic native refill hook unavailable");
+        return;
+    }
+    if epoch == configuration_epoch() {
+        PERIODIC_BASE.store(base, Ordering::Relaxed);
+        PERIODIC_EPOCH.store(epoch, Ordering::Release);
+    }
+}
+
+pub fn periodic_refill_status() -> String {
+    if !crate::hook::is_installed() || crate::hook::active_native_refill_mask() == 0 {
+        return "Off".into();
+    }
+    let epoch = configuration_epoch();
+    if PERIODIC_EPOCH.load(Ordering::Acquire) != epoch {
+        return if AUTO_INSTALL_FAILED.load(Ordering::Acquire) {
+            "Hook unavailable; try manual refill or reload".into()
+        } else { "Waiting for script hook".into() };
+    }
+    let Ok(state) = PERIODIC_REFILL.try_lock() else { return "Updating".into(); };
+    if state.epoch != epoch || state.last.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+        return "Waiting for idle script tick".into();
+    }
+    format!("{} (0x{:02X}/0x{:02X})", state.status, state.verified, state.requested)
+}
+
+
 #[derive(Clone, Copy)]
 pub struct CashDiagnostics {
     pub status: &'static str,
@@ -459,6 +518,7 @@ fn install_script_hook(base: u64) -> Result<(), &'static str> {
 
 pub fn clear() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
+    PERIODIC_EPOCH.store(0, Ordering::Release);
     if let Ok(mut q) = REQUEST.try_lock() {
         *q = None;
         REQUEST_PENDING.store(false, Ordering::Release);
@@ -544,6 +604,11 @@ extern "system" fn update_detour(collection: *mut c_void) {
     if !REQUEST_PENDING.load(Ordering::Acquire) {
         if STAMINA_MONITOR.load(Ordering::Acquire) {
             service_stamina_override();
+        }
+        if PERIODIC_EPOCH.load(Ordering::Acquire) != 0
+            && crate::hook::active_native_refill_mask() != 0
+        {
+            service_periodic_refills();
         }
         return;
     }
@@ -840,11 +905,12 @@ fn refill_armor(session: &Session, ped: [u64;2]) -> Result<&'static str,&'static
         let maximum = session.float(ARMOR_MAX,&[lo,hi,part])?;
         let actual = session.float(ARMOR_GET,&[lo,hi,part])?;
         if maximum > 0.0 && maximum <= 100_000.0 && actual >= 0.0 {
-            parts.push((part,maximum));
+            parts.push((part, maximum, actual));
         }
     }
     if parts.is_empty() { return Err("No equipped armor part with a valid capacity; equip a vest first."); }
-    for (part,maximum) in parts {
+    for (part, maximum, actual) in parts {
+        if actual >= maximum - (maximum * 0.01).max(0.01) { continue; }
         session.call(ARMOR_SET,&[lo,hi,maximum.to_bits() as u64,part],0)?;
         let actual = session.float(ARMOR_GET,&[lo,hi,part])?;
         if actual < maximum - (maximum * 0.01).max(0.01) {
@@ -866,7 +932,7 @@ fn focus_full(value: f32) -> bool {
     (0.99..=1.01).contains(&value)
 }
 
-fn refill_focus(session: &Session, ped: [u64; 2]) -> Result<&'static str, &'static str> {
+fn refill_focus(session: &Session, ped: [u64; 2], quiet: bool) -> Result<&'static str, &'static str> {
     session.preflight(&[FOCUS_ENABLED, FOCUS_GET, FOCUS_SET])?;
     let [lo, hi] = ped;
     let mut before = [None; FOCUS_SLOTS.len()];
@@ -875,13 +941,13 @@ fn refill_focus(session: &Session, ped: [u64; 2]) -> Result<&'static str, &'stat
         let enabled = session.flag(FOCUS_ENABLED, &[lo, hi, slot])?;
         if enabled {
             let value = session.float(FOCUS_GET, &[lo, hi, slot])?;
-            tracing::info!(slot, value, "Focus meter before refill");
+            if !quiet { tracing::info!(slot, value, "Focus meter before refill"); }
             if !normalized_focus(value) {
                 return Err("Focus meter scale not verified; see log.");
             }
             before[i] = Some(value);
         } else {
-            tracing::info!(slot, "Focus ability slot disabled; skipped");
+            if !quiet { tracing::info!(slot, "Focus ability slot disabled; skipped"); }
         }
     }
     if before.iter().all(Option::is_none) {
@@ -896,8 +962,10 @@ fn refill_focus(session: &Session, ped: [u64; 2]) -> Result<&'static str, &'stat
             session.call(FOCUS_SET, &[lo, hi, slot, 1.0f32.to_bits() as u64], 0)?;
             changed = true;
         }
-        let actual = session.float(FOCUS_GET, &[lo, hi, slot])?;
-        tracing::info!(slot, before = value, after = actual, "Focus meter refill readback");
+        let actual = if focus_full(value) { value } else {
+            session.float(FOCUS_GET, &[lo, hi, slot])?
+        };
+        if !quiet { tracing::info!(slot, before = value, after = actual, "Focus meter refill readback"); }
         verified &= focus_full(actual);
     }
     if !verified {
@@ -1152,6 +1220,108 @@ fn service_stamina_override() {
     }
 }
 
+fn refill_health(session: &Session, ped: [u64; 2]) -> Result<&'static str, &'static str> {
+    session.preflight(&[HEALTH_GET, HEALTH_MAX, HEALTH_SET])?;
+    let max = session.scalar(HEALTH_MAX, &ped)? as i32;
+    if !(1..=1_000_000).contains(&max) { return Err("Player max health unavailable."); }
+    let current = session.scalar(HEALTH_GET, &ped)? as i32;
+    if current <= 0 { return Err("Player dead or health unavailable; no resurrection attempted."); }
+    if current < max {
+        let [lo, hi] = ped;
+        session.call(HEALTH_SET, &[lo, hi, max as u64, 0, 0, 0, 0], 0)?;
+        if (session.scalar(HEALTH_GET, &ped)? as i32) < max {
+            return Err("Health readback did not reach maximum.");
+        }
+    }
+    Ok("Health refill verified.")
+}
+
+fn refill_stamina(session: &Session, ped: [u64; 2]) -> Result<&'static str, &'static str> {
+    session.preflight(&[STAMINA_GET, STAMINA_MAX, STAMINA_SET])?;
+    let max = session.float(STAMINA_MAX, &ped)?;
+    if max <= 0.0 || max > 100_000.0 { return Err("Stamina maximum unavailable."); }
+    let current = session.float(STAMINA_GET, &ped)?;
+    if current < 0.0 { return Err("Stamina readback unavailable."); }
+    if current < max * 0.98 {
+        let [lo, hi] = ped;
+        session.call(STAMINA_SET, &[lo, hi, 1.0f32.to_bits() as u64], 0)?;
+        if session.float(STAMINA_GET, &ped)? < max * 0.98 {
+            return Err("Stamina readback did not reach full.");
+        }
+    }
+    Ok("Stamina refill verified.")
+}
+
+// Independent resource actions: a missing armor vest or locked Focus must not
+// prevent Health/Stamina from being refilled. Only verified bits are reported.
+fn refill_bar_group(session: &Session, ped: [u64; 2], requested: u8, epoch: u64, periodic: bool) -> u8 {
+    use crate::hook::{REFILL_HEALTH, REFILL_STAMINA, REFILL_ARMOR, REFILL_FOCUS};
+    let mut verified = 0;
+    for flag in [REFILL_HEALTH, REFILL_STAMINA, REFILL_ARMOR, REFILL_FOCUS] {
+        if requested & flag == 0 { continue; }
+        if epoch != configuration_epoch() || !crate::hook::is_installed()
+            || session.ped() != Ok(ped)
+        { break; }
+        if periodic && crate::hook::active_native_refill_mask() & flag == 0 { continue; }
+        let result = match flag {
+            REFILL_HEALTH => refill_health(session, ped),
+            REFILL_STAMINA => refill_stamina(session, ped),
+            REFILL_ARMOR => refill_armor(session, ped),
+            REFILL_FOCUS => refill_focus(session, ped, periodic),
+            _ => continue,
+        };
+        if result.is_ok() { verified |= flag; }
+        if !periodic {
+            tracing::info!(flag, ?result, "Combined native refill resource result");
+        } else if let Err(reason) = result {
+            tracing::debug!(flag, reason, "Periodic resource not verified");
+        }
+    }
+    verified
+}
+
+fn service_periodic_refills() {
+    let epoch = configuration_epoch();
+    if PERIODIC_EPOCH.load(Ordering::Acquire) != epoch || !crate::hook::is_installed() { return; }
+    let mut requested = crate::hook::active_native_refill_mask();
+    if requested == 0 { return; }
+    // No mailbox reservation and no interaction with the game-owned reward
+    // state while explicit work is queued or a cash grant is uncertain.
+    let Ok(queue) = REQUEST.try_lock() else { return; };
+    if queue.is_some() || cash_busy() { return; }
+    let Ok(mut state) = PERIODIC_REFILL.try_lock() else { return; };
+    if state.epoch == epoch && state.last.is_some_and(|t| t.elapsed() < PERIODIC_INTERVAL) {
+        return;
+    }
+    // Don't override a captured stamina modifier; its restoration monitor
+    // takes priority and still runs when the periodic refill is enabled.
+    let stamina_reserved = STAMINA_STATE.try_lock().map(|s| s.saved.is_some()).unwrap_or(true);
+    if stamina_reserved { requested &= !crate::hook::REFILL_STAMINA; }
+    state.epoch = epoch;
+    state.last = Some(Instant::now());
+    let base = PERIODIC_BASE.load(Ordering::Relaxed);
+    let (verified, status) = if requested == 0 {
+        (0, "Stamina modifier active")
+    } else {
+        match Session::open(base).and_then(|s| s.ped().map(|ped| (s, ped))) {
+            Ok((session, ped)) => {
+                let verified = refill_bar_group(&session, ped, requested, epoch, true);
+                (verified, if verified == requested { "Verified" } else if verified == 0 {
+                    "Not verified"
+                } else { "Partial" })
+            }
+            Err(_) => (0, "Waiting for valid player"),
+        }
+    };
+    if epoch != configuration_epoch() { return; }
+    if (state.requested, state.verified, state.status) != (requested, verified, status) {
+        tracing::info!(requested, verified, status, "Periodic native refill status");
+    }
+    state.requested = requested;
+    state.verified = verified;
+    state.status = status;
+}
+
 fn run_action(session: &Session, action: FitnessAction, epoch: u64) -> Result<&'static str,&'static str> {
     // Restore can target the previous validated GUID, even while the new
     // protagonist is loading. All other actions resolve the current ped.
@@ -1159,7 +1329,6 @@ fn run_action(session: &Session, action: FitnessAction, epoch: u64) -> Result<&'
         return restore_stamina(session);
     }
     let ped = session.ped()?;
-    let [lo,hi] = ped;
     match action {
         FitnessAction::Probe => {
             *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1190,33 +1359,34 @@ fn run_action(session: &Session, action: FitnessAction, epoch: u64) -> Result<&'
             })
         }
         FitnessAction::RefillFocus => {
-            let result = refill_focus(session, ped);
+            let result = refill_focus(session, ped, false);
             // Preserve the refill result; a read-only diagnostic is independent.
             if let Err(reason) = probe_focus(session, ped) {
                 tracing::debug!(reason, "Post-refill Focus diagnostics unavailable");
             }
             result
         }
-        FitnessAction::RefillStamina => {
-            session.preflight(&[STAMINA_GET,STAMINA_MAX,STAMINA_SET])?;
-            let max = session.float(STAMINA_MAX,&ped)?;
-            if max <= 0.0 || max > 100_000.0 { return Err("Stamina maximum unavailable."); }
-            session.call(STAMINA_SET,&[lo,hi,1.0f32.to_bits() as u64],0)?;
-            if session.float(STAMINA_GET,&ped)? < max * 0.98 { return Err("Stamina readback did not reach full."); }
-            Ok("Stamina refill verified.")
+        FitnessAction::RefillAllBars => {
+            let requested = crate::hook::REFILL_NATIVE_BARS;
+            let verified = refill_bar_group(session, ped, requested, epoch, false);
+            tracing::info!(requested, verified, "Combined native refill mask");
+            if let Err(reason) = probe_focus(session, ped) {
+                tracing::debug!(reason, "Combined refill Focus diagnostics unavailable");
+            }
+            if verified == requested {
+                Ok("Health, Stamina, equipped Armor and enabled Focus verified.")
+            } else if verified != 0 {
+                Err("Partial native refill; see per-resource results in log. Armor/Focus may be unavailable.")
+            } else {
+                Err("No native resource verified; see per-resource results in log.")
+            }
         }
+        FitnessAction::RefillStamina => refill_stamina(session, ped),
         FitnessAction::ReadStaminaModifiers => inspect_stamina(session, ped),
         FitnessAction::ApplyStaminaModifiers { depletion, recharge } =>
             apply_stamina_modifiers(session, ped, [depletion, recharge], epoch),
         FitnessAction::RestoreStaminaModifiers => restore_stamina(session),
-        FitnessAction::RefillHealth => {
-            session.preflight(&[HEALTH_GET,HEALTH_MAX,HEALTH_SET])?;
-            let max = session.scalar(HEALTH_MAX,&ped)? as i32;
-            if !(1..=1_000_000).contains(&max) { return Err("Player max health unavailable."); }
-            session.call(HEALTH_SET,&[lo,hi,max as u64,0,0,0,0],0)?;
-            if (session.scalar(HEALTH_GET,&ped)? as i32) < max { return Err("Health readback did not reach maximum."); }
-            Ok("Health refill verified.")
-        }
+        FitnessAction::RefillHealth => refill_health(session, ped),
         FitnessAction::SetArmor => refill_armor(session,ped),
         FitnessAction::GrantCash(_) => Err("Cash request must use the transaction dispatcher."),
     }
