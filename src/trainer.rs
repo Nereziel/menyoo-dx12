@@ -554,6 +554,7 @@ pub struct RvaTable {
     /// Inventory item definition hash; not necessarily the currency definition hash.
     pub cash_item_type_hash: u32,
     pub experimental_fitness_native: u64,
+    /// Legacy TLS scan override, retained for config compatibility; normally zero.
     pub native_tls_probe_rva: u64,
     pub fitness_strength_stat_plus1: u64,
     pub fitness_cardio_stat_plus1: u64,

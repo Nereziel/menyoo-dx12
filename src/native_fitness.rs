@@ -2,10 +2,18 @@
 //! The documented handler RVAs are candidates, NOT direct C++ function entry points.
 //! Sources: https://github.com/ragetools/vi-natives (xboxsx-930)
 //! ABI and TLS/hash-stub research: https://github.com/RAGEngineer/GTAVI-Native-Database
-//! No native call is made unless the known PE, .text range, handler hash, TLS probe,
-//! and an already-active script context all validate. Never impersonate a scrThread.
+//! The Xbox VM and VIctory TLS layout are independently documented in ScriptHook VI:
+//! https://github.com/modpapi/scripthook-vi/tree/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6
+//! Require the known executable, matching handler hash and a local story script
+//! context. If needed, use the title's own balanced scope enter/leave on an
+//! instance belonging to this OS thread. Never steal another thread's TLS.
 use crate::trainer::{self, RvaTable, safe_read};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum FitnessAction {
@@ -38,15 +46,34 @@ pub struct FitnessSnapshot {
     pub maximum: [i32; 3],
 }
 static SNAPSHOT: Mutex<Option<FitnessSnapshot>> = Mutex::new(None);
-// Cache only the read-only TLS signature search result; revalidate before every invocation.
-static TLS_PROBE_CACHE: Mutex<Option<(u64, Option<u64>)>> = Mutex::new(None);
+// Latch an inconsistent scope for the rest of the process; a reload must not
+// hide an engine-context restoration problem.
+static CONTEXT_BROKEN: AtomicBool = AtomicBool::new(false);
+static CONTEXT_STATUS: AtomicU8 = AtomicU8::new(0);
+
+pub fn context_status() -> &'static str {
+    match CONTEXT_STATUS.load(Ordering::Acquire) {
+        1 => "Xbox TLS / VM layout verified",
+        2 => "Host TLS block unavailable",
+        3 => "No local story script instance",
+        4 => "Last call: existing script context",
+        5 => "Last call: engine script scope",
+        6 => "Unsupported TLS / VM layout",
+        7 => "Scope error - restart game",
+        8 => "Native handler hash mismatch",
+        9 => "Active TLS thread not locally owned",
+        _ => "Not checked",
+    }
+}
 
 pub fn snapshot() -> Option<FitnessSnapshot> {
     SNAPSHOT.try_lock().ok().and_then(|s| *s)
 }
 pub fn clear() {
     *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *TLS_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if !CONTEXT_BROKEN.load(Ordering::Acquire) {
+        CONTEXT_STATUS.store(0, Ordering::Release);
+    }
 }
 
 pub fn enabled(r: &RvaTable) -> bool {
@@ -107,86 +134,252 @@ fn text_range(base: u64) -> Option<CodeRange> {
     None
 }
 
-const TLS_PREFIX: [u8; 15] = [0x65,0x48,0x8B,0x04,0x25,0x58,0,0,0,0x48,0x8B,0,0x48,0x8B,0x90];
-const TLS_SUFFIX: [u8; 10] = [0x31,0xC0,0x48,0x85,0xD2,0x75,0x03,0x89,0x01,0xC3];
-fn tls_pattern(b: &[u8]) -> Option<u32> {
-    if b.len() < 29 || b[..15] != TLS_PREFIX || b[19..29] != TLS_SUFFIX { return None; }
-    let off = u32::from_le_bytes(b[15..19].try_into().ok()?);
-    (off != 0 && off <= 0x10_0000).then_some(off)
+// Exact locations on Xbox Series PE timestamp 0x6AF783D4. They are checked
+// against the VM's own save/set/restore sequence and both scope prologues.
+// ScriptHook VI research: script_call = 0x143DE1F10, scope_enter = 0x140066080,
+// scope_leave = 0x140065FD0 (preferred image base 0x140000000).
+const SCRIPT_CALL_RVA: u64 = 0x03DE_1F10;
+const VM_THUNK_RVA: u64 = 0x03DE_2540;
+const SCOPE_ENTER_RVA: u64 = 0x0006_6080;
+const SCOPE_LEAVE_RVA: u64 = 0x0006_5FD0;
+const THREAD_SLOT: u64 = 0x1478;
+const INSTANCE_SLOTS: u64 = 0xF80;
+const INSTANCE_VTABLE_RVA: u64 = 0x0655_EFE0;
+const STORY_THREAD_VTABLE_RVA: u64 = 0x0656_0430;
+const INSTANCE_OWNER_THREAD: u64 = 0x388;
+const INSTANCE_PROGRAM: u64 = 0x380;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TlsAccess {
+    Hardware,
+    HostThunk(u64),
 }
 
-fn discover_tls_probe(base: u64, text: CodeRange) -> Option<u64> {
-    let mut found = None;
-    let mut page = text.start;
-    while page.checked_add(29).is_some_and(|v| v <= text.end) {
-        // Read a page with overlap so a pattern crossing a boundary is not missed.
-        // A completely unreadable page cannot contain a readable candidate.
-        // Skip it rather than spending thousands of VirtualQuery calls on it.
-        if text.contains(page, 4096) && safe_read::<[u8; 4096]>((base + page) as usize).is_none() {
-            page += 4096;
-            continue;
-        }
-        // On the last/partially readable page, scan individual candidate addresses.
-        if text.contains(page, 4124) {
-            if let Some(bytes) = safe_read::<[u8; 4124]>((base + page) as usize) {
-                for (i, b) in bytes[..4096].iter().enumerate() {
-                    if *b == TLS_PREFIX[0] && tls_pattern(&bytes[i..i+29]).is_some() {
-                        if found.is_some() { return None; }
-                        found = Some(page + i as u64);
-                    }
-                }
-                page += 4096;
-                continue;
-            }
-        }
-        let end = (page + 4096).min(text.end - 28);
-        for at in page..end {
-            if safe_read::<u8>((base + at) as usize) == Some(TLS_PREFIX[0])
-                && safe_read::<[u8; 29]>((base + at) as usize).and_then(|b| tls_pattern(&b)).is_some()
-            {
-                if found.is_some() { return None; }
-                found = Some(at);
-            }
-        }
-        page += 4096;
-    }
-    found
-}
-
-fn tls_offset(base: u64, text: CodeRange, r: &RvaTable) -> Option<u32> {
-    let probe = if r.native_tls_probe_rva != 0 {
-        r.native_tls_probe_rva
-    } else {
-        let mut cache = TLS_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_base, found)) = *cache {
-            if cached_base == base { found? } else {
-                let found = discover_tls_probe(base, text);
-                *cache = Some((base, found));
-                found?
-            }
-        } else {
-            let found = discover_tls_probe(base, text);
-            *cache = Some((base, found));
-            found?
-        }
+fn executable_address(addr: u64) -> bool {
+    if addr < 0x10000 { return false; }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe {
+        VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
     };
-    if !text.contains(probe, 29) { return None; }
-    tls_pattern(&safe_read::<[u8; 29]>((base + probe) as usize)?)
+    n != 0 && mbi.State == MEM_COMMIT
+        && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+        && mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0
 }
 
-#[cfg(target_arch = "x86_64")]
-fn active_script_thread(offset: u32) -> bool {
-    let tls: usize;
-    // Windows x64 TEB: read the current thread TLS array, never modify it.
-    unsafe { core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls, options(nostack, readonly, preserves_flags)); }
-    let Some(slot0) = safe_read::<u64>(tls).filter(|&p| p > 0x10000) else { return false; };
-    let Some(holder) = slot0.checked_add(u64::from(offset)).and_then(|p| safe_read::<u64>(p as usize)).filter(|&p| p > 0x10000) else { return false; };
-    let Some(thread) = safe_read::<u64>((holder + 8) as usize).filter(|&p| p > 0x10000) else { return false; };
-    safe_read::<u8>((thread + 0x344) as usize).is_some_and(|state| state != 7)
-        && safe_read::<u64>((thread + 0x378) as usize).is_some_and(|p| p > 0x10000)
+fn decode_tls_access(site: u64, bytes: &[u8; 9]) -> Option<TlsAccess> {
+    if *bytes == [0x65,0x48,0x8B,0x04,0x25,0x58,0,0,0] {
+        return Some(TlsAccess::Hardware);
+    }
+    // VIctory replaces the 9-byte GS load with CALL rel32 and 4 bytes of NOPs.
+    // Accept the ordinary multi-byte NOP encodings, not arbitrary instructions.
+    let nop = matches!(&bytes[5..],
+        [0x0F,0x1F,0x40,0x00] | [0x66,0x0F,0x1F,0x00]
+        | [0x90,0x90,0x90,0x90] | [0x66,0x66,0x66,0x90]
+        | [0x66,0x90,0x66,0x90] | [0x90,0x90,0x66,0x90]
+        | [0x66,0x90,0x90,0x90] | [0x90,0x66,0x90,0x90]
+        | [0x0F,0x1F,0x04,0x00]);
+    if bytes[0] != 0xE8 || !nop { return None; }
+    let rel = i32::from_le_bytes(bytes[1..5].try_into().ok()?);
+    let target = site.checked_add(5)?.checked_add_signed(i64::from(rel))?;
+    (target >= 0x10000 && !(site..site.saturating_add(9)).contains(&target))
+        .then_some(TlsAccess::HostThunk(target))
 }
-#[cfg(not(target_arch = "x86_64"))]
-fn active_script_thread(_: u32) -> bool { false }
+
+fn checked_vm_layout(base: u64, text: CodeRange) -> bool {
+    const PREFIX: [u8;21] = [0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x30,0x48,0x8B,0x41,0x08,0x48,0x89,0xCE];
+    const SAVE_SET: [u8;18] = [0x4C,0x8B,0x30,0x4D,0x8B,0xA6,0x78,0x14,0,0,0x49,0x89,0xB6,0x78,0x14,0,0,0xE8];
+    const RESTORE: [u8;7] = [0x4D,0x89,0xA6,0x78,0x14,0,0];
+    const LEN: usize = (VM_THUNK_RVA - SCRIPT_CALL_RVA) as usize;
+    if !text.contains(SCRIPT_CALL_RVA, LEN as u64) || !text.contains(VM_THUNK_RVA, 1) {
+        return false;
+    }
+    let Some(code) = safe_read::<[u8;LEN]>((base + SCRIPT_CALL_RVA) as usize) else { return false; };
+    if code[..21] != PREFIX { return false; }
+    let mut matches = 0;
+    for (i, w) in code.windows(29).enumerate() {
+        if w[..18] != SAVE_SET || w[22..29] != RESTORE { continue; }
+        let rel = i32::from_le_bytes([w[18],w[19],w[20],w[21]]);
+        let target = (SCRIPT_CALL_RVA + i as u64 + 22).checked_add_signed(i64::from(rel));
+        if target == Some(VM_THUNK_RVA) { matches += 1; }
+    }
+    matches == 1
+}
+
+fn resolve_title_tls(base: u64, text: CodeRange, r: &RvaTable) -> Result<TlsAccess, &'static str> {
+    // The old whole-.text GS signature was not valid after the host rewrote it.
+    // Anchor on scope_leave's unchanged surrounding bytes and the VM sequence.
+    const HEAD: [u8;10] = [0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x20];
+    const TAIL: [u8;21] = [0x48,0x8B,0x71,0x10,0x48,0x89,0xCF,0x4C,0x8B,0x30,0x49,0x8B,0x86,0x78,0x14,0,0,0x80,0x78,0x11,0];
+    const ENTER_HEAD: [u8;17] = [0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x4C,0x8D,0x7C,0x24];
+    const ENTER_TAIL: [u8;16] = [0x49,0x89,0xCE,0x44,0x89,0xCB,0x4C,0x89,0xC7,0x48,0x89,0xD6,0x4C,0x89,0xF9,0xE8];
+    if !text.contains(SCOPE_LEAVE_RVA, 40) || !text.contains(SCOPE_ENTER_RVA, 34)
+        || !checked_vm_layout(base, text)
+    {
+        return Err("Xbox VM TLS save/restore layout mismatch.");
+    }
+    let leave = safe_read::<[u8;40]>((base + SCOPE_LEAVE_RVA) as usize)
+        .ok_or("Script scope-leave code unreadable.")?;
+    let enter = safe_read::<[u8;34]>((base + SCOPE_ENTER_RVA) as usize)
+        .ok_or("Script scope-enter code unreadable.")?;
+    if leave[..10] != HEAD || leave[19..40] != TAIL
+        || enter[..17] != ENTER_HEAD || enter[18..34] != ENTER_TAIL
+    {
+        return Err("Xbox script scope signatures do not match.");
+    }
+    if r.native_tls_probe_rva != 0 && r.native_tls_probe_rva != SCOPE_LEAVE_RVA + 10 {
+        tracing::warn!(legacy_probe = r.native_tls_probe_rva, "Ignoring obsolete TLS probe RVA; using checked scope-leave anchor");
+    }
+    let instruction: [u8;9] = leave[10..19].try_into().map_err(|_| "TLS instruction unavailable.")?;
+    let access = decode_tls_access(base + SCOPE_LEAVE_RVA + 10, &instruction)
+        .ok_or("Title TLS instruction is neither hardware GS load nor known VIctory thunk.")?;
+    if let TlsAccess::HostThunk(target) = access {
+        if !executable_address(target) { return Err("VIctory TLS thunk is not executable."); }
+        tracing::debug!(target, "Resolved title TLS via host thunk");
+    }
+    Ok(access)
+}
+
+impl TlsAccess {
+    #[cfg(target_arch = "x86_64")]
+    fn block(self) -> Option<u64> {
+        let array = match self {
+            Self::Hardware => {
+                let ptr: u64;
+                unsafe { core::arch::asm!("mov {}, gs:[0x58]", out(reg) ptr, options(nostack, readonly, preserves_flags)); }
+                ptr
+            }
+            Self::HostThunk(addr) => {
+                if !executable_address(addr) { return None; }
+                let get: extern "system" fn() -> u64 = unsafe { std::mem::transmute(addr as usize) };
+                get()
+            }
+        };
+        if array < 0x10000 { return None; }
+        safe_read::<u64>(array as usize).filter(|&p| p > 0x10000)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn block(self) -> Option<u64> { None }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalInstance {
+    slot: usize,
+    instance: u64,
+    thread: u64,
+    id: u32,
+}
+
+fn local_instance(base: u64, tls: u64, slot: usize) -> Option<LocalInstance> {
+    if slot >= 6 { return None; }
+    let instance = safe_read::<u64>(tls.checked_add(INSTANCE_SLOTS + 8 * slot as u64)? as usize)
+        .filter(|&p| p > 0x10000)?;
+    if safe_read::<u64>(instance as usize) != Some(base + INSTANCE_VTABLE_RVA)
+        || safe_read::<u32>((instance + 0x378) as usize) != Some(slot as u32)
+    { return None; }
+    let program = safe_read::<u64>((instance + INSTANCE_PROGRAM) as usize).filter(|&p| p > 0x10000)?;
+    let thread = safe_read::<u64>((instance + INSTANCE_OWNER_THREAD) as usize).filter(|&p| p > 0x10000)?;
+    if safe_read::<u64>(thread as usize) != Some(base + STORY_THREAD_VTABLE_RVA)
+        || safe_read::<u64>((thread + 8) as usize) != Some(instance)
+        || safe_read::<u64>((thread + 0x20) as usize) != Some(program)
+        || !matches!(safe_read::<u8>((thread + 0x10) as usize), Some(1 | 2))
+    { return None; }
+    Some(LocalInstance { slot, instance, thread, id: safe_read::<u32>((instance + 0x348) as usize)? })
+}
+
+#[repr(C, align(16))]
+struct ScopeBuffer([u8; 0x80]);
+
+struct OwnedScope {
+    leave: extern "system" fn(*mut ScopeBuffer),
+    buffer: Box<ScopeBuffer>,
+    tls: u64,
+    thread: u64,
+    previous: u64,
+}
+impl Drop for OwnedScope {
+    fn drop(&mut self) {
+        // scope_leave assumes that its own thread is still installed. If the
+        // engine unexpectedly changed it, do not act on somebody else's context.
+        if safe_read::<u64>((self.tls + THREAD_SLOT) as usize) != Some(self.thread) {
+            CONTEXT_BROKEN.store(true, Ordering::Release);
+            CONTEXT_STATUS.store(7, Ordering::Release);
+            tracing::error!("Fitness script scope lost its active thread; restart game");
+            return;
+        }
+        (self.leave)(&mut *self.buffer);
+        if safe_read::<u64>((self.tls + THREAD_SLOT) as usize) != Some(self.previous) {
+            CONTEXT_BROKEN.store(true, Ordering::Release);
+            CONTEXT_STATUS.store(7, Ordering::Release);
+            tracing::error!("Fitness script scope did not restore previous TLS; restart game");
+        }
+    }
+}
+
+struct ScriptContext {
+    base: u64,
+    tls: u64,
+    local: LocalInstance,
+    _scope: Option<OwnedScope>,
+}
+
+impl ScriptContext {
+    fn open(base: u64, text: CodeRange, r: &RvaTable) -> Result<Self, &'static str> {
+        if CONTEXT_BROKEN.load(Ordering::Acquire) { return Err("Previous script scope restoration failed; restart game."); }
+        let access = resolve_title_tls(base, text, r).inspect_err(|_| CONTEXT_STATUS.store(6, Ordering::Release))?;
+        CONTEXT_STATUS.store(1, Ordering::Release);
+        let tls = access.block().ok_or_else(|| {
+            CONTEXT_STATUS.store(2, Ordering::Release);
+            "Title TLS block unavailable on current game thread."
+        })?;
+        let previous = safe_read::<u64>((tls + THREAD_SLOT) as usize)
+            .ok_or("Title TLS current script slot unreadable.")?;
+        let local: Vec<LocalInstance> = (0..6).filter_map(|i| local_instance(base, tls, i)).collect();
+
+        if previous != 0 {
+            let selected = local.iter().find(|i| i.thread == previous).copied().ok_or_else(|| {
+                CONTEXT_STATUS.store(9, Ordering::Release);
+                "Active script is not a validated local Story Mode instance."
+            })?;
+            CONTEXT_STATUS.store(4, Ordering::Release);
+            return Ok(Self { base, tls, local: selected, _scope: None });
+        }
+
+        // Only use a script instance that belongs to the calling thread. Never
+        // scan global script threads or write the TLS slot manually.
+        let Some(selected) = local.first().copied() else {
+            CONTEXT_STATUS.store(3, Ordering::Release);
+            tracing::warn!(?access, "No valid local story script instance; a script tick integration is required");
+            return Err("No local story script instance on main hook; script tick hook needed.");
+        };
+        let enter: extern "system" fn(u64, u64, *mut ScopeBuffer, bool, u32) =
+            unsafe { std::mem::transmute((base + SCOPE_ENTER_RVA) as usize) };
+        let leave: extern "system" fn(*mut ScopeBuffer) =
+            unsafe { std::mem::transmute((base + SCOPE_LEAVE_RVA) as usize) };
+        let mut scope = OwnedScope {
+            leave, buffer: Box::new(ScopeBuffer([0;0x80])), tls,
+            thread: selected.thread, previous,
+        };
+        enter(selected.instance, selected.thread, &mut *scope.buffer, true, selected.id);
+        // Keep the scope storage at a stable address until leave has run.
+        let context = Self { base, tls, local: selected, _scope: Some(scope) };
+        if !context.is_current() {
+            CONTEXT_BROKEN.store(true, Ordering::Release);
+            CONTEXT_STATUS.store(7, Ordering::Release);
+            return Err("Engine scope failed to activate validated story thread; restart game.");
+        }
+        CONTEXT_STATUS.store(5, Ordering::Release);
+        tracing::debug!(slot = selected.slot, id = selected.id, ?access, "Fitness native using local engine script scope");
+        Ok(context)
+    }
+
+    fn is_current(&self) -> bool {
+        safe_read::<u64>((self.tls + THREAD_SLOT) as usize) == Some(self.local.thread)
+            && local_instance(self.base, self.tls, self.local.slot).is_some_and(|x| {
+                x.instance == self.local.instance && x.thread == self.local.thread && x.id == self.local.id
+            })
+    }
+}
 
 /// Check the native stub's own embedded hash on its negative-argument-count branch.
 /// The branch target must stay forward, within the title executable section.
@@ -222,13 +415,13 @@ fn stub_hash(base: u64, text: CodeRange, rva: u64) -> Option<u64> {
 struct Context {
     args: *mut u64,
     result: *mut u64,
-    arg_count: i32,
-    reserved: u32,
+    arg_count: u32,
+    return_count: u32,
 }
 #[repr(align(16))]
 struct Aligned<const N: usize>([u64; N]);
 
-struct Session { base: u64, text: CodeRange, tls: u32 }
+struct Session { base: u64, text: CodeRange, script: ScriptContext }
 impl Session {
     fn open(base: u64, r: &RvaTable) -> Result<Self, &'static str> {
         if !enabled(r) { return Err("Experimental fitness natives disabled in rvas.json."); }
@@ -236,11 +429,11 @@ impl Session {
         let text = text_range(base).ok_or("Title executable section unavailable.")?;
         // Reject an incompatible handler table before scanning the entire executable.
         if stub_hash(base, text, CURRENT_CHAR.0) != Some(CURRENT_CHAR.1) {
+            CONTEXT_STATUS.store(8, Ordering::Release);
             return Err("Current-character native hash mismatch; this handler table is not compatible.");
         }
-        let tls = tls_offset(base, text, r).ok_or("Unique script TLS signature not found; configure native_tls_probe_rva.")?;
-        if !active_script_thread(tls) { return Err("No active scrThread in this hook; no native called."); }
-        Ok(Self { base, text, tls })
+        let script = ScriptContext::open(base, text, r)?;
+        Ok(Self { base, text, script })
     }
 
     fn handler(&self, native: (u64, u64)) -> Result<u64, &'static str> {
@@ -250,17 +443,18 @@ impl Session {
         Ok(self.base + native.0)
     }
 
-    fn call(&self, native: (u64, u64), args: &[u64]) -> Result<[u64; 4], &'static str> {
-        if args.len() > 32 || !active_script_thread(self.tls) {
-            return Err("No active script context for native call.");
+    fn call(&self, native: (u64, u64), args: &[u64], return_count: u32) -> Result<[u64; 4], &'static str> {
+        if args.len() > 32 || return_count > 4 || !self.script.is_current() {
+            return Err("No validated active script context for native call.");
         }
         let address = self.handler(native)?;
         let mut a = Aligned([0u64; 32]);
         a.0[..args.len()].copy_from_slice(args);
         let mut result = Aligned([u64::MAX; 4]);
         let mut ctx = Context {
-            args: a.0.as_mut_ptr(), result: result.0.as_mut_ptr(),
-            arg_count: args.len() as i32, reserved: 0,
+            args: a.0.as_mut_ptr(),
+            result: if return_count == 0 { std::ptr::null_mut() } else { result.0.as_mut_ptr() },
+            arg_count: args.len() as u32, return_count,
         };
         let handler: extern "system" fn(*mut Context) =
             unsafe { std::mem::transmute(address as usize) };
@@ -268,7 +462,7 @@ impl Session {
         Ok(result.0)
     }
     fn scalar(&self, native: (u64,u64), args: &[u64]) -> Result<u32, &'static str> {
-        let v = self.call(native, args)?[0] as u32;
+        let v = self.call(native, args, 1)?[0] as u32;
         if v == u32::MAX { Err("Native returned no usable scalar.") } else { Ok(v) }
     }
     fn character(&self) -> Result<u32, &'static str> {
@@ -278,7 +472,7 @@ impl Session {
     }
     fn ped(&self) -> Result<[u64; 2], &'static str> {
         let _ = self.character()?;
-        let ret = self.call(PED_ID, &[])?;
+        let ret = self.call(PED_ID, &[], 2)?;
         if (ret[0] == 0 && ret[1] == 0) || ret[..2].contains(&u64::MAX) {
             return Err("Native local player GUID unavailable.");
         }
@@ -349,7 +543,7 @@ pub fn run(base: u64, r: &RvaTable, action: FitnessAction) -> Result<&'static st
                     return Err("Fitness value or maximum changed; refresh probe before retrying.");
                 }
                 if target != s.current[i] {
-                    session.call(STAT_SET, &[u64::from(s.character), u64::from(slot), target as u64])?;
+                    session.call(STAT_SET, &[u64::from(s.character), u64::from(slot), target as u64], 0)?;
                     if session.get_stat(s.character, slot)? != target {
                         let _ = session.probe();
                         return Err("Stat readback mismatch; earlier writes may have applied.");
@@ -362,7 +556,7 @@ pub fn run(base: u64, r: &RvaTable, action: FitnessAction) -> Result<&'static st
         FitnessAction::Boost { kind, on } => {
             let native = *BOOSTS.get(usize::from(kind)).ok_or("Invalid buff type.")?;
             let [lo, hi] = session.ped()?;
-            session.call(native, &[lo, hi, u64::from(on), 1])?;
+            session.call(native, &[lo, hi, u64::from(on), 1], 0)?;
             Ok(if on { "Buff enable native issued; verify in-game buff icon." } else { "Buff disable native issued; verify in-game buff icon." })
         }
         FitnessAction::RefillFocus => {
@@ -370,7 +564,7 @@ pub fn run(base: u64, r: &RvaTable, action: FitnessAction) -> Result<&'static st
             let old = f32::from_bits(session.scalar(FOCUS_GET, &[lo, hi, 0])?);
             if !(0.0..=1.01).contains(&old) { return Err("Focus meter scale not verified."); }
             if old < 0.99 {
-                session.call(FOCUS_SET, &[lo, hi, 0, u64::from(1.0f32.to_bits())])?;
+                session.call(FOCUS_SET, &[lo, hi, 0, u64::from(1.0f32.to_bits())], 0)?;
             }
             let new = f32::from_bits(session.scalar(FOCUS_GET, &[lo, hi, 0])?);
             if !(0.99..=1.01).contains(&new) { return Err("Focus meter readback did not reach full."); }
@@ -379,7 +573,7 @@ pub fn run(base: u64, r: &RvaTable, action: FitnessAction) -> Result<&'static st
         FitnessAction::SetArmor => {
             if !(1..=1000).contains(&r.fitness_armor_amount) { return Err("Set a verified armor amount in rvas.json first."); }
             let [lo, hi] = session.ped()?;
-            session.call(ARMOR_SET, &[lo, hi, r.fitness_armor_amount])?;
+            session.call(ARMOR_SET, &[lo, hi, r.fitness_armor_amount], 0)?;
             Ok("Armor setter issued; check armor meter/vest in game.")
         }
     }
@@ -392,7 +586,10 @@ mod tests {
     fn native_context_layout_and_scalar_cells() {
         assert_eq!(std::mem::size_of::<Context>(), 24);
         assert_eq!(std::mem::offset_of!(Context, arg_count), 16);
+        assert_eq!(std::mem::offset_of!(Context, return_count), 20);
         assert_eq!(std::mem::align_of::<Aligned<32>>(), 16);
+        assert_eq!(std::mem::size_of::<ScopeBuffer>(), 0x80);
+        assert_eq!(std::mem::align_of::<ScopeBuffer>(), 16);
     }
     #[test]
     fn fitness_mapping_requires_unique_explicit_candidate() {
@@ -413,15 +610,16 @@ mod tests {
         assert_eq!(progress_target(0, 0, false), None);
     }
     #[test]
-    fn character_hash_and_tls_probe_layout() {
+    fn character_hash_and_host_tls_instruction() {
         assert_eq!(joaat("player_jason"), 0x072B3FF4);
         assert_eq!(joaat("player_lucia"), 0xD058819F);
-        let mut pattern = [0u8; 29];
-        pattern[..15].copy_from_slice(&TLS_PREFIX);
-        pattern[15..19].copy_from_slice(&0x1234u32.to_le_bytes());
-        pattern[19..].copy_from_slice(&TLS_SUFFIX);
-        assert_eq!(tls_pattern(&pattern), Some(0x1234));
-        pattern[0] = 0;
-        assert_eq!(tls_pattern(&pattern), None);
+        assert_eq!(decode_tls_access(0x20000, &[0x65,0x48,0x8B,0x04,0x25,0x58,0,0,0]), Some(TlsAccess::Hardware));
+        let mut patched = [0xE8,0,0,0,0,0x0F,0x1F,0x40,0];
+        patched[1..5].copy_from_slice(&0x1000i32.to_le_bytes());
+        assert_eq!(decode_tls_access(0x20000, &patched), Some(TlsAccess::HostThunk(0x21005)));
+        patched[1..5].copy_from_slice(&(-0x1000i32).to_le_bytes());
+        assert_eq!(decode_tls_access(0x20000, &patched), Some(TlsAccess::HostThunk(0x1F005)));
+        patched[8] = 0xCC;
+        assert_eq!(decode_tls_access(0x20000, &patched), None);
     }
 }

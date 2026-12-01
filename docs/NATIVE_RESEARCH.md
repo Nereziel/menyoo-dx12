@@ -58,3 +58,7 @@ Cells = argument / return cells; confidence labels are upstream assessments. Typ
 ## Validation
 
 No additional runtime calls or game/save changes. This is a limited shortlist, not the full upstream database. All selected declarations contained required research fields.
+
+## VIctory TLS update
+
+The original RAGEngineer TLS holder signature does not survive the VIctory host's instruction rewriting in this environment. See the [ScriptHook VI Xbox VM profile](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/src/games/gta6/gta6_profile.cpp) and [VM context layout](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/src/core/native_context.h). Menyoo's updated experimental bridge checks title TLS +0x1478, the scope-leave TLS load (hardware or host thunk), and local story instance ownership before invocation; it also supplies the native return-cell count. See [Known issues](KNOWN_ISSUES.md#victory-tls-compatibility). No game tests yet.

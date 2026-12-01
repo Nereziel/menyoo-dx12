@@ -3440,9 +3440,10 @@ impl MenyooState {
                 use crate::native_fitness::{self as nf, FitnessAction as F};
                 let active = nf::enabled(&self.rvas) && hook::is_installed();
                 let snap = if active { nf::snapshot() } else { None };
-                items.push(MenuItem::tag("Native Backend", if active { "Opt-in / unverified".into() } else { "Disabled".into() }, "Requires experimental_fitness_native=1, matching title/native hashes and active script TLS", true));
+                items.push(MenuItem::tag("Native Backend", if active { "Opt-in / unverified".into() } else { "Disabled".into() }, "Requires experimental_fitness_native=1, matching Xbox VM and native handler hashes", true));
+                items.push(MenuItem::tag("Last Script Context", nf::context_status().into(), "VIctory title TLS and local story script context diagnostics", true));
                 items.push(MenuItem::tag("Last Character", snap.map(|s| nf::character_name(s.character)).unwrap_or("Not read").into(), "Refresh after switching between Jason and Lucia", true));
-                items.push(MenuItem::option("Read Fitness Candidate Slots", Action::FitnessNative(F::Probe), "Read-only scan of slots 0,1,3 with maxima 30,31,33; first TLS scan may briefly hitch", active));
+                items.push(MenuItem::option("Read Fitness Candidate Slots", Action::FitnessNative(F::Probe), "Read-only candidate slots 0,1,3 and maxima 30,31,33 via checked title script context", active));
                 for (i, slot) in [0u32, 1, 3].into_iter().enumerate() {
                     let mapped = (0..3).find(|&kind| nf::mapped_slot(&self.rvas, kind) == Some(i));
                     let name = mapped.map(|kind| nf::NAMES[kind]).unwrap_or("Unmapped");
