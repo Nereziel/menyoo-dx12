@@ -726,6 +726,7 @@ pub fn last_confirmed_skin_hash64() -> u64 {
 }
 
 pub(crate) fn complete_native_skin_swap(hash: u64) {
+    clear_physique_state();
     LAST_CONFIRMED_SKIN_HASH64.store(hash, Ordering::Release);
     DIAG_CASH_VALID.store(0, Ordering::Release);
     PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
@@ -9237,6 +9238,7 @@ fn finish_ped_spawn_now(
                     if hash64 == ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) {
                         ORIG_PLAYER_SKIN_HASH64.store(0, Ordering::Relaxed);
                     }
+                    clear_physique_state();
                     LAST_CONFIRMED_SKIN_HASH64.store(hash64, Ordering::Release);
                     PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
                 } else {
@@ -13997,6 +13999,42 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physique_morph_replay_keeps_latest_value_per_axis() {
+        let mut writes = Vec::new();
+        remember_morph(&mut writes, 11, 0.25);
+        remember_morph(&mut writes, 22, 1.0);
+        remember_morph(&mut writes, 11, -0.5);
+        remember_morph(&mut writes, 0, 0.0);
+        remember_morph(&mut writes, 33, f32::NAN);
+        assert_eq!(writes, vec![(11, -0.5), (22, 1.0)]);
+    }
+
+    #[test]
+    fn physique_sliders_do_not_write_unrelated_axes() {
+        let axes = trainer::BodyMorphAxes {
+            fat_ids: vec![1], belly_ids: vec![2], muscle_ids: vec![3],
+            ..Default::default()
+        };
+        let ns = 0x8332_88fbu64 << 32;
+        let mut fat = Vec::new();
+        assert_eq!(build_fat_writes(&axes, &mut fat, -2.0), Ok(-1.5));
+        assert_eq!(fat, vec![(ns | 1, -1.5), (ns | 2, 0.0)]);
+        let mut muscle = Vec::new();
+        assert_eq!(build_muscle_writes(&axes, &mut muscle, 3.0), Ok(2.0));
+        assert_eq!(muscle, vec![(ns | 3, 2.0)]);
+        assert!(build_muscle_writes(&trainer::BodyMorphAxes::default(), &mut muscle, 0.0).is_err());
+    }
+
+    #[test]
+    fn physique_target_includes_model_and_config_epoch() {
+        let ped = EntityIdentity { ptr: 0x10000, entity_id: 1, vtable: 0x20000, kind: 3 };
+        let target = PhysiqueTarget { base: 0x140000000, epoch: 5, ped, model: 6 };
+        assert_ne!(target, PhysiqueTarget { model: 7, ..target });
+        assert_ne!(target, PhysiqueTarget { epoch: 6, ..target });
+        assert_ne!(target, PhysiqueTarget { ped: EntityIdentity { entity_id: 2, ..ped }, ..target });
+    }
 
     #[test]
     fn population_native_override_respects_disable_and_default() {

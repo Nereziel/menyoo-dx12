@@ -793,6 +793,63 @@ pub struct MenuItem {
     pub action: Action,
 }
 
+// is_live is an informational rendering flag elsewhere in the menu.
+// Only explicitly availability-gated features turn a missing backend into
+// a non-actionable tag. Do not globally disable offline/visual options.
+fn gate_schema13_item(item: &mut MenuItem, rvas: &trainer::RvaTable) {
+    let native_population = hook::is_installed() && crate::native_fitness::population_enabled(rvas);
+    let available = match item.action {
+        Action::AdjustPedDensity | Action::ToggleDisableAllNpcs | Action::ToggleDecreasePeds =>
+            rvas.loaded && (native_population || [
+                rvas.ped_density_mult_1, rvas.ped_density_mult_2, rvas.ped_density_mult_3,
+                rvas.ped_density_mult_4, rvas.ped_density_mult_5, rvas.ped_density_mult_6,
+            ].into_iter().any(|rva| rva != 0)),
+        Action::AdjustVehDensity | Action::ToggleDisableAllTraffic | Action::ToggleDecreaseVehs =>
+            rvas.loaded && (native_population || rvas.veh_density_mult_1 != 0 || rvas.veh_density_mult_2 != 0),
+        Action::AdjustBodyFat | Action::AdjustBodyMuscle | Action::AdjustBodyPhysiqueScale
+        | Action::ToggleLockPhysique | Action::ApplyPhysiqueQuickPreset(_)
+        | Action::CycleNativeBodyPreset | Action::ApplyNativeBodyPreset | Action::ResetBodyPhysique
+        | Action::AdjustLodScale | Action::SetLodScalePreset(_)
+        | Action::BecomePlayerSkin(_) | Action::RestoreOriginalSkin
+        | Action::OpenTextPrompt(TextPromptKind::CustomSkinHash) => item.is_live,
+        _ => return,
+    };
+    if !available {
+        item.action = Action::None;
+        item.right = ItemRight::Tag("Unavailable".into());
+        item.is_live = false;
+    }
+}
+
+#[cfg(test)]
+mod schema13_availability_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_physique_is_not_actionable() {
+        let mut item = MenuItem::slider("Fat", "Not set".into(), Action::AdjustBodyFat, "", false);
+        gate_schema13_item(&mut item, &trainer::RvaTable::default());
+        assert!(matches!(item.action, Action::None));
+        assert!(matches!(item.right, ItemRight::Tag(_)));
+    }
+
+    #[test]
+    fn mapped_population_keeps_action_without_optional_native() {
+        let mut item = MenuItem::slider("Ped Density", "1.00x".into(), Action::AdjustPedDensity, "", true);
+        let r = trainer::RvaTable { loaded: true, ped_density_mult_1: 1, ..Default::default() };
+        gate_schema13_item(&mut item, &r);
+        assert!(matches!(item.action, Action::AdjustPedDensity));
+        assert!(matches!(item.right, ItemRight::Slider { adjustable: true, .. }));
+    }
+
+    #[test]
+    fn missing_population_is_not_actionable() {
+        let mut item = MenuItem::option("Traffic", Action::ToggleDisableAllTraffic, "", true);
+        gate_schema13_item(&mut item, &trainer::RvaTable::default());
+        assert!(matches!(item.action, Action::None));
+    }
+}
+
 impl MenuItem {
     fn submenu(label: &str, sub: SubmenuId, desc: &str, is_live: bool) -> Self {
         Self {
@@ -5415,6 +5472,9 @@ impl MenyooState {
                 items.push(MenuItem::option("Preset: Numpad Flight", Action::ApplyFreeCamPreset(4), "Num8/Num2/Num4/Num6 + Num9/Num3 + Num+", true));
                 items.push(MenuItem::option("Reset FreeCam Keybinds", Action::ResetFreeCamBinds, "Restore default WASD + Space/Ctrl + Shift (Toggle: None)", true));
             }
+        }
+        for item in &mut items {
+            gate_schema13_item(item, &self.rvas);
         }
         items
     }
