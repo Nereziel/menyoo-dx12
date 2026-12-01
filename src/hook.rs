@@ -8167,7 +8167,7 @@ fn step_veh_power_boost(base: u64, rvas: &RvaTable) {
         return;
     };
     let len = fwd[0].hypot(fwd[1]);
-    if len > 0.1 {
+    if len.is_finite() && len > 0.1 {
         let nx = fwd[0] / len;
         let ny = fwd[1] / len;
         let max_spd = f32::from_bits(VEH_MAX_SPEED_BITS.load(Ordering::Relaxed)).clamp(20.0, 220.0);
@@ -11883,16 +11883,16 @@ fn maintain_grip(base: u64, rvas: &RvaTable, record: &GripOverride, mult: f32, l
     if &record.layout != layout || !record.actor.is_live(base, rvas) { return Err("Grip topology changed before write"); }
     // Read every desired value before any writes to avoid a partial update
     // caused by an unreadable or non-finite base-grip field.
-    let mut wanted = Vec::with_capacity(layout.axles.len());
+    let mut wanted = [[0u32; 4]; 16];
     for (i, &axle) in layout.axles.iter().enumerate() {
         if !grip_axle_matches(layout, i) { return Err("Axle topology changed"); }
         let base_grip = trainer::safe_read::<f32>((axle + 0x3c) as usize)
             .filter(|v| v.is_finite() && *v > 0.001).ok_or("Base grip unavailable")?;
         let scaled = base_grip * mult;
         if !scaled.is_finite() { return Err("Invalid scaled grip"); }
-        wanted.push([scaled.to_bits(); 4]);
+        wanted[i] = [scaled.to_bits(); 4];
     }
-    for (i, words) in wanted.into_iter().enumerate() {
+    for (i, words) in wanted.into_iter().take(layout.axles.len()).enumerate() {
         if !record.actor.is_live(base, rvas) { return Err("Grip actor changed during write"); }
         write_grip_axle(layout, i, words)?;
     }
@@ -13545,34 +13545,55 @@ fn apply_vehicle_extra(base: u64, rvas: &RvaTable, extra_id: u32, enable: bool) 
     apply_vehicle_mod_bit(base, rvas, bit, enable);
 }
 
-/// Native Vehicle Gravity Float (`0.0` Zero-G, `2.45` Moon, `9.8` Earth, `29.4` 3x Downforce)!
+// The boolean fallback only expresses enabled/disabled gravity, not a
+// numerical gravity setting. Never report Moon/Heavy as applied via it.
+fn binary_gravity_request(g: f32) -> Option<bool> {
+    if !g.is_finite() { None }
+    else if g.abs() < 0.001 { Some(false) }
+    else if (g - 9.8).abs() < 0.001 { Some(true) }
+    else { None }
+}
+
 fn apply_vehicle_gravity_float(base: u64, rvas: &RvaTable, g: f32) {
-    let clamped = g.clamp(0.0, 35.0);
-    DIAG_VEH_GRAVITY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    if !g.is_finite() || !(0.0..=35.0).contains(&g) {
+        report_trainer_notice("Vehicle Gravity", "Invalid gravity request.", false);
+        return;
+    }
+    let Some(actor) = actor_alpha_target(base, rvas, 2, crate::native_fitness::configuration_epoch()) else {
+        report_trainer_notice("Vehicle Gravity", "No verified vehicle target.", false);
         return;
     };
-    if rvas.fn_get_veh_engine_comp != 0
-        && rvas.fn_veh_set_gravity_float != 0
-        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    if let (Some(get_addr), Some(set_addr)) =
+        (check(rvas.fn_get_veh_engine_comp), check(rvas.fn_veh_set_gravity_float))
     {
-        let get_eng: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
-        let comp = get_eng(ent_id);
-        if comp > 0x10000 {
+        let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(get_addr) };
+        let comp = get(actor.identity.entity_id);
+        if comp > 0x10000 && actor.is_live(base, rvas) && get(actor.identity.entity_id) == comp {
+            let set: extern "system" fn(u64, f32) = unsafe { std::mem::transmute(set_addr) };
+            set(comp, g);
             DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
-            let set_g: extern "system" fn(u64, f32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_float) as usize) };
-            set_g(comp, clamped);
+            DIAG_VEH_GRAVITY_BITS.store(g.to_bits(), Ordering::Relaxed);
+            report_trainer_notice("Vehicle Gravity", "Numeric gravity call issued; no verified getter.", true);
             return;
         }
     }
-    if rvas.fn_veh_set_gravity_enabled != 0
-        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    let Some(enabled) = binary_gravity_request(g) else {
+        report_trainer_notice("Vehicle Gravity", "Numeric gravity handler unavailable; on/off fallback cannot apply this preset.", false);
+        return;
+    };
+    if let Some(addr) = check(rvas.fn_veh_set_gravity_enabled)
+        && check(rvas.fn_get_script_handle_for_entity).is_some()
+        && let Some(h) = get_entity_script_handle(base, rvas, actor.identity.ptr)
+        && actor.is_live(base, rvas)
     {
-        let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_enabled) as usize) };
-        f(&h, u8::from(clamped > 0.1));
+        let set: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe { std::mem::transmute(addr) };
+        set(&h, u8::from(enabled));
+        // Diagnostic stores the issued request, not the actual gravity value.
+        DIAG_VEH_GRAVITY_BITS.store(g.to_bits(), Ordering::Relaxed);
+        report_trainer_notice("Vehicle Gravity", "Gravity enable/disable call issued; numeric value unverified.", false);
+    } else {
+        report_trainer_notice("Vehicle Gravity", "No validated gravity handler/vehicle handle.", false);
     }
 }
 
@@ -14673,6 +14694,15 @@ mod tests {
             right:[0.0,2.0,0.0], forward:[-2.0,0.0,0.0], up:[0.0,0.0,2.0],
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
+        }
+    }
+
+    #[test]
+    fn boolean_gravity_cannot_fake_numeric_presets() {
+        assert_eq!(binary_gravity_request(0.0), Some(false));
+        assert_eq!(binary_gravity_request(9.8), Some(true));
+        for g in [2.45, 5.0, 18.0, 29.4, f32::NAN, f32::INFINITY] {
+            assert_eq!(binary_gravity_request(g), None);
         }
     }
 
