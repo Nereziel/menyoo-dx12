@@ -2412,6 +2412,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if actor_spawn_busy() {
         return Err("Vehicle/NPC spawn pending; resume gameplay before disabling the hook.");
     }
+    if protection_teardown_pending() {
+        return Err("Turn off God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.");
+    }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ch) = cam_guard.as_mut() {
@@ -2681,6 +2684,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
+    let need_protection = (protection_requested(loops) || PROTECTION_TRACKED.load(Ordering::Acquire)) && tick % 15 == 0;
     let need_periodic = (loops & PERIODIC_MASK) != 0 && (tick % 15 == 0);
     let need_meteor = (loops & LOOP_METEOR_SHOWER) != 0 && (tick % 22 == 0);
     let need_spawn_retry = pending_spawn && (tick % 5 == 0);
@@ -2695,6 +2699,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_two_tick
         && !need_four_tick
         && !need_periodic
+        && !need_protection
         && !need_meteor
         && !need_spawn_retry
         && !need_veh_drop
@@ -2977,16 +2982,16 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
     }
 
+    // Ownership teardown must still run after the last requested loop is off.
+    if (need_protection || batch_len != 0)
+        && (protection_requested(loops) || PROTECTION_TRACKED.load(Ordering::Acquire))
+    {
+        step_owned_protection(base, &rvas, loops, native_epoch);
+    }
     // 6. Periodic (~0.25s) protection, weapon & maintenance loops.
     if need_periodic {
-        if (loops & LOOP_PLAYER_GOD) != 0 {
-            apply_player_god_mode(base, &rvas, true);
-        }
         if (loops & LOOP_NEVER_WANTED) != 0 {
             run_cmd_on_main_thread(base, &rvas, MainThreadCmd::SetWantedLevel(0));
-        }
-        if (loops & LOOP_VEH_GOD) != 0 {
-            apply_vehicle_god_mode(base, &rvas, true);
         }
         if (loops & LOOP_VEH_AUTO_REPAIR) != 0 || ((loops & LOOP_AUTO_CLEAN) != 0 && tick % 30 == 0) {
             run_cmd_on_main_thread(base, &rvas, MainThreadCmd::VehicleRepairSilent);
@@ -2994,14 +2999,11 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if (loops & LOOP_AUTO_CLEAN) != 0 && tick % 30 == 0 {
             apply_ped_clean_damage(base, &rvas);
         }
-        if (loops & LOOP_NO_RAGDOLL) != 0 {
-            apply_ped_no_ragdoll(base, &rvas, true);
-        }
         if (loops & LOOP_INVISIBLE) != 0 {
             apply_player_invisible(base, &rvas, true);
         }
         if (loops & LOOP_SEATBELT) != 0 {
-            apply_seatbelt(base, &rvas, true, loops);
+            apply_seatbelt(base, &rvas, true);
         }
         if (loops & LOOP_IGNORED_BY_ALL) != 0 {
             apply_ignored_by_all(base, &rvas, true);
@@ -3145,6 +3147,64 @@ fn read_current_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
 /// NotDamagedByAnything=4, IgnoresExplosions=6) at `[comp + 0x10]`.
 const GOD_PROOF_FLAGS: [u32; 6] = [0, 1, 2, 3, DPF_NOT_DAMAGED_BY_ANYTHING, 6];
 static PLAYER_INDIVIDUAL_PROOFS: AtomicU32 = AtomicU32::new(0);
+const GOD_PROOF_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)
+    | (1 << DPF_NOT_DAMAGED_BY_ANYTHING) | (1 << 6);
+const PROTECTION_LOOP_MASK: u64 = LOOP_PLAYER_GOD | LOOP_VEH_GOD | LOOP_NO_RAGDOLL;
+const PROOF_WORD_OFFSET: u64 = 0x10; // Existing CDamageProofComponent layout.
+const RAGDOLL_WORD_OFFSET: u64 = 0x238;
+const CAN_RAGDOLL_BIT: u32 = 1 << 29;
+
+#[derive(Clone, Copy, Debug)]
+struct ProofOverride {
+    actor: TrackedActor,
+    component: u64,
+    original: u32,
+    owned: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RagdollOverride {
+    actor: TrackedActor,
+    component: u64,
+    original_can_ragdoll: bool,
+}
+
+#[derive(Default)]
+struct ProtectionState {
+    player: Option<ProofOverride>,
+    vehicle: Option<ProofOverride>,
+    ragdoll: Option<RagdollOverride>,
+    error: Option<&'static str>,
+}
+
+static PROTECTION_STATE: Mutex<ProtectionState> = Mutex::new(ProtectionState {
+    player: None, vehicle: None, ragdoll: None, error: None,
+});
+static PROTECTION_TRACKED: AtomicBool = AtomicBool::new(false);
+
+fn protection_requested(loops: u64) -> bool {
+    loops & (PROTECTION_LOOP_MASK | LOOP_SEATBELT) != 0
+        || PLAYER_INDIVIDUAL_PROOFS.load(Ordering::Acquire) != 0
+}
+
+pub fn protection_teardown_pending() -> bool {
+    is_installed() && (protection_requested(LOOP_MASK.load(Ordering::Acquire))
+        || PROTECTION_TRACKED.load(Ordering::Acquire))
+}
+
+pub fn protection_status() -> String {
+    let Ok(s) = PROTECTION_STATE.try_lock() else { return "Busy".into(); };
+    if let Some(reason) = s.error { return reason.into(); }
+    let p = s.player.map_or(0, |v| v.owned);
+    let v = s.vehicle.map_or(0, |v| v.owned);
+    format!("P:{p:#x} V:{v:#x} R:{}", if s.ragdoll.is_some() { "owned" } else { "-" })
+}
+
+fn set_requested_loop(bit: u64, on: bool) {
+    if on { LOOP_MASK.fetch_or(bit, Ordering::AcqRel); }
+    else { LOOP_MASK.fetch_and(!bit, Ordering::AcqRel); }
+}
+
 
 fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u64 {
     if entity < 0x10000 {
@@ -3192,48 +3252,192 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
     0
 }
 
-fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let comp = call_damage_proof(base, rvas, ped, enable);
-    if !enable {
-        let selected = PLAYER_INDIVIDUAL_PROOFS.load(Ordering::Relaxed);
-        for flag in GOD_PROOF_FLAGS {
-            if selected & (1u32 << flag) != 0 {
-                apply_player_single_proof(base, rvas, flag, true);
+// Preserve unrelated bits, and capture only bits newly controlled by Menyoo.
+// The stored word is never written wholesale back to the component.
+fn proof_transition(original: u32, owned: u32, desired: u32, current: u32) -> (u32, u32, u32) {
+    let newly_owned = desired & !owned;
+    let original = (original & !newly_owned) | (current & newly_owned);
+    let affected = owned | desired;
+    let wanted = desired | (original & owned & !desired);
+    (original, affected, wanted)
+}
+
+struct ProofHandlers {
+    get: extern "system" fn(u32) -> u64,
+    create: extern "system" fn(u64) -> u64,
+    set: extern "system" fn(u64, u32, u8),
+}
+
+fn proof_handlers(base: u64, rvas: &RvaTable) -> Option<ProofHandlers> {
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    Some(ProofHandlers {
+        get: unsafe { std::mem::transmute(check(rvas.fn_get_damage_proof_comp)?) },
+        create: unsafe { std::mem::transmute(check(rvas.fn_get_or_create_damage_proof_comp)?) },
+        set: unsafe { std::mem::transmute(check(rvas.fn_set_damage_proof_comp_flag)?) },
+    })
+}
+
+fn update_proof_override(base: u64, rvas: &RvaTable, slot: &mut Option<ProofOverride>,
+    target: Option<TrackedActor>, desired: u32, diagnostic: &AtomicU64) -> Result<(), &'static str>
+{
+    if slot.is_none() && (desired == 0 || target.is_none()) { return Ok(()); }
+    let h = proof_handlers(base, rvas).ok_or("Damage-proof snapshot handlers unavailable")?;
+    // Restore the old component before touching a new player/vehicle.
+    if let Some(old) = *slot {
+        if !old.actor.is_live(base, rvas) {
+            *slot = None;
+            diagnostic.store(0, Ordering::Release);
+        } else if (h.get)(old.actor.identity.entity_id) != old.component {
+            // The component was replaced/removed. Never apply the old baseline
+            // to a different component, even on the same entity.
+            *slot = None;
+            diagnostic.store(0, Ordering::Release);
+        } else if target != Some(old.actor) || desired == 0 {
+            apply_proof_transition(base, rvas, &h, slot, 0)?;
+            diagnostic.store(0, Ordering::Release);
+        }
+    }
+    let Some(actor) = target.filter(|a| desired != 0 && a.is_live(base, rvas)) else { return Ok(()); };
+    if slot.is_none() {
+        let mut comp = (h.get)(actor.identity.entity_id);
+        if comp == 0 { comp = (h.create)(actor.identity.ptr); }
+        if comp <= 0x10000 || !actor.is_live(base, rvas)
+            || (h.get)(actor.identity.entity_id) != comp
+        { return Err("Damage-proof component unavailable"); }
+        let current = trainer::safe_read::<u32>((comp + PROOF_WORD_OFFSET) as usize)
+            .ok_or("Damage-proof word unreadable")?;
+        *slot = Some(ProofOverride { actor, component: comp, original: current, owned: 0 });
+    }
+    if let Some(s) = *slot { diagnostic.store(s.component, Ordering::Release); }
+    apply_proof_transition(base, rvas, &h, slot, desired)
+}
+
+fn apply_proof_transition(base: u64, rvas: &RvaTable, h: &ProofHandlers,
+    slot: &mut Option<ProofOverride>, desired: u32) -> Result<(), &'static str>
+{
+    let Some(mut s) = *slot else { return Ok(()); };
+    if !s.actor.is_live(base, rvas) || (h.get)(s.actor.identity.entity_id) != s.component {
+        return Err("Damage-proof identity changed");
+    }
+    let addr = (s.component + PROOF_WORD_OFFSET) as usize;
+    let current = trainer::safe_read::<u32>(addr).ok_or("Damage-proof word unreadable")?;
+    let (original, affected, wanted) = proof_transition(s.original, s.owned, desired, current);
+    s.original = original;
+    s.owned = affected;
+    *slot = Some(s); // Keep the baseline even after a partial native failure.
+    let changed = (current ^ wanted) & affected;
+    for flag in 0..32u32 {
+        if changed & (1u32 << flag) == 0 { continue; }
+        if !s.actor.is_live(base, rvas) || (h.get)(s.actor.identity.entity_id) != s.component {
+            return Err("Damage-proof target changed during write");
+        }
+        (h.set)(s.component, flag, u8::from(wanted & (1u32 << flag) != 0));
+    }
+    if !s.actor.is_live(base, rvas) || (h.get)(s.actor.identity.entity_id) != s.component
+        || !trainer::safe_read::<u32>(addr).is_some_and(|word| word & affected == wanted & affected)
+    {
+        return Err("Damage-proof readback mismatch");
+    }
+    s.owned = desired;
+    *slot = (desired != 0).then_some(s);
+    Ok(())
+}
+
+fn ragdoll_component(base: u64, rvas: &RvaTable, actor: TrackedActor) -> Option<u64> {
+    if !actor.is_live(base, rvas) { return None; }
+    let addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_get_ped_ragdoll_comp)?;
+    let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(addr) };
+    Some(get(actor.identity.entity_id))
+}
+
+fn set_ragdoll_bit(base: u64, rvas: &RvaTable, actor: TrackedActor, comp: u64, can: bool)
+    -> Result<(), &'static str>
+{
+    if comp <= 0x10000 || ragdoll_component(base, rvas, actor) != Some(comp) {
+        return Err("Ragdoll component identity changed");
+    }
+    let addr = (comp + RAGDOLL_WORD_OFFSET) as usize;
+    let word = trainer::safe_read::<u32>(addr).ok_or("Ragdoll word unreadable")?;
+    let next = if can { word | CAN_RAGDOLL_BIT } else { word & !CAN_RAGDOLL_BIT };
+    if next != word && !trainer::safe_write::<u32>(addr, next) { return Err("Ragdoll write failed"); }
+    if ragdoll_component(base, rvas, actor) != Some(comp)
+        || !trainer::safe_read::<u32>(addr).is_some_and(|v| (v & CAN_RAGDOLL_BIT != 0) == can)
+    { return Err("Ragdoll readback mismatch"); }
+    Ok(())
+}
+
+fn update_ragdoll_override(base: u64, rvas: &RvaTable, slot: &mut Option<RagdollOverride>,
+    target: Option<TrackedActor>) -> Result<(), &'static str>
+{
+    if let Some(old) = *slot {
+        if !old.actor.is_live(base, rvas) {
+            *slot = None;
+        } else {
+            let comp = ragdoll_component(base, rvas, old.actor).ok_or("Ragdoll getter unavailable")?;
+            if comp != old.component {
+                *slot = None;
+            } else if target != Some(old.actor) {
+                set_ragdoll_bit(base, rvas, old.actor, comp, old.original_can_ragdoll)?;
+                *slot = None;
             }
         }
     }
-    if comp > 0x10000 {
-        DIAG_PED_PROOF_COMP.store(comp, Ordering::Relaxed);
+    let Some(actor) = target.filter(|a| a.is_live(base, rvas)) else {
+        DIAG_RAGDOLL_COMP.store(0, Ordering::Release);
+        return Ok(());
+    };
+    if slot.is_none() {
+        let comp = ragdoll_component(base, rvas, actor).filter(|&p| p > 0x10000)
+            .ok_or("Ragdoll component unavailable")?;
+        let word = trainer::safe_read::<u32>((comp + RAGDOLL_WORD_OFFSET) as usize)
+            .ok_or("Ragdoll word unreadable")?;
+        *slot = Some(RagdollOverride { actor, component: comp, original_can_ragdoll: word & CAN_RAGDOLL_BIT != 0 });
     }
-    if enable {
-        if rvas.fn_ped_replenish_silent != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-            f(ped);
-        }
-        if rvas.fn_ped_replenish_armor != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
-            f(ped);
-        }
-    }
+    let s = (*slot).ok_or("Ragdoll baseline unavailable")?;
+    DIAG_RAGDOLL_COMP.store(s.component, Ordering::Release);
+    set_ragdoll_bit(base, rvas, s.actor, s.component, false)
 }
 
-fn apply_vehicle_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    let comp = call_damage_proof(base, rvas, veh, enable);
-    if comp > 0x10000 {
-        DIAG_VEH_PROOF_COMP.store(comp, Ordering::Relaxed);
+fn step_owned_protection(base: u64, rvas: &RvaTable, loops: u64, epoch: u64) {
+    if epoch != crate::native_fitness::configuration_epoch() || !is_installed() { return; }
+    let Ok(mut state) = PROTECTION_STATE.try_lock() else { return; };
+    let player = spawn_owner(base, rvas).map(|id| TrackedActor { base, epoch, identity: id });
+    let vehicle = if loops & LOOP_VEH_GOD != 0 {
+        active_or_last_vehicle(base, rvas)
+            .and_then(|ptr| EntityIdentity::capture(base, rvas, ptr))
+            .filter(|id| id.kind == 2).map(|id| TrackedActor { base, epoch, identity: id })
+    } else { None };
+    let god = loops & LOOP_PLAYER_GOD != 0;
+    let player_mask = PLAYER_INDIVIDUAL_PROOFS.load(Ordering::Acquire) | if god { GOD_PROOF_MASK } else { 0 };
+    let vehicle_mask = if loops & LOOP_VEH_GOD != 0 { GOD_PROOF_MASK } else { 0 };
+    let want_ragdoll = loops & LOOP_NO_RAGDOLL != 0
+        || (loops & LOOP_SEATBELT != 0 && read_current_vehicle(base, rvas).is_some());
+    let p = update_proof_override(base, rvas, &mut state.player, player, player_mask, &DIAG_PED_PROOF_COMP);
+    let v = update_proof_override(base, rvas, &mut state.vehicle, vehicle, vehicle_mask, &DIAG_VEH_PROOF_COMP);
+    let r = update_ragdoll_override(base, rvas, &mut state.ragdoll, if want_ragdoll { player } else { None });
+    let error = p.err().or(v.err()).or(r.err());
+    if error != state.error {
+        if let Some(reason) = error { report_trainer_notice("Protection", reason, false); }
+        state.error = error;
     }
-    if enable && rvas.fn_vehicle_repair_silent != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
-        f(veh);
+    PROTECTION_TRACKED.store(state.player.is_some() || state.vehicle.is_some() || state.ragdoll.is_some(), Ordering::Release);
+
+    // Refills/repair are deliberately irreversible gameplay actions. Only
+    // issue them after the corresponding protection flags passed readback.
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    if p.is_ok() && god && let Some(actor) = player.filter(|a| a.is_live(base, rvas)) {
+        for rva in [rvas.fn_ped_replenish_silent, rvas.fn_ped_replenish_armor] {
+            if let Some(addr) = check(rva) {
+                let f: extern "system" fn(u64) = unsafe { std::mem::transmute(addr) };
+                f(actor.identity.ptr);
+            }
+        }
+    }
+    if v.is_ok() && let Some(actor) = vehicle.filter(|a| a.is_live(base, rvas))
+        && let Some(addr) = check(rvas.fn_vehicle_repair_silent)
+    {
+        let f: extern "system" fn(u64) = unsafe { std::mem::transmute(addr) };
+        f(actor.identity.ptr);
     }
 }
 
@@ -3261,35 +3465,6 @@ fn apply_player_reset_flags(base: u64, rvas: &RvaTable, mask: u8) {
         if trainer::safe_write::<u8>(addr, next) {
             DIAG_RESET_FLAGS_WRITTEN.store(u32::from(next), Ordering::Relaxed);
         }
-    }
-}
-
-fn apply_ped_no_ragdoll(base: u64, rvas: &RvaTable, no_ragdoll: bool) {
-    if rvas.fn_get_ped_ragdoll_comp == 0 {
-        return;
-    }
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return;
-    };
-    let get_comp: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_comp) as usize) };
-    let comp = get_comp(ent_id);
-    if comp < 0x10000 {
-        return;
-    }
-    DIAG_RAGDOLL_COMP.store(comp, Ordering::Relaxed);
-    let addr = (comp + 0x238) as usize;
-    if let Some(cur) = trainer::safe_read::<u32>(addr) {
-        // Bit 29 = `can_ragdoll` flag on ped ragdoll component.
-        let next = if no_ragdoll {
-            cur & !(1u32 << 29)
-        } else {
-            cur | (1u32 << 29)
-        };
-        let _ = trainer::safe_write::<u32>(addr, next);
     }
 }
 
@@ -4527,15 +4702,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 f(veh);
             }
         }
-        MainThreadCmd::SetPlayerGodMode(on) => {
-            if on {
-                LOOP_MASK.fetch_or(LOOP_PLAYER_GOD, Ordering::AcqRel);
-            } else {
-                LOOP_MASK.fetch_and(!LOOP_PLAYER_GOD, Ordering::AcqRel);
-            }
-            apply_player_god_mode(base, rvas, on);
-        }
-        MainThreadCmd::SetVehicleGodMode(on) => apply_vehicle_god_mode(base, rvas, on),
+        MainThreadCmd::SetPlayerGodMode(on) => set_requested_loop(LOOP_PLAYER_GOD, on),
+        MainThreadCmd::SetVehicleGodMode(on) => set_requested_loop(LOOP_VEH_GOD, on),
         MainThreadCmd::SetVehicleCustomRgb([r, g, b]) => {
             LAST_VEH_CUSTOM_RGB.store(
                 0x0100_0000u32 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
@@ -4543,7 +4711,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             );
             apply_vehicle_primary_rgb_native(base, rvas, [r, g, b]);
         }
-        MainThreadCmd::SetPedNoRagdoll(on) => apply_ped_no_ragdoll(base, rvas, on),
+        MainThreadCmd::SetPedNoRagdoll(on) => set_requested_loop(LOOP_NO_RAGDOLL, on),
         MainThreadCmd::SetEntityFrozen(on) => apply_entity_freeze(base, rvas, on),
         MainThreadCmd::SetPedDensity(mult) => {
             let v = mult.clamp(0.0, 3.0);
@@ -4625,8 +4793,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::Teleport(pos) => write_entity_pos(base, rvas, pos, true),
         MainThreadCmd::SetPlayerInvisible(on) => apply_player_invisible(base, rvas, on),
         MainThreadCmd::SetSeatbelt(on) => {
-            let loops = LOOP_MASK.load(Ordering::Relaxed);
-            apply_seatbelt(base, rvas, on, loops);
+            set_requested_loop(LOOP_SEATBELT, on);
+            apply_seatbelt(base, rvas, on);
         }
         MainThreadCmd::SetIgnoredByAll(on) => apply_ignored_by_all(base, rvas, on),
         MainThreadCmd::GiveWeapon {
@@ -4723,8 +4891,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 } else {
                     PLAYER_INDIVIDUAL_PROOFS.fetch_and(!(1u32 << flag), Ordering::Relaxed);
                 }
-                let master_on = LOOP_MASK.load(Ordering::Acquire) & LOOP_PLAYER_GOD != 0;
-                apply_player_single_proof(base, rvas, flag, enable || (master_on && GOD_PROOF_FLAGS.contains(&flag)));
+
             }
         }
         MainThreadCmd::ForcePlayerSkyfall => apply_player_skyfall(base, rvas),
@@ -5218,11 +5385,16 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
     if actor_spawn_busy() {
         return Err("Another vehicle or NPC spawn is pending.");
     }
+    if protection_teardown_pending() {
+        return Err("Disable God Mode, individual proofs, No Ragdoll and Seatbelt before swapping skin.");
+    }
     Ok(())
 }
 
 fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
-    let reason = if crate::native_fitness::skin_busy() || crate::native_fitness::native_original_skin() != 0 {
+    let reason = if protection_teardown_pending() {
+        Some("Disable God Mode, individual proofs, No Ragdoll and Seatbelt before swapping skin.")
+    } else if crate::native_fitness::skin_busy() || crate::native_fitness::native_original_skin() != 0 {
         Some("Finish the native skin swap and restore the original model first.")
     } else if rvas.fn_change_player_ped == 0 || !trainer::known_waypoint_build(base) {
         Some("Skin swap RVA unavailable or title build unverified.")
@@ -5606,7 +5778,7 @@ fn set_ped_config_flag(base: u64, rvas: &RvaTable, ped: u64, flag: u32, enable: 
     }
 }
 
-fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool, loops: u64) {
+fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -5619,11 +5791,7 @@ fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool, loops: u64) {
     set_ped_config_flag(base, rvas, ped, 37, !on);
     set_ped_config_flag(base, rvas, ped, 90, on);
     set_ped_config_flag(base, rvas, ped, 125, on);
-    if on && read_current_vehicle(base, rvas).is_some() {
-        apply_ped_no_ragdoll(base, rvas, true);
-    } else if !on && (loops & LOOP_NO_RAGDOLL) == 0 {
-        apply_ped_no_ragdoll(base, rvas, false);
-    }
+    // Seatbelt's ragdoll bit is reconciled with No Ragdoll by step_owned_protection.
 }
 
 fn resolve_local_net_player(base: u64, rvas: &RvaTable) -> u64 {
@@ -8033,41 +8201,6 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
     }
 }
 
-fn apply_player_single_proof(base: u64, rvas: &RvaTable, flag: u32, enable: bool) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if rvas.fn_set_damage_proof_comp_flag != 0
-        && rvas.fn_get_damage_proof_comp != 0
-        && rvas.fn_get_or_create_damage_proof_comp != 0
-    {
-        let comp = if enable {
-            let f: extern "system" fn(u64) -> u64 = unsafe {
-                std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
-            };
-            f(ped)
-        } else {
-            let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
-            else {
-                return;
-            };
-            let f: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_damage_proof_comp) as usize) };
-            f(ent_id)
-        };
-        if comp > 0x10000 {
-            DIAG_PED_PROOF_COMP.store(comp, Ordering::Relaxed);
-            let set_flag: extern "system" fn(u64, u32, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize) };
-            set_flag(comp, flag, u8::from(enable));
-        }
-    } else if rvas.fn_set_entity_damage_proof != 0 {
-        let set_flag: extern "system" fn(u64, u32, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_damage_proof) as usize) };
-        set_flag(ped, flag, u8::from(enable));
-    }
-}
-
 fn apply_player_skyfall(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
@@ -9437,7 +9570,13 @@ fn apply_force_player_ragdoll(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    apply_ped_no_ragdoll(base, rvas, false);
+    if LOOP_MASK.load(Ordering::Acquire) & (LOOP_NO_RAGDOLL | LOOP_SEATBELT) != 0
+        || PROTECTION_STATE.try_lock().map_or(true, |s| s.ragdoll.is_some())
+    {
+        report_trainer_notice("Player Physics", "Turn off No Ragdoll and Seatbelt, then let protection restore first.", false);
+        return;
+    }
+    // Do not change the game's ragdoll configuration just to issue an impulse.
     if let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
         let len = fwd[0].hypot(fwd[1]).max(0.001);
         set_entity_velocity_native(
@@ -14050,6 +14189,19 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn proof_transition_preserves_original_and_unowned_bits() {
+        let original = 0b0101;
+        let (saved, affected, wanted) = proof_transition(original, 0, 0b0011, original);
+        assert_eq!((saved, affected, wanted), (0b0101, 0b0011, 0b0011));
+        // Disable one proof, keep the other and acquire another previously-set bit.
+        let (saved, affected, wanted) = proof_transition(saved, 0b0011, 0b0110, 0b1111);
+        assert_eq!((saved, affected, wanted), (0b0101, 0b0111, 0b0111));
+        let (_, affected, wanted) = proof_transition(saved, 0b0110, 0, 0b1111);
+        assert_eq!((affected, wanted), (0b0110, 0b0100));
+        assert_eq!((0b1111 & !affected) | wanted, 0b1101);
     }
 
     #[test]
