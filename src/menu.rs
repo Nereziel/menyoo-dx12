@@ -1987,6 +1987,10 @@ impl MenyooState {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.", Duration::from_secs(4), false);
             return;
         }
+        if hook::grip_teardown_pending() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Reset Grip Multiplier to 1x and disable Drift; resume gameplay for release.", Duration::from_secs(4), false);
+            return;
+        }
         if hook::damage_teardown_pending() {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Turn off One-Hit Kill and reset Damage Multiplier to 1x; resume gameplay for restoration.", Duration::from_secs(4), false);
             return;
@@ -4251,7 +4255,8 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Rainbow Underglow Neon", self.veh_rainbow_neon, Action::ToggleVehRainbowNeon, "LIVE 30 Hz HSV rainbow underglow neon cycle across all 4 tubes!", true));
                 items.push(MenuItem::toggle("Bulletproof Tires", self.veh_bulletproof_tires, Action::ToggleVehBulletproofTires, "Native SET_VEHICLE_TYRES_CAN_BURST(false) on CVehicleWheelComp!", true));
                 items.push(MenuItem::toggle("Drift / Low-Grip Tires", self.veh_drift_mode, Action::ToggleVehDriftMode, "Native SET_VEHICLE_REDUCE_GRIP(true) for effortless powerslides!", true));
-                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "Native CVehicleWheelComp grip scale (0.25x Ice Drift - 2.50x Race Slicks)", true));
+                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "1x releases the override and restores captured axle/engine values. Disable Drift first.", true));
+                items.push(MenuItem::tag("Grip State", hook::grip_status(), "Tracked axle/engine baselines or native drift requests; see errors for unavailable layouts.", true));
                 let tow_on = (hook::active_loop_mask_ex() & hook::LOOP_EX_VEH_TOW_MAGNET) != 0;
                 let grav_lbl = VEH_GRAVITY_PRESETS[self.veh_gravity_idx % VEH_GRAVITY_PRESETS.len()].1;
                 items.push(MenuItem::slider("Vehicle Gravity", grav_lbl.into(), Action::AdjustVehGravity, "Native vehicle gravity: Zero-G (0.0), Moon (2.45), Earth (9.8), Super-Glue (29.4)!", true));
@@ -4473,7 +4478,8 @@ impl MenyooState {
                 items.push(MenuItem::slider("Vehicle Opacity (Alpha)", format!("{}", self.veh_alpha), Action::AdjustVehAlpha, "Live SetEntityAlpha on vehicle (0 Cloaked - 255 Solid)!", true));
                 items.push(MenuItem::toggle("Bulletproof Tires", self.veh_bulletproof_tires, Action::ToggleVehBulletproofTires, "Native SET_VEHICLE_TYRES_CAN_BURST(false) on CVehicleWheelComp!", true));
                 items.push(MenuItem::toggle("Drift / Low-Grip Tires", self.veh_drift_mode, Action::ToggleVehDriftMode, "Native SET_VEHICLE_REDUCE_GRIP(true) for effortless powerslides!", true));
-                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "Native CVehicleWheelComp grip scale (0.25x - 2.50x)", true));
+                items.push(MenuItem::slider("Tire Grip Multiplier", format!("{:.2}x", self.veh_grip_mult), Action::AdjustVehGripMult, "1x restores original tracked values. Custom grip and Drift cannot overlap.", true));
+                items.push(MenuItem::tag("Grip State", hook::grip_status(), "Tracked axle/engine baselines or native drift requests.", true));
                 items.push(MenuItem::slider("Engine Power Multiplier", format!("{:.2}x", self.veh_power_mult), Action::AdjustVehPowerMult, "Acceleration & top-speed thrust boost (0.5x - 10.0x)", true));
                 items.push(MenuItem::slider("Dirt / Mud Level", format!("{}%", (self.veh_dirt_level * 100.0).round() as u32), Action::AdjustVehDirtLevel, "LIVE vehicle dirt & mud shader intensity (0% Clean - 100% Swamp)", true));
                 items.push(MenuItem::sep("---Underglow Neon Kit (LIVE)---"));
@@ -6264,6 +6270,14 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleModKit(self.veh_mod_kit));
             }
             Action::MaxUpgradeVehicle => {
+                if self.veh_drift_mode {
+                    self.push_toast("Apex Customs", "Unavailable", "Disable Drift before applying the custom grip upgrade.", Duration::from_secs(4), false);
+                    return;
+                }
+                if !hook::enqueue(MainThreadCmd::MaxUpgradeVehicle) {
+                    self.push_toast("Apex Customs", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.veh_dirt_level = 0.0;
                 self.veh_power_mult = self.veh_power_mult.max(2.0);
                 self.veh_invincible = true;
@@ -6277,8 +6291,7 @@ impl MenyooState {
                     (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
                 self.sync_hook_loops();
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleGodMode(true));
-                let _ = hook::enqueue(MainThreadCmd::MaxUpgradeVehicle);
-                self.push_toast("Apex Customs", "MAX UPGRADE", "Full Turbo/Nitrous/Subwoofer/Xenon/Neon/Bulletproof/Gloss/0x Fuel!", Duration::from_secs(4), true);
+                self.push_toast("Apex Customs", "Upgrade requested", "See Grip State and Protection State for tracked overrides.", Duration::from_secs(4), false);
             }
             Action::LoadSavedVehicle(idx) => {
                 if let Some(name) = self.saved_vehicles.get(idx).cloned()
@@ -7996,14 +8009,37 @@ impl MenyooState {
                 self.push_toast("Apex Customs", "Bulletproof Tires", if self.veh_bulletproof_tires { "Native SET_VEHICLE_TYRES_CAN_BURST(false) ON!" } else { "Normal burst-able tires restored." }, Duration::from_secs(3), self.veh_bulletproof_tires);
             }
             Action::ToggleVehDriftMode => {
-                self.veh_drift_mode = !self.veh_drift_mode;
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleDriftMode(self.veh_drift_mode));
-                self.push_toast("Apex Customs", "Drift Tires", if self.veh_drift_mode { "Native SET_VEHICLE_REDUCE_GRIP(true) ON — Slide it!" } else { "Normal tire traction restored." }, Duration::from_secs(3), self.veh_drift_mode);
+                let next = !self.veh_drift_mode;
+                if next && (self.veh_grip_mult - 1.0).abs() >= 0.01 {
+                    self.push_toast("Drift Tires", "Unavailable", "Reset Grip Multiplier to 1x first.", Duration::from_secs(4), false);
+                    return;
+                }
+                if next && (self.rvas.fn_veh_set_reduce_grip == 0 || self.rvas.fn_get_script_handle_for_entity == 0) {
+                    self.push_toast("Drift Tires", "Unavailable", "Native reduce-grip and handle getter RVAs required.", Duration::from_secs(4), false);
+                    return;
+                }
+                if !hook::enqueue(MainThreadCmd::SetVehicleDriftMode(next)) {
+                    self.push_toast("Drift Tires", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.veh_drift_mode = next;
+                self.push_toast("Apex Customs", "Drift Tires", if next { "Drift requested; see Grip State." } else { "Release requested for recorded vehicle." }, Duration::from_secs(3), false);
             }
             Action::AdjustVehGripMult => {
-                self.veh_grip_mult = ((self.veh_grip_mult + step_dir as f32 * 0.15) * 20.0).round() / 20.0;
-                self.veh_grip_mult = self.veh_grip_mult.clamp(0.25, 2.50);
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleGripMult(self.veh_grip_mult));
+                let raw = self.veh_grip_mult + step_dir as f32 * 0.15;
+                // Always allow returning to neutral when crossing 1x, including from the 1.35x upgrade.
+                let next = if (self.veh_grip_mult < 1.0 && raw >= 1.0) || (self.veh_grip_mult > 1.0 && raw <= 1.0) {
+                    1.0
+                } else { ((raw * 20.0).round() / 20.0).clamp(0.25, 2.50) };
+                if next != 1.0 && (self.veh_drift_mode || self.rvas.fn_get_veh_wheel_comp == 0 || self.rvas.fn_get_veh_engine_comp == 0) {
+                    self.push_toast("Vehicle Grip", "Unavailable", "Disable Drift; wheel and engine component getters required.", Duration::from_secs(4), false);
+                    return;
+                }
+                if hook::enqueue(MainThreadCmd::SetVehicleGripMult(next)) {
+                    self.veh_grip_mult = next;
+                } else {
+                    self.push_toast("Vehicle Grip", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                }
             }
             Action::VehicleStunt(kind) => {
                 if hook::enqueue(MainThreadCmd::VehicleStunt { kind }) {
@@ -8382,10 +8418,14 @@ impl MenyooState {
                 self.push_toast("Vehicle Extras", &format!("Extra #{extra_id}"), if next_on { "Installed / Enabled" } else { "Removed / Cleared" }, Duration::from_secs(2), next_on);
             }
             Action::AdjustVehGravity => {
-                self.veh_gravity_idx = ((self.veh_gravity_idx as i32 + step_dir).rem_euclid(VEH_GRAVITY_PRESETS.len() as i32)) as usize;
-                let (g, lbl) = VEH_GRAVITY_PRESETS[self.veh_gravity_idx];
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleGravityFloat(g));
-                self.push_toast("Vehicle Physics", "Native Gravity", lbl, Duration::from_secs(2), false);
+                let next = ((self.veh_gravity_idx as i32 + step_dir).rem_euclid(VEH_GRAVITY_PRESETS.len() as i32)) as usize;
+                let (g, lbl) = VEH_GRAVITY_PRESETS[next];
+                if hook::enqueue(MainThreadCmd::SetVehicleGravityFloat(g)) {
+                    self.veh_gravity_idx = next;
+                    self.push_toast("Vehicle Physics", "Gravity requested", lbl, Duration::from_secs(2), false);
+                } else {
+                    self.push_toast("Vehicle Physics", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(3), false);
+                }
             }
             Action::AdjustVehMaxSpeed => {
                 self.veh_max_speed = (self.veh_max_speed + step_dir as f32 * 10.0).clamp(20.0, 220.0);
