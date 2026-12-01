@@ -1976,7 +1976,11 @@ impl MenyooState {
             return;
         }
         if hook::scene_load_busy() {
-            self.push_toast("Menyoo Hot-Reload", "Deferred", "Spooner scene loading; resume gameplay.", Duration::from_secs(4), false);
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Spooner object request pending; resume gameplay.", Duration::from_secs(4), false);
+            return;
+        }
+        if hook::actor_spawn_busy() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Vehicle/NPC streaming or queue pending; resume gameplay.", Duration::from_secs(4), false);
             return;
         }
         self.cfg = MenyooConfig::load(&self.stuff_dir);
@@ -2691,7 +2695,7 @@ impl MenyooState {
                         warp_inside: self.cfg.spawn_inside_vehicle,
                     }) {
                         sound::play(MenuSound::Select);
-                        self.push_toast("", "", &format!("Special delivery from Apex Customs: 0x{h:016X}"), Duration::from_secs(3), true);
+                        self.push_toast("Vehicle Spawner", "Queued", &format!("Vehicle request 0x{h:016X}; waiting for verification."), Duration::from_secs(3), false);
                     } else {
                         sound::play(MenuSound::Error);
                         self.push_toast("Vehicle Spawner", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
@@ -4317,6 +4321,10 @@ impl MenyooState {
             }
 
             SubmenuId::VehicleSpawner => {
+                let status = if hook::vehicle_spawn_uncertain() { "Restart required" }
+                    else if hook::has_pending_spawn() { "Pending" }
+                    else if !hook::is_installed() { "Hook off" } else { "Idle" };
+                items.push(MenuItem::tag("Spawn Status", status.into(), "Model streaming and verified handle/model callback; unresolved callbacks block further spawning.", true));
                 let scan_lbl = if self.live_vehicles.is_empty() {
                     "Scan Live Sandbox Engine Vehicle Table".into()
                 } else {
@@ -5074,8 +5082,8 @@ impl MenyooState {
 
             SubmenuId::SpoonerScenes => {
                 items.push(MenuItem::option("Save Current Spooner Scene...", Action::OpenTextPrompt(TextPromptKind::SaveSpoonerScene), "Saves all tracked props/vehicles/peds to menyooStuff/Spooner/<name>.json", true));
-                items.push(MenuItem::tag("Scene Load", hook::scene_load_status(),
-                    "Placed/partial/failed/skipped counts. Prop-only restoration; attachments and collision overrides are not restored.", true));
+                items.push(MenuItem::tag("Object Request", hook::scene_load_status(),
+                    "Ordinary prop or saved scene status. Prop-only restoration; attachments and collision overrides are not restored.", true));
                 items.push(MenuItem::sep(&format!("---Saved Scenes ({})---", self.spooner_scenes.len())));
                 if self.spooner_scenes.is_empty() {
                     items.push(MenuItem::tag("No Saved Scenes Yet", "Empty".into(), "Spawn or grab props then choose 'Save Current Spooner Scene...' above!", true));
@@ -6023,11 +6031,11 @@ impl MenyooState {
                         warp_inside: self.cfg.spawn_inside_vehicle,
                     }) {
                         self.push_toast(
-                            "",
-                            "",
-                            &format!("Streaming & spawning {} from Apex Customs (auto-retry active)!", v.name),
+                            "Vehicle Spawner",
+                            "Queued",
+                            &format!("{}; waiting for model and vehicle verification.", v.name),
                             Duration::from_secs(3),
-                            true,
+                            false,
                         );
                     } else {
                         self.push_toast(
@@ -6048,11 +6056,11 @@ impl MenyooState {
                         warp_inside: self.cfg.spawn_inside_vehicle,
                     }) {
                         self.push_toast(
-                            "",
-                            "",
-                            &format!("Streaming & spawning {} [{}] (auto-retry active)!", v.name, v.category),
+                            "Vehicle Spawner",
+                            "Queued",
+                            &format!("{} [{}]; waiting for verification.", v.name, v.category),
                             Duration::from_secs(3),
-                            true,
+                            false,
                         );
                     } else {
                         self.push_toast(
@@ -7407,6 +7415,10 @@ impl MenyooState {
                 }
             }
             Action::UnlockBuiltinCheats => {
+                if hook::has_pending_spawn() || hook::vehicle_spawn_uncertain() {
+                    self.push_toast("Vehicle Spawner", "Detach refused", "Vehicle callback pending or unresolved; do not overwrite its handle.", Duration::from_secs(4), false);
+                    return;
+                }
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
                 match trainer::detach_last_spawned_vehicle(base, &self.rvas) {
                     Ok(()) => self.push_toast("", "", "Detached previous spawned vehicle handle (next spawn won't despawn it).", Duration::from_secs(4), true),
@@ -7796,7 +7808,7 @@ impl MenyooState {
                     add_to_spooner: true,
                 }) {
                     self.sync_hook_loops();
-                    self.push_toast("Squad AI", "Armed Defender", &format!("Summoned Defending Bodyguard armed with {wep_name}!"), Duration::from_secs(3), true);
+                    self.push_toast("Squad AI", "Queued", &format!("Bodyguard request ({wep_name})."), Duration::from_secs(3), false);
                 } else {
                     self.push_toast("Squad AI", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
@@ -7815,7 +7827,7 @@ impl MenyooState {
                     add_to_spooner: true,
                 }) {
                     self.sync_hook_loops();
-                    self.push_toast("Squad AI", "Armed Attacker", &format!("Summoned Hostile Hitman armed with {wep_name}!"), Duration::from_secs(3), true);
+                    self.push_toast("Squad AI", "Queued", &format!("Attacker request ({wep_name})."), Duration::from_secs(3), false);
                 } else {
                     self.push_toast("Squad AI", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
@@ -7833,7 +7845,7 @@ impl MenyooState {
                     attackers: 3,
                 }) {
                     self.sync_hook_loops();
-                    self.push_toast("3v3 Squad Shootout", "3v3 Shootout!", &format!("Deploying 3 Armed Defenders vs 3 Armed Attackers ({wep_name})!"), Duration::from_secs(4), true);
+                    self.push_toast("3v3 Squad Shootout", "Queued", &format!("3v3 squad request ({wep_name}); waiting for streaming."), Duration::from_secs(4), false);
                 } else {
                     self.push_toast("Squad AI", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
@@ -8051,7 +8063,7 @@ impl MenyooState {
                     weapon_hash32: wep_h,
                 }) {
                     self.sync_hook_loops();
-                    self.push_toast("Squad Convoy", "ESCORT DEPLOYED", &format!("Spawning armored escort car + 2 armed Defenders ({wep_name})!"), Duration::from_secs(4), true);
+                    self.push_toast("Squad Convoy", "Queued", &format!("Escort vehicle + 2 crew ({wep_name}); waiting for callback."), Duration::from_secs(4), false);
                 } else {
                     self.push_toast("Squad Convoy", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
