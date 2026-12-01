@@ -216,6 +216,7 @@ pub enum MainThreadCmd {
     // Schema v7.0 Ultimate Metro live actions
     AddStoryCash { amount: i64, bank: bool },
     RefreshCashBalances,
+    RefreshCashBalancesQuiet,
     SetPedWardrobeSeed(u32),
     SetVehicleNeonRgb([u8; 3]),
     SetVehicleNeonEnabled(bool),
@@ -4339,6 +4340,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::AddStoryCash { amount, bank } => {
             apply_add_story_cash(base, rvas, amount, bank);
         }
+        MainThreadCmd::RefreshCashBalancesQuiet => {
+            refresh_cash_balances(base, rvas);
+        }
         MainThreadCmd::RefreshCashBalances => {
             refresh_cash_balances(base, rvas);
             let valid = DIAG_CASH_VALID.load(Ordering::Acquire) & 7 != 0;
@@ -4368,8 +4372,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::FitnessNative(action) => {
             if let Err(reason) = crate::native_fitness::submit(base, rvas, action) {
-                let feature = if matches!(action, crate::native_fitness::FitnessAction::GrantCash(_)) { "Cash Transaction" } else { "Fitness / Buffs" };
-                report_trainer_notice(feature, reason, false);
+                crate::native_fitness::report_submit_error(action, reason);
             }
         }
         MainThreadCmd::CleanPedDamage => {

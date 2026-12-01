@@ -309,6 +309,8 @@ pub struct TextPrompt {
     pub buffer: String,
 }
 
+const CASH_AMOUNTS: [i64; 6] = [100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+
 /// Action identifier executed when the user presses Select / Left / Right.
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
@@ -335,6 +337,7 @@ pub enum Action {
     ForcePlayerSkyfall,
     RandomizeWardrobe,
     AddStoryCash { amount: i64, bank: bool },
+    CycleCashAmount,
     RefreshCashBalances,
     AdjustWardrobeSeed,
     ApplyWardrobeSeed,
@@ -1368,6 +1371,8 @@ pub struct MenyooState {
     pub engine_weather_id: i32,
     pub engine_weather_locked: bool,
     pub last_world_poll: Instant,
+    last_fitness_poll: Instant,
+    cash_amount_index: usize,
 
     // Search, custom themes, saved vehicles/scenes & in-menu keyboard text prompt
     pub vehicle_search: String,
@@ -1651,6 +1656,8 @@ impl MenyooState {
             engine_weather_id: 0,
             engine_weather_locked: false,
             last_world_poll: Instant::now() - Duration::from_secs(1),
+            last_fitness_poll: Instant::now() - Duration::from_secs(2),
+            cash_amount_index: 0,
             vehicle_search: String::new(),
             weapon_search: String::new(),
             prop_search: String::new(),
@@ -2877,6 +2884,23 @@ impl MenyooState {
     /// Periodic animation tick (rainbow fader, toast expiration, world poll, speedo/heading, auto-save).
     pub fn tick_animations(&mut self, now: Instant) {
         crate::native_fitness::poll_timeout();
+        // Read-only, low-priority protagonist tracking; no work when these menus are closed.
+        if self.is_open
+            && matches!(self.current_sub, SubmenuId::SurvivalCores | SubmenuId::FitnessStats | SubmenuId::CashEditor)
+            && hook::is_installed()
+            && now.saturating_duration_since(self.last_fitness_poll) >= Duration::from_secs(2)
+        {
+            self.last_fitness_poll = now;
+            if crate::native_fitness::enabled(&self.rvas) {
+                let _ = hook::enqueue(MainThreadCmd::FitnessNative(crate::native_fitness::FitnessAction::AutoProbe {
+                    attributes: self.current_sub == SubmenuId::FitnessStats,
+                }));
+            }
+            if self.current_sub == SubmenuId::CashEditor {
+                let _ = hook::enqueue(MainThreadCmd::RefreshCashBalancesQuiet);
+            }
+            self.dirty = true;
+        }
         let before = self.toasts.len();
         self.toasts.retain(|t| t.alpha(now) > 0.005);
         if self.toasts.len() != before || !self.toasts.is_empty() {
@@ -3192,8 +3216,8 @@ impl MenyooState {
         }
         self.current_sub = next;
         self.current_op = 0;
-        if next == SubmenuId::CashEditor {
-            let _ = hook::enqueue(MainThreadCmd::RefreshCashBalances);
+        if matches!(next, SubmenuId::SurvivalCores | SubmenuId::FitnessStats | SubmenuId::CashEditor) {
+            self.last_fitness_poll = Instant::now() - Duration::from_secs(2);
         }
         self.clamp_selection(true);
     }
@@ -3230,7 +3254,7 @@ impl MenyooState {
             SubmenuId::Players => "Players".into(),
             SubmenuId::PlayerOptions => "Player Options".into(),
             SubmenuId::SurvivalCores => "Survival & Cores".into(),
-            SubmenuId::FitnessStats => "Fitness Stats & Buffs".into(),
+            SubmenuId::FitnessStats => "Fitness & Attributes".into(),
             SubmenuId::CashEditor => "Cash & Bank".into(),
             SubmenuId::WardrobeOutfits => "Wardrobe & Outfits".into(),
             SubmenuId::PlayerAnimations => "Animations & Stances".into(),
@@ -3347,10 +3371,8 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Damage Proofs", SubmenuId::PlayerProofs, "Toggle individual Bullet, Fire, Collision, Melee, Explosion & Projectile proofs", true));
                 items.push(MenuItem::submenu("Peds, Pets & Bodyguards", SubmenuId::PedSpawner, "Armed Defenders/Attackers, Pet Companion, Animal Riding & Train Warp!", true));
                 items.push(MenuItem::sep("---Main-Thread Cheats---"));
-                items.push(MenuItem::option("Replenish Player", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
-                items.push(MenuItem::option("Refill All Survival Bars", Action::MaxAllPlayerStats, "Refills available resources; does not increase permanent fitness stats.", true));
+                items.push(MenuItem::option("Replenish Player & Vehicle (Cheat)", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
                 items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
-                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes stamina only, without invoking the health replenish helper", true));
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty!", true));
@@ -3395,37 +3417,45 @@ impl MenyooState {
             }
 
             SubmenuId::SurvivalCores => {
+                use crate::native_fitness::{self as nf, FitnessAction as F};
                 let d = hook::live_diag_snapshot();
-                items.push(MenuItem::sep("---Sandbox Engine Cores, Stamina & Special---"));
                 let available = hook::survival_refill_available(&self.rvas);
-                let native_enabled = crate::native_fitness::enabled(&self.rvas);
+                let native_enabled = nf::enabled(&self.rvas);
                 let native_active = native_enabled && hook::is_installed();
-                items.push(MenuItem::submenu("Fitness Stats & Buffs (Experimental)", SubmenuId::FitnessStats, "GTAVI Master-style script dispatch, attribute ranks, armor and resource refills", true));
-                items.push(MenuItem::option("Apply All Buffs", Action::FitnessNative(crate::native_fitness::FitnessAction::AllBuffs { on: true }), "One script request: Health, Stamina and Focus temporary boosts", native_active));
-                items.push(MenuItem::option("Replenish All Cores & Special", Action::ReplenishAllCores, "Request all mapped refill operations; not a fitness rank upgrade.", true));
-                for (flag, name, desc) in [
-                    (hook::REFILL_HEALTH, "Refill Health", "Engine ped replenish helper"),
-                    (hook::REFILL_ARMOR, "Refill Body Armor / Vest", "Restore available armor via ped_replenish_armor"),
-                    (hook::REFILL_STAMINA, "Refill Stamina (Cardio bar)", "Stamina component only"),
-                    (hook::REFILL_FOCUS, "Refill Focus", "Special ability bar only"),
-                    (hook::REFILL_CORES, "Refill Survival Cores", "Survival core component"),
-                    (hook::REFILL_SPECIAL_CORES, "Refill Special Cores", "Separate dual special cores helper"),
-                    (hook::REFILL_METABOLISM, "Reset Metabolism / Fatigue", "Existing conditional metabolism timer reset"),
+                items.push(MenuItem::tag("Active Character", nf::active_character().filter(|_| native_active).map(nf::character_name).unwrap_or("Not detected").into(), "Automatically follows the current Story Mode character", true));
+                items.push(MenuItem::submenu("Fitness & Attributes", SubmenuId::FitnessStats, "Permanent attributes of the automatically detected character", true));
+                items.push(MenuItem::sep("---Resource Refills---"));
+                items.push(MenuItem::option("Refill All Survival Bars (Engine)", Action::ReplenishAllCores, "Request all mapped engine refills; does not increase permanent attributes", true));
+                for (flag, name, desc, native) in [
+                    (hook::REFILL_HEALTH, "Refill Health", "Restore health", Some(F::RefillHealth)),
+                    (hook::REFILL_ARMOR, "Refill Body Armor / Vest", "Restore equipped armor; does not spawn a vest", Some(F::SetArmor)),
+                    (hook::REFILL_STAMINA, "Refill Stamina", "Restore stamina only", Some(F::RefillStamina)),
+                    (hook::REFILL_FOCUS, "Refill Focus", "Restore enabled special ability meters", Some(F::RefillFocus)),
+                    (hook::REFILL_CORES, "Refill Survival Cores", "Survival core component", None),
+                    (hook::REFILL_SPECIAL_CORES, "Refill Special Cores", "Separate dual special cores helper", None),
+                    (hook::REFILL_METABOLISM, "Reset Metabolism / Fatigue", "Existing conditional metabolism timer reset", None),
                 ] {
-                    if flag == hook::REFILL_FOCUS && native_enabled {
-                        items.push(MenuItem::option(name, Action::FitnessNative(crate::native_fitness::FitnessAction::RefillFocus), "Native refill of enabled ability slots 0/1 with readback", native_active));
-                        items.push(MenuItem::option("Refill Focus (Legacy RVA)", Action::RefillSurvival(flag), "Old engine helper; meter readback unavailable", available & flag != 0));
+                    if native_enabled && let Some(action) = native {
+                        items.push(MenuItem::option(name, Action::FitnessNative(action), desc, native_active));
                     } else {
                         items.push(MenuItem::option(name, Action::RefillSurvival(flag), desc, available & flag != 0));
                     }
                 }
+                items.push(MenuItem::sep("---Infinite Resources (Engine)---"));
                 items.push(MenuItem::toggle("Infinite Body Armor", self.player_inf_armor, Action::ToggleInfArmor, "Repeat armor refill without enabling God Mode", available & hook::REFILL_ARMOR != 0));
-                items.push(MenuItem::tag("Last Refill (issued/requested)", format!("0x{:02X} / 0x{:02X}", d.refill_issued, d.refill_request), "Bit mask: health 01, armor 02, stamina 04, cores 08, special cores 10, focus 20, metabolism 40. Issued does not verify meter value.", true));
-                items.push(MenuItem::toggle("Infinite Cores & Special Loop", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Periodically requests all configured survival refills; missing components are skipped", true));
+                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenish stamina only", available & hook::REFILL_STAMINA != 0));
+                items.push(MenuItem::toggle("Infinite Focus / Eagle Eye", self.player_eagle_eye, Action::ToggleEagleEye, "Periodic legacy engine Focus refill; separate from native one-shot refill", available & hook::REFILL_FOCUS != 0));
+                items.push(MenuItem::toggle("Infinite Cores & Special", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Periodically request all configured engine refills", true));
+                items.push(MenuItem::sep("---Temporary Buffs---"));
+                items.push(MenuItem::option("Apply All Buffs", Action::FitnessNative(F::AllBuffs { on: true }), "One script request: Health, Stamina and Focus", native_active));
+                items.push(MenuItem::option("Remove All Buffs", Action::FitnessNative(F::AllBuffs { on: false }), "May remove naturally acquired boosts", native_active));
+                for (kind,name) in ["Health / Strength","Stamina / Cardio","Focus"].into_iter().enumerate() {
+                    items.push(MenuItem::option(&format!("Apply {name} Buff"), Action::FitnessNative(F::Boost {kind:kind as u8,on:true}), "One-shot boost; verify game buff icon", native_active));
+                    items.push(MenuItem::option(&format!("Remove {name} Buff"), Action::FitnessNative(F::Boost {kind:kind as u8,on:false}), "May remove a naturally acquired buff", native_active));
+                }
+                items.push(MenuItem::sep("---Character Maintenance---"));
                 items.push(MenuItem::option("Clean Ped Blood & Dirt", Action::CleanPedDamage, "Clears blood splatters, mud & wound decals via native ped_clean_damage!", true));
                 items.push(MenuItem::option("Clear Bounty & Regional Heat", Action::ClearBountyAndHeat, "Clears global bounty state, PCF_HasBounty flag & active wanted stars!", true));
-                items.push(MenuItem::option("Wipe All Crime-ID & Vehicle Heat", Action::WipeAllCrimeHeat, "Full Metro crime wiper: clears stars, vehicle plate heat & hot-zone timers!", true));
-                items.push(MenuItem::toggle("Infinite Eagle Eye / Focus", self.player_eagle_eye, Action::ToggleEagleEye, "Repeatedly refills the Focus meter only; does not restore health or armor", true));
                 items.push(MenuItem::toggle("CCTV / Surveillance Shield", self.player_cctv_shield, Action::ToggleCctvStealthShield, "Shields player from security cameras, witnesses & crime recognition!", true));
                 items.push(MenuItem::toggle("No Open-Carry Civilian Panic", self.player_no_open_carry_panic, Action::ToggleNoOpenCarryPanic, "Clears HasBrandishedWeapon so holding firearms never panics NPCs!", true));
                 items.push(MenuItem::sep("---Regional Heat & Combat Flags---"));
@@ -3440,7 +3470,9 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Never Lose Hat / Props", self.player_keep_props, Action::TogglePedConfigFlag(310), "Clears PCF_CanLosePropsOnDamage (310) so hats & shades stay on!", true));
                 items.push(MenuItem::toggle("Force Stealth Stance", self.player_stealth_stance, Action::TogglePedConfigFlag(123), "Sets PCF_RequestStealthMovement (123) for instant crouch-stealth!", true));
                 items.push(MenuItem::toggle("Zero-G Floating Ragdoll", self.player_zero_g_ragdoll, Action::TogglePedConfigFlag(477), "Sets PCF_RagdollFloatsIndefinitely (477) for hilarious floating ragdolls!", true));
-                items.push(MenuItem::sep("---Live Component Status---"));
+                items.push(MenuItem::sep("---Diagnostics---"));
+                items.push(MenuItem::tag("Native Backend", if native_active { nf::context_status().into() } else { "Disabled".into() }, "Script-native refills and buffs", true));
+                items.push(MenuItem::tag("Last Engine Refill", format!("0x{:02X} / 0x{:02X}", d.refill_issued, d.refill_request), "Issued/requested: health 01, armor 02, stamina 04, cores 08, special cores 10, focus 20, metabolism 40", true));
                 items.push(MenuItem::tag("Survival Cores Comp", if d.ped_cores_comp > 0x10000 { format!("0x{:X}", d.ped_cores_comp) } else { "Standby".into() }, "Live Sandbox Engine survival core component pointer", true));
                 items.push(MenuItem::tag("Special Ability Comp", if d.ped_special_comp > 0x10000 { format!("0x{:X}", d.ped_special_comp) } else { "Standby".into() }, "Live Sandbox Engine special ability component pointer", true));
             }
@@ -3449,35 +3481,16 @@ impl MenyooState {
                 use crate::native_fitness::{self as nf, FitnessAction as F};
                 let active = nf::enabled(&self.rvas) && hook::is_installed();
                 let snap = if active { nf::snapshot() } else { None };
-                items.push(MenuItem::tag("Native Backend", if active { "GTAVI Master-style UpdateAll".into() } else { "Disabled".into() }, "Opt-in Scarlett script hook; no TLS impersonation", true));
-                items.push(MenuItem::tag("Script Request", nf::context_status().into(), "Separate script-update dispatcher; report after native execution", true));
-                items.push(MenuItem::tag("Last Character", snap.map(|s| nf::character_name(s.character)).unwrap_or("Not read").into(), "Read either protagonist's attribute ranks", true));
-                items.push(MenuItem::option("Read Fitness / Attribute Ranks", Action::FitnessNative(F::Probe), "Four current and paired attribute values of the active protagonist", active));
-                items.push(MenuItem::option("Read Lucia Attributes", Action::FitnessNative(F::ProbeCharacter(0)), "Read-only", active));
-                items.push(MenuItem::option("Read Jason Attributes", Action::FitnessNative(F::ProbeCharacter(1)), "Read-only", active));
-                for (i,name) in nf::NAMES.into_iter().enumerate() {
-                    let value = snap.map(|s| format!("{} / {}",s.current[i],s.paired[i])).unwrap_or("Not read".into());
-                    items.push(MenuItem::tag(name,value,"Current and paired rank (0-100); not the Fitness app level",true));
-                }
-                items.push(MenuItem::sep("---Active character attributes---"));
+                items.push(MenuItem::tag("Active Character", nf::active_character().filter(|_| active).map(nf::character_name).unwrap_or("Detecting...").into(), "Automatically refreshed while this menu is open; writes resolve the active character again", true));
+                items.push(MenuItem::tag("Native Backend", if active { nf::context_status().into() } else { "Disabled".into() }, "Opt-in Scarlett script hook", true));
+                items.push(MenuItem::option("Refresh Attributes", Action::FitnessNative(F::Probe), "Read the current protagonist immediately", active));
+                items.push(MenuItem::option("Max All Attributes", Action::FitnessNative(F::Progress {mask:15,max:true}), "Set all four active character attributes to 100; permanent change", active));
                 for (kind,name) in nf::NAMES.into_iter().enumerate() {
-                    items.push(MenuItem::option(&format!("{name} +10"),Action::FitnessNative(F::Progress {character:nf::ACTIVE_CHARACTER,mask:1 << kind,max:false}),"Raise both paired ranks by 10, capped at 100; synchronize persistent statistics",active));
-                    items.push(MenuItem::option(&format!("Max {name}"),Action::FitnessNative(F::Progress {character:nf::ACTIVE_CHARACTER,mask:1 << kind,max:true}),"Set both paired ranks and save stats to 100",active));
-                }
-                items.push(MenuItem::option("Max All Attributes (Active)",Action::FitnessNative(F::Progress {character:nf::ACTIVE_CHARACTER,mask:15,max:true}),"Set four active character attributes to 100; permanent change",active));
-                items.push(MenuItem::option("Max Lucia Attributes",Action::FitnessNative(F::Progress {character:0,mask:15,max:true}),"Set all four Lucia attributes to 100",active));
-                items.push(MenuItem::option("Max Jason Attributes",Action::FitnessNative(F::Progress {character:1,mask:15,max:true}),"Set all four Jason attributes to 100",active));
-                items.push(MenuItem::sep("---Native resource refills---"));
-                items.push(MenuItem::option("Refill Health (Native)",Action::FitnessNative(F::RefillHealth),"Read current max health, refill and verify",active));
-                items.push(MenuItem::option("Refill Stamina (Native)",Action::FitnessNative(F::RefillStamina),"Set full fraction 1.0, verify current stamina",active));
-                items.push(MenuItem::option("Refill Equipped Armor (6 parts)",Action::FitnessNative(F::SetArmor),"Read per-part capacity; refill and verify equipped armor; does not spawn a vest",active));
-                items.push(MenuItem::option("Refill Focus (Native Meter)",Action::FitnessNative(F::RefillFocus),"Refill enabled ability slots 0/1; verify normalized meter readback",active));
-                items.push(MenuItem::sep("---Temporary Native Buffs---"));
-                items.push(MenuItem::option("Apply All Buffs", Action::FitnessNative(F::AllBuffs { on: true }), "Apply Health, Stamina and Focus buffs in one script request", active));
-                items.push(MenuItem::option("Remove All Buffs", Action::FitnessNative(F::AllBuffs { on: false }), "Remove all three boosts; may remove naturally acquired buffs", active));
-                for (kind,name) in ["Health / Strength","Stamina / Cardio","Focus"].into_iter().enumerate() {
-                    items.push(MenuItem::option(&format!("Apply {name} Buff"),Action::FitnessNative(F::Boost {kind:kind as u8,on:true}),"Experimental one-shot boost; verify game buff icon",active));
-                    items.push(MenuItem::option(&format!("Remove {name} Buff"),Action::FitnessNative(F::Boost {kind:kind as u8,on:false}),"May remove a naturally acquired buff",active));
+                    let value = snap.map(|s| format!("{} / {}",s.current[kind],s.paired[kind])).unwrap_or("Not read".into());
+                    items.push(MenuItem::sep(&format!("---{name}---")));
+                    items.push(MenuItem::tag("Rank / Paired Rank", value, "Current and paired rank (0-100); not the Fitness app level", true));
+                    items.push(MenuItem::option(&format!("{name} +10"),Action::FitnessNative(F::Progress {mask:1 << kind,max:false}),"Raise both paired ranks by 10, capped at 100; synchronize persistent statistics",active));
+                    items.push(MenuItem::option(&format!("Max {name}"),Action::FitnessNative(F::Progress {mask:1 << kind,max:true}),"Set both paired ranks and save stats to 100",active));
                 }
             }
 
@@ -3496,6 +3509,12 @@ impl MenyooState {
                     let formatted: String = out.chars().rev().collect();
                     format!("{sign}${formatted}")
                 };
+                use crate::native_fitness::{self as nf, FitnessAction as F};
+                let hook_active = hook::is_installed();
+                let native_active = nf::enabled(&self.rvas) && hook_active;
+                let busy = nf::cash_busy();
+                let tx = nf::cash_diagnostics();
+                items.push(MenuItem::tag("Active Character", nf::active_character().filter(|_| native_active).map(nf::character_name).unwrap_or("Not detected").into(), "Automatically follows the current protagonist", true));
                 items.push(MenuItem::sep("---Live Story Mode Balances---"));
                 let mask = if hook::is_installed() { d.cash_valid } else { 0 };
                 let show = |bit, value| if mask & bit != 0 { fmt_dollars(value) } else { "Unavailable".into() };
@@ -3509,21 +3528,20 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::option("Refresh Live Balances", Action::RefreshCashBalances, "Queries CInventory::GetCurrencyBalance on main simulation thread", true));
-                items.push(MenuItem::sep("---Add Story Mode Cash (LIVE)---"));
-                items.push(MenuItem::option("Add $1,000 Cash", Action::AddStoryCash { amount: 1_000, bank: false }, "Adds +$1,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::option("Add $10,000 Cash", Action::AddStoryCash { amount: 10_000, bank: false }, "Adds +$10,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::option("Add $100,000 Cash", Action::AddStoryCash { amount: 100_000, bank: false }, "Adds +$100,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::option("Add $1,000,000 Cash", Action::AddStoryCash { amount: 1_000_000, bank: false }, "Adds +$1,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::option("Add $10,000,000 Cash", Action::AddStoryCash { amount: 10_000_000, bank: false }, "Adds +$10,000,000 directly into live Story Mode CURRENCY_CASH inventory!", true));
-                items.push(MenuItem::sep("---Game-owned cash rewards (Experimental)---"));
-                let tx_enabled = crate::native_fitness::enabled(&self.rvas) && hook::is_installed() && !crate::native_fitness::cash_busy();
-                items.push(MenuItem::tag("Cash Transaction", if crate::native_fitness::cash_busy() { "Pending / cooldown".into() } else { "Idle".into() }, "A failed/timeout reward is never retried automatically", true));
-                for (amount,label) in [(10_000,"Grant $10,000 (Transaction)"),(100_000,"Grant $100,000 (Transaction)"),(1_000_000,"Grant $1,000,000 (Transaction)"),(10_000_000,"Grant $10,000,000 (Transaction)")] {
-                    items.push(MenuItem::option(label,Action::FitnessNative(crate::native_fitness::FitnessAction::GrantCash(amount)),"Game inventory reward requests, max 100,000 per batch; await exact balance",tx_enabled));
-                }
-                items.push(MenuItem::sep("---Direct Bank Deposits (LIVE)---"));
-                items.push(MenuItem::option("Deposit $100,000 to Bank", Action::AddStoryCash { amount: 100_000, bank: true }, "Deposits +$100,000 directly into live Story Mode Bank account slot!", true));
-                items.push(MenuItem::option("Deposit $1,000,000 to Bank", Action::AddStoryCash { amount: 1_000_000, bank: true }, "Deposits +$1,000,000 directly into live Story Mode Bank account slot!", true));
+                items.push(MenuItem::sep("---Add Money---"));
+                let amount = CASH_AMOUNTS[self.cash_amount_index.min(CASH_AMOUNTS.len() - 1)];
+                items.push(MenuItem::slider("Amount", fmt_dollars(amount), Action::CycleCashAmount, "Left/right: $100, $1,000, $10,000, $100,000, $1,000,000, $10,000,000", true));
+                items.push(MenuItem::option("Grant Cash (Transaction)", Action::FitnessNative(F::GrantCash(amount)), "Experimental game-owned reward; confirm exact balance before another batch", native_active && !busy));
+                items.push(MenuItem::option("Add Cash (Direct)", Action::AddStoryCash { amount, bank: false }, "Alternative direct edit of a validated existing cash item; never automatic", hook_active && !busy));
+                items.push(MenuItem::option("Deposit to Bank (Direct)", Action::AddStoryCash { amount, bank: true }, "Requires a unique validated bank account slot", hook_active && !busy));
+                items.push(MenuItem::sep("---Transaction Diagnostics---"));
+                items.push(MenuItem::tag("Transaction State", if busy { "Pending / cooldown".into() } else if native_active { "Ready".into() } else { "Disabled".into() }, "No automatic fallback or retry after an uncertain reward", true));
+                items.push(MenuItem::tag("Last Result", tx.status.into(), tx.status, true));
+                items.push(MenuItem::tag("Transaction ID", tx.transaction.map(|id| format!("0x{id:08X}")).unwrap_or("None".into()), "ID returned by the game-owned reward worker", true));
+                items.push(MenuItem::tag("Balance / Expected", match (tx.observed, tx.expected) {
+                    (Some(actual), Some(expected)) => format!("{} / {}", fmt_dollars(actual), fmt_dollars(expected)),
+                    _ => "Not available".into(),
+                }, "Last observed inventory reward balance compared with target", true));
             }
 
             SubmenuId::WardrobeOutfits => {
@@ -5332,7 +5350,9 @@ impl MenyooState {
                 }
             }
             Action::AddStoryCash { amount, bank } => {
-                if hook::enqueue(MainThreadCmd::AddStoryCash { amount, bank }) {
+                if crate::native_fitness::cash_busy() {
+                    self.push_toast("Cash & Bank", "Busy", "Wait for the transaction or uncertainty cooldown.", Duration::from_secs(3), false);
+                } else if hook::enqueue(MainThreadCmd::AddStoryCash { amount, bank }) {
                     self.push_toast(
                         "Cash & Bank",
                         "CURRENCY_CASH",
@@ -5342,6 +5362,12 @@ impl MenyooState {
                     );
                 } else {
                     self.push_toast("Cash & Bank", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
+                }
+            }
+            Action::CycleCashAmount => {
+                if step_dir != 0 {
+                    self.cash_amount_index = (self.cash_amount_index as i32 + step_dir)
+                        .clamp(0, CASH_AMOUNTS.len() as i32 - 1) as usize;
                 }
             }
             Action::RefreshCashBalances => {

@@ -19,8 +19,8 @@ use windows_sys::Win32::System::Memory::{
 #[derive(Clone, Copy, Debug)]
 pub enum FitnessAction {
     Probe,
-    ProbeCharacter(u8),
-    Progress { character: u8, mask: u8, max: bool },
+    AutoProbe { attributes: bool },
+    Progress { mask: u8, max: bool },
     Boost { kind: u8, on: bool },
     AllBuffs { on: bool },
     RefillFocus,
@@ -29,7 +29,6 @@ pub enum FitnessAction {
     SetArmor,
     GrantCash(i64),
 }
-pub const ACTIVE_CHARACTER: u8 = 2;
 pub const NAMES: [&str; 4] = ["Health", "Stamina", "Melee", "Focus"];
 const CHARACTERS: [u32; 2] = [0x2FE5_AF54, 0x257E_5BAC]; // Lucia, Jason
 const STAT_SCOPES: [u32; 2] = [0xB363_4B85, 0x2535_0E5C];
@@ -37,12 +36,16 @@ const ATTRIBUTE_ITEMS: [u32; 4] = [0x9DCA_FF51, 0xBCE5_4899, 0x5370_CE85, 0x3FCF
 const STAT_KINDS: [u32; 2] = [0xE118_B47E, 0x87F4_1B44];
 
 type Native = (u64, u64);
+// Story stat IDs (joaat("lucia"/"jason")) differ from player character model hashes.
+const PLAYER_CHARACTER_HASHES: [u32; 2] = [0xD058_819F, 0x072B_3FF4];
 const CURRENT_CHAR: Native = (0x044F_EFD0, 0x726F_FB79_50D1_EB82);
+const PLAYER_INDEX: Native = (0x0450_1320, 0x26A8_372B_B81C_7A4F);
+const PLAYER_CHARACTER: Native = (0x0450_0A90, 0x6BB6_83FC_651C_CE47);
 const STAT_GET: Native = (0x04BF_3C60, 0x5BEA_2E0B_9957_1F5A);
 const STAT_SET: Native = (0x04BF_8730, 0xC944_1974_E6FA_0BD7);
 const SAVE_STAT_GET: Native = (0x0446_3DE0, 0x37FD_10C1_8980_43D5);
 const SAVE_STAT_SET: Native = (0x0446_40B0, 0x6A19_A111_5B22_0A20);
-const PED_ID: Native = (0x0450_13E0, 0x2DFE_46C8_D8A0_DAA1); // GET_PLAYER_PED(0)
+const PED_ID: Native = (0x0450_13E0, 0x2DFE_46C8_D8A0_DAA1); // GET_PLAYER_PED(current index)
 const EXISTS: Native = (0x03C0_7510, 0xD1F0_E988_2BD4_2914);
 // xboxsx-930: IS_SPECIAL_ABILITY_ENABLED(Ped, int slot), 3 argument cells / 1 return.
 const FOCUS_ENABLED: Native = (0x0450_3960, 0xA062_B76B_2193_7A68);
@@ -70,6 +73,31 @@ pub struct FitnessSnapshot {
     pub paired: [i32; 4],
 }
 static SNAPSHOT: Mutex<Option<FitnessSnapshot>> = Mutex::new(None);
+static ACTIVE_PLAYER: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+static AUTO_INSTALL_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn character_from_player_hash(hash: u32) -> Option<u32> {
+    PLAYER_CHARACTER_HASHES.iter().position(|&id| id == hash).map(|i| CHARACTERS[i])
+}
+
+pub fn active_character() -> Option<u32> {
+    ACTIVE_PLAYER.try_lock().ok().and_then(|p| *p)
+        .filter(|(_, observed)| observed.elapsed() < Duration::from_secs(5))
+        .map(|(id, _)| id)
+}
+
+fn observe_character(id: u32) {
+    let mut active = ACTIVE_PLAYER.lock().unwrap_or_else(|e| e.into_inner());
+    if active.as_ref().map(|(old, _)| *old) != Some(id) {
+        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    *active = Some((id, Instant::now()));
+}
+
+fn clear_observed_character() {
+    *ACTIVE_PLAYER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 static STATUS: AtomicU8 = AtomicU8::new(0);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -88,7 +116,8 @@ pub fn context_status() -> &'static str {
 }
 
 pub fn snapshot() -> Option<FitnessSnapshot> {
-    SNAPSHOT.try_lock().ok().and_then(|s| *s)
+    let active = active_character()?;
+    SNAPSHOT.try_lock().ok().and_then(|s| *s).filter(|s| s.character == active)
 }
 pub fn enabled(r: &RvaTable) -> bool { r.experimental_fitness_native == 1 }
 pub fn character_name(id: u32) -> &'static str {
@@ -218,6 +247,35 @@ static REQUEST_PENDING: AtomicBool = AtomicBool::new(false);
 static CASH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CASH_COOLDOWN: Mutex<Option<Instant>> = Mutex::new(None);
 
+#[derive(Clone, Copy)]
+pub struct CashDiagnostics {
+    pub status: &'static str,
+    pub transaction: Option<u32>,
+    pub expected: Option<i64>,
+    pub observed: Option<i64>,
+}
+impl CashDiagnostics {
+    const fn new(status: &'static str) -> Self {
+        Self { status, transaction: None, expected: None, observed: None }
+    }
+}
+static CASH_DIAG: Mutex<CashDiagnostics> = Mutex::new(CashDiagnostics::new("Not requested"));
+
+pub fn cash_diagnostics() -> CashDiagnostics {
+    CASH_DIAG.try_lock().map(|d| *d).unwrap_or(CashDiagnostics::new("Updating"))
+}
+
+fn cash_status(status: &'static str) {
+    CASH_DIAG.lock().unwrap_or_else(|e| e.into_inner()).status = status;
+}
+
+fn cash_readback(expected: i64, observed: i64, transaction: Option<u32>) {
+    let mut d = CASH_DIAG.lock().unwrap_or_else(|e| e.into_inner());
+    d.expected = Some(expected);
+    d.observed = Some(observed);
+    d.transaction = transaction;
+}
+
 pub fn cash_busy() -> bool {
     CASH_ACTIVE.load(Ordering::Acquire)
         || CASH_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|until| Instant::now() < until)
@@ -232,8 +290,23 @@ fn finish_cash(uncertain: bool) {
 }
 
 fn notify(action: FitnessAction, message: &'static str, success: bool) {
-    let feature = if matches!(action, FitnessAction::GrantCash(_)) { "Cash Transaction" } else { "Fitness / Buffs" };
+    let feature = if matches!(action, FitnessAction::GrantCash(_)) {
+        cash_status(message);
+        tracing::info!(success, result = message, "Cash transaction result");
+        "Cash Transaction"
+    } else { "Fitness / Buffs" };
     crate::hook::report_trainer_notice(feature, message, success);
+}
+
+pub(crate) fn report_submit_error(action: FitnessAction, reason: &'static str) {
+    if matches!(action, FitnessAction::AutoProbe { .. }) {
+        tracing::debug!(reason, "Automatic character read deferred");
+    } else if matches!(action, FitnessAction::GrantCash(_)) && cash_busy() {
+        // Preserve the actual in-flight job's diagnostics if a second click is rejected.
+        crate::hook::report_trainer_notice("Cash Transaction", reason, false);
+    } else {
+        notify(action, reason, false);
+    }
 }
 
 fn install_script_hook(base: u64) -> Result<(), &'static str> {
@@ -288,31 +361,48 @@ pub fn clear() {
     if CASH_ACTIVE.load(Ordering::Acquire) {
         // An accepted engine reward cannot be revoked. Do not immediately allow
         // another cash write while a cancelled transaction may still complete.
+        cash_status("Cancelled; inspect balance before another grant.");
         finish_cash(true);
     }
-    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_observed_character();
+    AUTO_INSTALL_FAILED.store(false, Ordering::Release);
     STATUS.store(8, Ordering::Release);
 }
 
 pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'static str> {
     if !enabled(r) { return Err("Experimental native backend disabled in rvas.json."); }
+    let automatic = matches!(action, FitnessAction::AutoProbe { .. });
+    if automatic && AUTO_INSTALL_FAILED.load(Ordering::Acquire) { return Ok(()); }
     if let FitnessAction::GrantCash(amount) = action {
         if !(1..=10_000_000).contains(&amount) { return Err("Cash grant must be between 1 and 10,000,000."); }
         if cash_busy() { return Err("A cash transaction is pending or cooling down."); }
     }
     let epoch = EPOCH.load(Ordering::Acquire);
-    let mut pending = REQUEST.try_lock().map_err(|_| "Script native dispatcher busy.")?;
-    if pending.as_ref().is_some_and(|p| p.epoch == epoch) { return Err("A script-native request is already pending."); }
+    let mut pending = match REQUEST.try_lock() {
+        Ok(q) => q,
+        Err(_) if automatic => return Ok(()),
+        Err(_) => return Err("Script native dispatcher busy."),
+    };
+    if let Some(p) = pending.as_ref().filter(|p| p.epoch == epoch) {
+        if automatic { return Ok(()); }
+        if !matches!(p.action, FitnessAction::AutoProbe { .. }) {
+            return Err("A script-native request is already pending.");
+        }
+        // Explicit player actions supersede a queued read-only automatic probe.
+    }
     if let Err(reason) = install_script_hook(base) {
         STATUS.store(7, Ordering::Release);
+        AUTO_INSTALL_FAILED.store(true, Ordering::Release);
         return Err(reason);
     }
+    AUTO_INSTALL_FAILED.store(false, Ordering::Release);
     if EPOCH.load(Ordering::Acquire) != epoch { return Err("RVA configuration changed during script hook setup."); }
     if matches!(action, FitnessAction::GrantCash(_)) {
         CASH_ACTIVE.store(true, Ordering::Release);
+        *CASH_DIAG.lock().unwrap_or_else(|e| e.into_inner()) = CashDiagnostics::new("Queued for script tick");
     }
     *pending = Some(Request { base, action, epoch, queued: Instant::now(), cash: None });
-    STATUS.store(2, Ordering::Release);
+    if !automatic { STATUS.store(2, Ordering::Release); }
     REQUEST_PENDING.store(true, Ordering::Release);
     Ok(())
 }
@@ -320,14 +410,19 @@ pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'st
 pub fn poll_timeout() {
     if !REQUEST_PENDING.load(Ordering::Acquire) { return; }
     if let Ok(mut q) = REQUEST.try_lock()
-        && q.as_ref().is_some_and(|r| r.queued.elapsed() >= Duration::from_secs(10))
+        && q.as_ref().is_some_and(|r| r.queued.elapsed() >= Duration::from_secs(if r.cash.is_some() { 12 } else { 10 }))
         && let Some(job) = q.take()
     {
         REQUEST_PENDING.store(false, Ordering::Release);
+        if matches!(job.action, FitnessAction::AutoProbe { .. }) {
+            clear_observed_character();
+            return;
+        }
         STATUS.store(6, Ordering::Release);
         if matches!(job.action,FitnessAction::GrantCash(_)) {
-            finish_cash(job.cash.is_some());
+            finish_cash(job.cash.as_ref().is_some_and(|s| s.attempted));
             notify(job.action,"Cash request timed out; no batch retried. Inspect actual balance.",false);
+            let _ = crate::hook::enqueue(crate::hook::MainThreadCmd::RefreshCashBalancesQuiet);
         } else {
             notify(job.action,"No script UpdateAll tick within 10 seconds; request cancelled.",false);
         }
@@ -350,12 +445,32 @@ extern "system" fn update_detour(collection: *mut c_void) {
     REQUEST_PENDING.store(false, Ordering::Release);
     let cash = matches!(job.action, FitnessAction::GrantCash(_));
     if job.epoch != EPOCH.load(Ordering::Acquire) {
-        if cash { finish_cash(job.cash.is_some()); }
+        if cash { finish_cash(job.cash.as_ref().is_some_and(|s| s.attempted)); }
         return;
     }
-    if job.queued.elapsed() >= Duration::from_secs(10) {
+    if let FitnessAction::AutoProbe { attributes } = job.action {
+        if job.queued.elapsed() < Duration::from_secs(10) {
+            let result = Session::open(job.base).and_then(|s| {
+                s.ped()?;
+                if attributes {
+                    if let Err(reason) = s.active_index().and_then(|index| s.probe(index)) {
+                        // An unavailable rank must not hide an independently validated protagonist.
+                        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        tracing::debug!(reason, "Automatic attribute read unavailable");
+                    }
+                }
+                Ok(())
+            });
+            if result.is_err() || EPOCH.load(Ordering::Acquire) != job.epoch {
+                clear_observed_character();
+            }
+            if let Err(reason) = result { tracing::debug!(reason, "Automatic character read unavailable"); }
+        }
+        return;
+    }
+    if job.cash.is_none() && job.queued.elapsed() >= Duration::from_secs(10) {
         STATUS.store(6, Ordering::Release);
-        if cash { finish_cash(job.cash.is_some()); }
+        if cash { finish_cash(false); }
         notify(job.action,"Script request timed out; no pending batch retried.",false);
         return;
     }
@@ -368,8 +483,8 @@ extern "system" fn update_detour(collection: *mut c_void) {
         }
     });
     if EPOCH.load(Ordering::Acquire) != job.epoch {
-        if cash { finish_cash(true); }
-        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if cash { finish_cash(job.cash.as_ref().is_some_and(|s| s.attempted)); }
+        clear_observed_character();
         STATUS.store(8, Ordering::Release);
         return;
     }
@@ -383,13 +498,16 @@ extern "system" fn update_detour(collection: *mut c_void) {
             if cash {
                 finish_cash(false);
                 // Balance UI remains on the existing main-thread read path.
-                let _ = crate::hook::enqueue(crate::hook::MainThreadCmd::RefreshCashBalances);
+                let _ = crate::hook::enqueue(crate::hook::MainThreadCmd::RefreshCashBalancesQuiet);
             }
             STATUS.store(4, Ordering::Release);
             notify(job.action,message,true);
         }
         Err(reason) => {
-            if cash { finish_cash(true); }
+            if cash {
+                finish_cash(job.cash.as_ref().is_some_and(|s| s.attempted));
+                let _ = crate::hook::enqueue(crate::hook::MainThreadCmd::RefreshCashBalancesQuiet);
+            }
             STATUS.store(5, Ordering::Release);
             notify(job.action,reason,false);
         }
@@ -454,26 +572,32 @@ impl Session {
         let value = f32::from_bits(self.scalar(native,args)?);
         if value.is_finite() { Ok(value) } else { Err("Invalid native floating point result.") }
     }
+    fn active_player(&self) -> Result<(u32, u32), &'static str> {
+        let index = self.scalar(PLAYER_INDEX, &[])?;
+        let hash = self.scalar(PLAYER_CHARACTER, &[u64::from(index)])?;
+        let character = character_from_player_hash(hash).ok_or("No supported active Story Mode character.")?;
+        let current = self.scalar(CURRENT_CHAR, &[])?;
+        if current != character {
+            return Err("Active player character is changing or does not match story stat ID.");
+        }
+        Ok((index, character))
+    }
     fn character(&self) -> Result<u32, &'static str> {
-        let character = self.scalar(CURRENT_CHAR,&[])?;
-        if !CHARACTERS.contains(&character) { return Err("No supported active Story Mode character."); }
-        Ok(character)
+        self.active_player().map(|(_, id)| id)
     }
     fn ped(&self) -> Result<[u64;2], &'static str> {
-        self.character()?;
-        let ret = self.call(PED_ID,&[0],2)?;
+        let (index, character) = self.active_player()?;
+        let ret = self.call(PED_ID, &[u64::from(index)], 2)?;
         let ped = [ret[0],ret[1]];
         if ped == [0,0] || ped.contains(&u64::MAX) || !self.flag(EXISTS,&ped)? {
             return Err("Local player GUID is unavailable.");
         }
+        observe_character(character);
         Ok(ped)
     }
-    fn target_character(&self, character: u8) -> Result<usize, &'static str> {
-        if character == ACTIVE_CHARACTER {
-            let active = self.character()?;
-            CHARACTERS.iter().position(|&id| id == active).ok_or("Unknown current character.")
-        } else if character < 2 { Ok(character as usize) }
-        else { Err("Invalid character selection.") }
+    fn active_index(&self) -> Result<usize, &'static str> {
+        let active = self.character()?;
+        CHARACTERS.iter().position(|&id| id == active).ok_or("Unknown current character.")
     }
     fn get_rank(&self, character: u32, slot: u32) -> Result<i32, &'static str> {
         let value = self.scalar(STAT_GET,&[character as u64,slot as u64])? as i32;
@@ -489,7 +613,7 @@ impl Session {
         }
         let result = FitnessSnapshot { character,current,paired };
         *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        tracing::info!(character, ?current, ?paired, "GTAVI Master attribute slots 0..3 / 30..33");
+        tracing::debug!(character, ?current, ?paired, "GTAVI Master attribute slots 0..3 / 30..33");
         Ok(result)
     }
 }
@@ -502,10 +626,10 @@ fn progress_target(current: i32, paired: i32, max: bool) -> Option<i32> {
     Some(if max { 100 } else { (current.max(paired)+10).min(100) })
 }
 
-fn apply_attributes(session: &Session, character: u8, mask: u8, max: bool) -> Result<&'static str,&'static str> {
+fn apply_attributes(session: &Session, mask: u8, max: bool) -> Result<&'static str,&'static str> {
     if mask == 0 || mask & !0xF != 0 { return Err("Invalid attribute selection."); }
     session.preflight(&[STAT_GET,STAT_SET,SAVE_STAT_SET,SAVE_STAT_GET])?;
-    let index = session.target_character(character)?;
+    let index = session.active_index()?;
     let data = session.probe(index)?;
     // Preflight both paired slots before applying any selected attribute.
     let mut values = [None;4];
@@ -517,7 +641,7 @@ fn apply_attributes(session: &Session, character: u8, mask: u8, max: bool) -> Re
     *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     for (i,target) in values.into_iter().enumerate() {
         let Some(target) = target else { continue; };
-        if character == ACTIVE_CHARACTER && session.character()? != data.character {
+        if session.character()? != data.character {
             return Err("Active character changed; earlier attribute writes may have applied.");
         }
         for slot in [i as u32,i as u32+30] {
@@ -537,6 +661,9 @@ fn apply_attributes(session: &Session, character: u8, mask: u8, max: bool) -> Re
                 return Err("Save-stat readback mismatch; earlier writes may have applied.");
             }
         }
+    }
+    if session.character()? != data.character {
+        return Err("Active character changed during attribute update.");
     }
     session.probe(index)?;
     Ok("Attribute ranks, paired values and save-stat readback verified.")
@@ -645,13 +772,13 @@ fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&
     let ped = session.ped()?;
     let [lo,hi] = ped;
     match action {
-        FitnessAction::Probe | FitnessAction::ProbeCharacter(_) => {
+        FitnessAction::Probe => {
             *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let character = match action { FitnessAction::ProbeCharacter(c) => c,_ => ACTIVE_CHARACTER };
-            session.probe(session.target_character(character)?)?;
-            Ok("Four attribute ranks and paired values read.")
+            session.probe(session.active_index()?)?;
+            Ok("Active character's four attribute ranks and paired values read.")
         }
-        FitnessAction::Progress {character,mask,max} => apply_attributes(session,character,mask,max),
+        FitnessAction::AutoProbe { .. } => Err("Automatic read must use the read-only dispatcher."),
+        FitnessAction::Progress {mask,max} => apply_attributes(session,mask,max),
         FitnessAction::Boost {kind,on} => {
             let native = *BOOSTS.get(kind as usize).ok_or("Invalid buff type.")?;
             set_buffs(session, ped, &[native], on)?;
@@ -724,38 +851,75 @@ struct CashTransaction {
     expected: i64,
     transaction: u32,
     submitted: Instant,
+    last_poll: Instant,
+    last_observed: Option<i64>,
+    attempted: bool,
 }
 
-fn function_entry(base: u64, rva: u64, text: CodeRange) -> bool {
-    if !text.contains(rva,1) || !executable_address(base+rva) { return false; }
-    let Some((directory,count)) = exception_directory(base) else { return false; };
+// A Windows x64 leaf function can legitimately have no unwind record.
+// Reject addresses inside another function, unreadable directories and
+// non-executable pages. Only the pinned upstream getter RVAs may use the
+// leaf exception, and only when their page belongs to the validated image.
+fn function_entry(base: u64, rva: u64, text: CodeRange) -> Result<bool, &'static str> {
+    if !text.contains(rva, 1) || !executable_address(base + rva) {
+        return Err("Cash worker address not executable.");
+    }
+    let (directory, count) = exception_directory(base).ok_or("Cash PE exception directory unavailable.")?;
     let mut lo = 0usize;
     let mut hi = count;
-    // Windows x64 exception directory is sorted by BeginAddress.
     let mut reader = FastSafeReader::new();
     while lo < hi {
-        let mid = lo + (hi-lo)/2;
-        let Some([start,end,_]) = reader.read::<[u32;3]>((directory+12*mid as u64) as usize) else { return false; };
+        let mid = lo + (hi - lo) / 2;
+        let [start,end,_] = reader.read::<[u32;3]>((directory+12*mid as u64) as usize)
+            .ok_or("Cash PE unwind record unreadable.")?;
         let start = u64::from(start);
-        if start == rva { return u64::from(end)>start && text.contains(start,u64::from(end)-start); }
-        if start < rva { lo=mid+1; } else { hi=mid; }
+        let end = u64::from(end);
+        if start == rva {
+            return if end > start && text.contains(start, end - start) { Ok(true) }
+                else { Err("Cash worker unwind entry malformed.") };
+        }
+        if start < rva {
+            if rva < end { return Err("Cash worker points inside another function."); }
+            lo = mid + 1;
+        } else { hi = mid; }
     }
-    false
+    Ok(false)
+}
+
+fn image_owned_code(base: u64, rva: u64) -> bool {
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe { VirtualQuery((base + rva) as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0 && mbi.AllocationBase as u64 == base && mbi.State == MEM_COMMIT
+        && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+        && mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0
 }
 
 fn cash_preflight(s: &Session) -> Result<(), &'static str> {
-    for rva in [CASH_INVENTORY_GET,CASH_BALANCE_GET,CASH_REWARD_SUBMIT] {
-        if !function_entry(s.base,rva,s.text) {
-            tracing::warn!(rva,"Cash reward worker is not a validated executable function entry");
-            return Err("Cash reward worker address failed executable validation.");
+    cash_status("Validating cash reward workers");
+    for (rva, allow_leaf, name) in [
+        (CASH_INVENTORY_GET, true, "Cash inventory getter failed validation."),
+        (CASH_BALANCE_GET, true, "Cash balance getter failed validation."),
+        (CASH_REWARD_SUBMIT, false, "Cash reward submit worker failed validation."),
+    ] {
+        match function_entry(s.base, rva, s.text) {
+            Ok(true) => {}
+            Ok(false) if allow_leaf && image_owned_code(s.base, rva) => {
+                tracing::info!(rva, "Known-build cash getter has no unwind record; executable image page verified");
+            }
+            result => {
+                tracing::warn!(rva, ?result, name, "Cash reward worker validation failed");
+                return Err(name);
+            }
         }
     }
     let vtable = s.base+CASH_REQUEST_VTABLE;
     let first = safe_read::<u64>(vtable as usize).ok_or("Cash request vtable unreadable.")?;
     if !first.checked_sub(s.base).is_some_and(|rva| s.text.contains(rva,1))
         || !executable_address(first)
-        || safe_read::<u32>((s.base+CASH_INVALID_TRANSACTION) as usize).is_none()
-    { return Err("Cash reward request metadata failed validation."); }
+    { return Err("Cash request vtable target failed validation."); }
+    if safe_read::<u32>((s.base+CASH_INVALID_TRANSACTION) as usize).is_none() {
+        return Err("Cash transaction sentinel unavailable.");
+    }
     Ok(())
 }
 
@@ -799,12 +963,20 @@ fn submit_cash_batch(s: &Session, state: &mut CashTransaction, epoch: u64) -> Re
     let submit: extern "system" fn(u64,*mut u32,*const RewardRequest,u8) =
         unsafe { std::mem::transmute((s.base+CASH_REWARD_SUBMIT) as usize) };
     let mut transaction=invalid;
+    state.attempted = true;
+    cash_readback(expected, before, None);
+    cash_status("Submitting game-owned reward");
+    tracing::info!(amount, before, expected, "Submitting cash reward batch");
     submit(state.inventory,&mut transaction,&request,2);
-    if transaction==invalid { return Err("Cash reward submission not confirmed; inspect actual balance."); }
+    if transaction==invalid { return Err("Cash reward worker returned invalid transaction ID."); }
     state.transaction=transaction;
     state.remaining-=amount;
     state.expected=expected;
     state.submitted=Instant::now();
+    state.last_poll=state.submitted;
+    state.last_observed=Some(before);
+    cash_readback(expected, before, Some(transaction));
+    cash_status("Reward submitted; awaiting balance");
     tracing::info!(transaction,amount,expected,remaining=state.remaining,"Cash reward submitted; awaiting balance");
     Ok(())
 }
@@ -814,22 +986,34 @@ fn tick_cash(s: &Session, job: &mut Request, amount: i64) -> Result<Step,&'stati
         cash_preflight(s)?;
         let ped=s.ped()?;
         let inventory=cash_inventory(s)?;
-        let mut state=CashTransaction { ped,inventory,remaining:amount,expected:0,transaction:0,submitted:Instant::now() };
-        submit_cash_batch(s,&mut state,job.epoch)?;
+        let now=Instant::now();
+        // Keep the state even on a failed submission: an uncertain engine-owned
+        // reward must not be retried or followed immediately by a direct write.
+        job.cash=Some(CashTransaction { ped,inventory,remaining:amount,expected:0,transaction:0,
+            submitted:now,last_poll:now,last_observed:None,attempted:false });
+        let state=job.cash.as_mut().ok_or("Cash transaction state unavailable.")?;
+        submit_cash_batch(s,state,job.epoch)?;
         job.queued=state.submitted;
-        job.cash=Some(state);
         return Ok(Step::Pending);
     }
     let state=job.cash.as_mut().ok_or("Cash transaction state unavailable.")?;
+    if state.last_poll.elapsed() < Duration::from_millis(100) { return Ok(Step::Pending); }
+    state.last_poll=Instant::now();
     if s.ped()?!=state.ped || cash_inventory(s)?!=state.inventory {
         return Err("Cash transaction interrupted by player/inventory change; previous reward may still complete.");
     }
     let actual=cash_balance(s,state.inventory)?;
+    if state.last_observed != Some(actual) {
+        tracing::info!(transaction=state.transaction, actual, expected=state.expected, "Cash reward balance readback");
+        state.last_observed=Some(actual);
+    }
+    cash_readback(state.expected, actual, Some(state.transaction));
     if actual==state.expected {
         if state.remaining==0 { return Ok(Step::Complete("All cash reward batches confirmed by balance readback.")); }
         submit_cash_batch(s,state,job.epoch)?;
         job.queued=state.submitted;
     } else if state.submitted.elapsed()>=Duration::from_secs(10) {
+        tracing::warn!(transaction=state.transaction, actual, expected=state.expected, "Cash reward unconfirmed");
         return Err("Cash reward balance not confirmed; stopped without retrying.");
     }
     Ok(Step::Pending)
@@ -860,6 +1044,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<RewardRequest>(),0x40);
         assert_eq!(std::mem::offset_of!(RewardRequest,rewards),0x28);
         assert_eq!(cash_batch(200,120_000),Some((100_000,100_200)));
+        assert_eq!(cash_batch(0,100),Some((100,100)));
+        assert_eq!(cash_batch(100,1_000),Some((1_000,1_100)));
         assert_eq!(cash_batch(100,50),Some((50,150)));
         assert_eq!(cash_batch(CASH_MAX-1,2),None);
         assert_eq!(cash_batch(0,0),None);
@@ -888,5 +1074,8 @@ mod tests {
         assert_eq!(character_name(CHARACTERS[0]),"Lucia");
         assert_eq!(character_name(CHARACTERS[1]),"Jason");
         assert_eq!(character_name(0),"Unknown character");
+        assert_eq!(character_from_player_hash(0xD058_819F), Some(CHARACTERS[0]));
+        assert_eq!(character_from_player_hash(0x072B_3FF4), Some(CHARACTERS[1]));
+        assert_eq!(character_from_player_hash(0), None);
     }
 }
