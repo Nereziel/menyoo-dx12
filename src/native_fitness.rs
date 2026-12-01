@@ -1,15 +1,16 @@
-//! Experimental, limited GTA VI script-native bridge for offline fitness actions.
-//! The documented handler RVAs are candidates, NOT direct C++ function entry points.
-//! Sources: https://github.com/ragetools/vi-natives (xboxsx-930)
-//! ABI and TLS/hash-stub research: https://github.com/RAGEngineer/GTAVI-Native-Database
-//! The Xbox VM and VIctory TLS layout are independently documented in ScriptHook VI:
-//! https://github.com/modpapi/scripthook-vi/tree/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6
-//! Require the known executable, matching handler hash and a local story script
-//! context. If needed, use the title's own balanced scope enter/leave on an
-//! instance belonging to this OS thread. Never steal another thread's TLS.
-use crate::trainer::{self, RvaTable, safe_read};
+//! Offline Scarlett script-native dispatcher and player progress actions.
+//! Rust adaptation of the GTAVI Master script UpdateAll dispatcher, attribute
+//! synchronization and six-part armor/stamina logic (MIT; see
+//! docs/licenses/gta6master-MIT.txt). Source pinned to c274e4d0ee0753a1a52e620675276633a5c7c5b8.
+//! https://github.com/oakboat/gta6master
+//! No native calls from Menyoo's simulation/render thread and no TLS impersonation.
+use crate::trainer::{self, RvaTable, FastSafeReader, safe_read};
+use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use minhook::MinHook;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
     PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
@@ -18,22 +19,41 @@ use windows_sys::Win32::System::Memory::{
 #[derive(Clone, Copy, Debug)]
 pub enum FitnessAction {
     Probe,
-    Progress { mask: u8, max: bool },
+    ProbeCharacter(u8),
+    Progress { character: u8, mask: u8, max: bool },
     Boost { kind: u8, on: bool },
     RefillFocus,
+    RefillStamina,
+    RefillHealth,
     SetArmor,
 }
+pub const ACTIVE_CHARACTER: u8 = 2;
+pub const NAMES: [&str; 4] = ["Health", "Stamina / Cardio", "Melee / Strength", "Focus"];
+const CHARACTERS: [u32; 2] = [0x2FE5_AF54, 0x257E_5BAC]; // Lucia, Jason
+const STAT_SCOPES: [u32; 2] = [0xB363_4B85, 0x2535_0E5C];
+const ATTRIBUTE_ITEMS: [u32; 4] = [0x9DCA_FF51, 0xBCE5_4899, 0x5370_CE85, 0x3FCF_821A];
+const STAT_KINDS: [u32; 2] = [0xE118_B47E, 0x87F4_1B44];
 
-const RAW_SLOTS: [u32; 3] = [0, 1, 3];
-pub const NAMES: [&str; 3] = ["Strength", "Cardio", "Focus"];
-const CURRENT_CHAR: (u64, u64) = (0x044F_EFD0, 0x726F_FB79_50D1_EB82);
-const STAT_GET: (u64, u64) = (0x04BF_3C60, 0x5BEA_2E0B_9957_1F5A);
-const STAT_SET: (u64, u64) = (0x04BF_8730, 0xC944_1974_E6FA_0BD7);
-const PED_ID: (u64, u64) = (0x0450_4480, 0x6471_F11F_F69D_8A77);
-const FOCUS_GET: (u64, u64) = (0x0450_1440, 0xCB46_5154_10D6_6217);
-const FOCUS_SET: (u64, u64) = (0x0450_8320, 0x74C5_D2DA_F356_C98E);
-const ARMOR_SET: (u64, u64) = (0x04BD_7A70, 0x3447_39AA_F8F2_9535);
-const BOOSTS: [(u64, u64); 3] = [
+type Native = (u64, u64);
+const CURRENT_CHAR: Native = (0x044F_EFD0, 0x726F_FB79_50D1_EB82);
+const STAT_GET: Native = (0x04BF_3C60, 0x5BEA_2E0B_9957_1F5A);
+const STAT_SET: Native = (0x04BF_8730, 0xC944_1974_E6FA_0BD7);
+const SAVE_STAT_GET: Native = (0x0446_3DE0, 0x37FD_10C1_8980_43D5);
+const SAVE_STAT_SET: Native = (0x0446_40B0, 0x6A19_A111_5B22_0A20);
+const PED_ID: Native = (0x0450_13E0, 0x2DFE_46C8_D8A0_DAA1); // GET_PLAYER_PED(0)
+const EXISTS: Native = (0x03C0_7510, 0xD1F0_E988_2BD4_2914);
+const FOCUS_GET: Native = (0x0450_1440, 0xCB46_5154_10D6_6217);
+const FOCUS_SET: Native = (0x0450_8320, 0x74C5_D2DA_F356_C98E);
+const ARMOR_GET: Native = (0x04BC_B960, 0x8A0D_0444_46E8_FB87);
+const ARMOR_MAX: Native = (0x04BC_D1B0, 0x9B2B_5774_6024_69A3);
+const ARMOR_SET: Native = (0x04BD_79E0, 0xC335_7AF4_A6E5_DEC9);
+const STAMINA_GET: Native = (0x04BC_D8D0, 0x76C5_574A_88A5_E358);
+const STAMINA_MAX: Native = (0x04BC_D340, 0x49EC_11AA_34BD_501D);
+const STAMINA_SET: Native = (0x04BD_54C0, 0x7640_5DE0_98A9_7F2F);
+const HEALTH_GET: Native = (0x03C0_9F50, 0x158C_3F08_7DC9_7878);
+const HEALTH_MAX: Native = (0x04BC_D2C0, 0x17CD_B10C_B8FF_5BE9);
+const HEALTH_SET: Native = (0x03C1_3BE0, 0x7420_54EA_53D8_9812);
+const BOOSTS: [Native; 3] = [
     (0x0450_7F50, 0xB47A_FE1F_79A7_F3AB),
     (0x0450_8430, 0x5C73_00FD_B87C_96D6),
     (0x0450_82A0, 0x2156_8C71_16B0_B85B),
@@ -42,26 +62,23 @@ const BOOSTS: [(u64, u64); 3] = [
 #[derive(Clone, Copy, Debug)]
 pub struct FitnessSnapshot {
     pub character: u32,
-    pub current: [i32; 3],
-    pub maximum: [i32; 3],
+    pub current: [i32; 4],
+    pub paired: [i32; 4],
 }
 static SNAPSHOT: Mutex<Option<FitnessSnapshot>> = Mutex::new(None);
-// Latch an inconsistent scope for the rest of the process; a reload must not
-// hide an engine-context restoration problem.
-static CONTEXT_BROKEN: AtomicBool = AtomicBool::new(false);
-static CONTEXT_STATUS: AtomicU8 = AtomicU8::new(0);
+static STATUS: AtomicU8 = AtomicU8::new(0);
+static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 pub fn context_status() -> &'static str {
-    match CONTEXT_STATUS.load(Ordering::Acquire) {
-        1 => "Xbox TLS / VM layout verified",
-        2 => "Host TLS block unavailable",
-        3 => "No local story script instance",
-        4 => "Last call: existing script context",
-        5 => "Last call: engine script scope",
-        6 => "Unsupported TLS / VM layout",
-        7 => "Scope error - restart game",
-        8 => "Native handler hash mismatch",
-        9 => "Active TLS thread not locally owned",
+    match STATUS.load(Ordering::Acquire) {
+        1 => "Locating UpdateAll",
+        2 => "Waiting for script tick",
+        3 => "Executing on UpdateAll",
+        4 => "Last script request completed",
+        5 => "Last script request failed",
+        6 => "Script tick timeout",
+        7 => "UpdateAll hook installation failed",
+        8 => "Request cancelled",
         _ => "Not checked",
     }
 }
@@ -69,43 +86,13 @@ pub fn context_status() -> &'static str {
 pub fn snapshot() -> Option<FitnessSnapshot> {
     SNAPSHOT.try_lock().ok().and_then(|s| *s)
 }
-pub fn clear() {
-    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    if !CONTEXT_BROKEN.load(Ordering::Acquire) {
-        CONTEXT_STATUS.store(0, Ordering::Release);
-    }
-}
-
-pub fn enabled(r: &RvaTable) -> bool {
-    r.experimental_fitness_native == 1
-}
-
-/// Indices are encoded as index+1: 0 means unconfirmed/disabled. No guessed
-/// Strength/Cardio/Focus ordering is written by default.
-pub fn mapped_slot(r: &RvaTable, kind: usize) -> Option<usize> {
-    let configured = [r.fitness_strength_stat_plus1, r.fitness_cardio_stat_plus1, r.fitness_focus_stat_plus1];
-    let encoded = *configured.get(kind)?;
-    if encoded == 0 || configured.iter().filter(|&&v| v == encoded).count() != 1 {
-        return None;
-    }
-    RAW_SLOTS.iter().position(|&slot| u64::from(slot) + 1 == encoded)
-}
-
-fn joaat(s: &str) -> u32 {
-    let mut h = 0u32;
-    for b in s.bytes() {
-        h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
-        h = h.wrapping_add(h << 10);
-        h ^= h >> 6;
-    }
-    h = h.wrapping_add(h << 3);
-    h ^= h >> 11;
-    h.wrapping_add(h << 15)
-}
+pub fn enabled(r: &RvaTable) -> bool { r.experimental_fitness_native == 1 }
 pub fn character_name(id: u32) -> &'static str {
-    if id == joaat("jason") { "Jason" }
-    else if id == joaat("lucia") { "Lucia" }
-    else { "Unknown character" }
+    match id {
+        0x2FE5_AF54 => "Lucia",
+        0x257E_5BAC => "Jason",
+        _ => "Unknown character",
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -134,254 +121,6 @@ fn text_range(base: u64) -> Option<CodeRange> {
     None
 }
 
-// Exact locations on Xbox Series PE timestamp 0x6AF783D4. They are checked
-// against the VM's own save/set/restore sequence and both scope prologues.
-// ScriptHook VI research: script_call = 0x143DE1F10, scope_enter = 0x140066080,
-// scope_leave = 0x140065FD0 (preferred image base 0x140000000).
-const SCRIPT_CALL_RVA: u64 = 0x03DE_1F10;
-const VM_THUNK_RVA: u64 = 0x03DE_2540;
-const SCOPE_ENTER_RVA: u64 = 0x0006_6080;
-const SCOPE_LEAVE_RVA: u64 = 0x0006_5FD0;
-const THREAD_SLOT: u64 = 0x1478;
-const INSTANCE_SLOTS: u64 = 0xF80;
-const INSTANCE_VTABLE_RVA: u64 = 0x0655_EFE0;
-const STORY_THREAD_VTABLE_RVA: u64 = 0x0656_0430;
-const INSTANCE_OWNER_THREAD: u64 = 0x388;
-const INSTANCE_PROGRAM: u64 = 0x380;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TlsAccess {
-    Hardware,
-    HostThunk(u64),
-}
-
-fn executable_address(addr: u64) -> bool {
-    if addr < 0x10000 { return false; }
-    let mut mbi = MEMORY_BASIC_INFORMATION::default();
-    let n = unsafe {
-        VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
-    };
-    n != 0 && mbi.State == MEM_COMMIT
-        && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
-        && mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0
-}
-
-fn decode_tls_access(site: u64, bytes: &[u8; 9]) -> Option<TlsAccess> {
-    if *bytes == [0x65,0x48,0x8B,0x04,0x25,0x58,0,0,0] {
-        return Some(TlsAccess::Hardware);
-    }
-    // VIctory replaces the 9-byte GS load with CALL rel32 and 4 bytes of NOPs.
-    // Accept the ordinary multi-byte NOP encodings, not arbitrary instructions.
-    let nop = matches!(&bytes[5..],
-        [0x0F,0x1F,0x40,0x00] | [0x66,0x0F,0x1F,0x00]
-        | [0x90,0x90,0x90,0x90] | [0x66,0x66,0x66,0x90]
-        | [0x66,0x90,0x66,0x90] | [0x90,0x90,0x66,0x90]
-        | [0x66,0x90,0x90,0x90] | [0x90,0x66,0x90,0x90]
-        | [0x0F,0x1F,0x04,0x00]);
-    if bytes[0] != 0xE8 || !nop { return None; }
-    let rel = i32::from_le_bytes(bytes[1..5].try_into().ok()?);
-    let target = site.checked_add(5)?.checked_add_signed(i64::from(rel))?;
-    (target >= 0x10000 && !(site..site.saturating_add(9)).contains(&target))
-        .then_some(TlsAccess::HostThunk(target))
-}
-
-fn checked_vm_layout(base: u64, text: CodeRange) -> bool {
-    const PREFIX: [u8;21] = [0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x30,0x48,0x8B,0x41,0x08,0x48,0x89,0xCE];
-    const SAVE_SET: [u8;18] = [0x4C,0x8B,0x30,0x4D,0x8B,0xA6,0x78,0x14,0,0,0x49,0x89,0xB6,0x78,0x14,0,0,0xE8];
-    const RESTORE: [u8;7] = [0x4D,0x89,0xA6,0x78,0x14,0,0];
-    const LEN: usize = (VM_THUNK_RVA - SCRIPT_CALL_RVA) as usize;
-    if !text.contains(SCRIPT_CALL_RVA, LEN as u64) || !text.contains(VM_THUNK_RVA, 1) {
-        return false;
-    }
-    let Some(code) = safe_read::<[u8;LEN]>((base + SCRIPT_CALL_RVA) as usize) else { return false; };
-    if code[..21] != PREFIX { return false; }
-    let mut matches = 0;
-    for (i, w) in code.windows(29).enumerate() {
-        if w[..18] != SAVE_SET || w[22..29] != RESTORE { continue; }
-        let rel = i32::from_le_bytes([w[18],w[19],w[20],w[21]]);
-        let target = (SCRIPT_CALL_RVA + i as u64 + 22).checked_add_signed(i64::from(rel));
-        if target == Some(VM_THUNK_RVA) { matches += 1; }
-    }
-    matches == 1
-}
-
-fn resolve_title_tls(base: u64, text: CodeRange, r: &RvaTable) -> Result<TlsAccess, &'static str> {
-    // The old whole-.text GS signature was not valid after the host rewrote it.
-    // Anchor on scope_leave's unchanged surrounding bytes and the VM sequence.
-    const HEAD: [u8;10] = [0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x20];
-    const TAIL: [u8;21] = [0x48,0x8B,0x71,0x10,0x48,0x89,0xCF,0x4C,0x8B,0x30,0x49,0x8B,0x86,0x78,0x14,0,0,0x80,0x78,0x11,0];
-    const ENTER_HEAD: [u8;17] = [0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x4C,0x8D,0x7C,0x24];
-    const ENTER_TAIL: [u8;16] = [0x49,0x89,0xCE,0x44,0x89,0xCB,0x4C,0x89,0xC7,0x48,0x89,0xD6,0x4C,0x89,0xF9,0xE8];
-    if !text.contains(SCOPE_LEAVE_RVA, 40) || !text.contains(SCOPE_ENTER_RVA, 34)
-        || !checked_vm_layout(base, text)
-    {
-        return Err("Xbox VM TLS save/restore layout mismatch.");
-    }
-    let leave = safe_read::<[u8;40]>((base + SCOPE_LEAVE_RVA) as usize)
-        .ok_or("Script scope-leave code unreadable.")?;
-    let enter = safe_read::<[u8;34]>((base + SCOPE_ENTER_RVA) as usize)
-        .ok_or("Script scope-enter code unreadable.")?;
-    if leave[..10] != HEAD || leave[19..40] != TAIL
-        || enter[..17] != ENTER_HEAD || enter[18..34] != ENTER_TAIL
-    {
-        return Err("Xbox script scope signatures do not match.");
-    }
-    if r.native_tls_probe_rva != 0 && r.native_tls_probe_rva != SCOPE_LEAVE_RVA + 10 {
-        tracing::warn!(legacy_probe = r.native_tls_probe_rva, "Ignoring obsolete TLS probe RVA; using checked scope-leave anchor");
-    }
-    let instruction: [u8;9] = leave[10..19].try_into().map_err(|_| "TLS instruction unavailable.")?;
-    let access = decode_tls_access(base + SCOPE_LEAVE_RVA + 10, &instruction)
-        .ok_or("Title TLS instruction is neither hardware GS load nor known VIctory thunk.")?;
-    if let TlsAccess::HostThunk(target) = access {
-        if !executable_address(target) { return Err("VIctory TLS thunk is not executable."); }
-        tracing::debug!(target, "Resolved title TLS via host thunk");
-    }
-    Ok(access)
-}
-
-impl TlsAccess {
-    #[cfg(target_arch = "x86_64")]
-    fn block(self) -> Option<u64> {
-        let array = match self {
-            Self::Hardware => {
-                let ptr: u64;
-                unsafe { core::arch::asm!("mov {}, gs:[0x58]", out(reg) ptr, options(nostack, readonly, preserves_flags)); }
-                ptr
-            }
-            Self::HostThunk(addr) => {
-                if !executable_address(addr) { return None; }
-                let get: extern "system" fn() -> u64 = unsafe { std::mem::transmute(addr as usize) };
-                get()
-            }
-        };
-        if array < 0x10000 { return None; }
-        safe_read::<u64>(array as usize).filter(|&p| p > 0x10000)
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    fn block(self) -> Option<u64> { None }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LocalInstance {
-    slot: usize,
-    instance: u64,
-    thread: u64,
-    id: u32,
-    state: u8,
-}
-
-fn local_instance(base: u64, tls: u64, slot: usize) -> Option<LocalInstance> {
-    if slot >= 6 { return None; }
-    let instance = safe_read::<u64>(tls.checked_add(INSTANCE_SLOTS + 8 * slot as u64)? as usize)
-        .filter(|&p| p > 0x10000)?;
-    if safe_read::<u64>(instance as usize) != Some(base + INSTANCE_VTABLE_RVA)
-        || safe_read::<u32>((instance + 0x378) as usize) != Some(slot as u32)
-    { return None; }
-    let program = safe_read::<u64>((instance + INSTANCE_PROGRAM) as usize).filter(|&p| p > 0x10000)?;
-    let thread = safe_read::<u64>((instance + INSTANCE_OWNER_THREAD) as usize).filter(|&p| p > 0x10000)?;
-    let state = safe_read::<u8>((thread + 0x10) as usize)?;
-    if safe_read::<u64>(thread as usize) != Some(base + STORY_THREAD_VTABLE_RVA)
-        || safe_read::<u64>((thread + 8) as usize) != Some(instance)
-        || safe_read::<u64>((thread + 0x20) as usize) != Some(program)
-        || !matches!(state, 1 | 2)
-    { return None; }
-    Some(LocalInstance { slot, instance, thread, id: safe_read::<u32>((instance + 0x348) as usize)?, state })
-}
-
-#[repr(C, align(16))]
-struct ScopeBuffer([u8; 0x80]);
-
-struct OwnedScope {
-    leave: extern "system" fn(*mut ScopeBuffer),
-    buffer: Box<ScopeBuffer>,
-    tls: u64,
-    thread: u64,
-    previous: u64,
-}
-impl Drop for OwnedScope {
-    fn drop(&mut self) {
-        // scope_leave assumes that its own thread is still installed. If the
-        // engine unexpectedly changed it, do not act on somebody else's context.
-        if safe_read::<u64>((self.tls + THREAD_SLOT) as usize) != Some(self.thread) {
-            CONTEXT_BROKEN.store(true, Ordering::Release);
-            CONTEXT_STATUS.store(7, Ordering::Release);
-            tracing::error!("Fitness script scope lost its active thread; restart game");
-            return;
-        }
-        (self.leave)(&mut *self.buffer);
-        if safe_read::<u64>((self.tls + THREAD_SLOT) as usize) != Some(self.previous) {
-            CONTEXT_BROKEN.store(true, Ordering::Release);
-            CONTEXT_STATUS.store(7, Ordering::Release);
-            tracing::error!("Fitness script scope did not restore previous TLS; restart game");
-        }
-    }
-}
-
-struct ScriptContext {
-    base: u64,
-    tls: u64,
-    local: LocalInstance,
-    _scope: Option<OwnedScope>,
-}
-
-impl ScriptContext {
-    fn open(base: u64, text: CodeRange, r: &RvaTable) -> Result<Self, &'static str> {
-        if CONTEXT_BROKEN.load(Ordering::Acquire) { return Err("Previous script scope restoration failed; restart game."); }
-        let access = resolve_title_tls(base, text, r).inspect_err(|_| CONTEXT_STATUS.store(6, Ordering::Release))?;
-        CONTEXT_STATUS.store(1, Ordering::Release);
-        let tls = access.block().ok_or_else(|| {
-            CONTEXT_STATUS.store(2, Ordering::Release);
-            "Title TLS block unavailable on current game thread."
-        })?;
-        let previous = safe_read::<u64>((tls + THREAD_SLOT) as usize)
-            .ok_or("Title TLS current script slot unreadable.")?;
-        let local: Vec<LocalInstance> = (0..6).filter_map(|i| local_instance(base, tls, i)).collect();
-
-        if previous != 0 {
-            let selected = local.iter().find(|i| i.thread == previous).copied().ok_or_else(|| {
-                CONTEXT_STATUS.store(9, Ordering::Release);
-                "Active script is not a validated local Story Mode instance."
-            })?;
-            CONTEXT_STATUS.store(4, Ordering::Release);
-            return Ok(Self { base, tls, local: selected, _scope: None });
-        }
-
-        // Only use a script instance that belongs to the calling thread. Never
-        // scan global script threads or write the TLS slot manually.
-        let Some(selected) = local.iter().find(|i| i.state == 2).copied() else {
-            CONTEXT_STATUS.store(3, Ordering::Release);
-            tracing::warn!(?access, valid_local = local.len(), "No idle local story instance; a script tick integration is required");
-            return Err("No idle local story instance on main hook; script tick hook needed.");
-        };
-        let enter: extern "system" fn(u64, u64, *mut ScopeBuffer, bool, u32) =
-            unsafe { std::mem::transmute((base + SCOPE_ENTER_RVA) as usize) };
-        let leave: extern "system" fn(*mut ScopeBuffer) =
-            unsafe { std::mem::transmute((base + SCOPE_LEAVE_RVA) as usize) };
-        let mut scope = OwnedScope {
-            leave, buffer: Box::new(ScopeBuffer([0;0x80])), tls,
-            thread: selected.thread, previous,
-        };
-        enter(selected.instance, selected.thread, &mut *scope.buffer, true, selected.id);
-        // Keep the scope storage at a stable address until leave has run.
-        let context = Self { base, tls, local: selected, _scope: Some(scope) };
-        if !context.is_current() {
-            CONTEXT_BROKEN.store(true, Ordering::Release);
-            CONTEXT_STATUS.store(7, Ordering::Release);
-            return Err("Engine scope failed to activate validated story thread; restart game.");
-        }
-        CONTEXT_STATUS.store(5, Ordering::Release);
-        tracing::debug!(slot = selected.slot, id = selected.id, ?access, "Fitness native using local engine script scope");
-        Ok(context)
-    }
-
-    fn is_current(&self) -> bool {
-        safe_read::<u64>((self.tls + THREAD_SLOT) as usize) == Some(self.local.thread)
-            && local_instance(self.base, self.tls, self.local.slot).is_some_and(|x| {
-                x.instance == self.local.instance && x.thread == self.local.thread && x.id == self.local.id
-            })
-    }
-}
 
 /// Check the native stub's own embedded hash on its negative-argument-count branch.
 /// The branch target must stay forward, within the title executable section.
@@ -413,6 +152,165 @@ fn stub_hash(base: u64, text: CodeRange, rva: u64) -> Option<u64> {
     None
 }
 
+
+
+fn executable_address(addr: u64) -> bool {
+    if addr < 0x10000 { return false; }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe { VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+        && mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0
+}
+
+// Unlike the obsolete GS TLS scanner, this signature is independent of VIctory's
+// TLS rewrite. Restrict matches to real PE x64 function entries.
+const UPDATE_ALL_SIGNATURE: [u8; 19] = [
+    0x41,0x57,0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x28,0x48,0x8D,0xB1,0x10,0x07,0,0,
+];
+fn exception_directory(base: u64) -> Option<(u64, usize)> {
+    let pe = base.checked_add(u64::from(safe_read::<u32>((base + 0x3C) as usize)?))?;
+    let count = safe_read::<u32>((pe + 24 + 108) as usize)?;
+    if count < 4 { return None; }
+    let [rva, size] = safe_read::<[u32;2]>((pe + 24 + 112 + 3 * 8) as usize)?;
+    let len = size as usize;
+    if rva == 0 || len < 12 || len % 12 != 0 || len / 12 > 2_000_000
+        || u64::from(rva) + u64::from(size) > 0x0B06_D000 { return None; }
+    Some((base + u64::from(rva), len / 12))
+}
+
+fn find_update_all(base: u64, text: CodeRange) -> Result<u64, &'static str> {
+    let (directory, count) = exception_directory(base).ok_or("PE exception directory unavailable.")?;
+    let mut reader = FastSafeReader::new();
+    let mut found = None;
+    for i in 0..count {
+        let [start,end,_] = reader.read::<[u32;3]>((directory + 12 * i as u64) as usize)
+            .ok_or("PE exception record unreadable.")?;
+        let (start,end) = (u64::from(start),u64::from(end));
+        if end.saturating_sub(start) < UPDATE_ALL_SIGNATURE.len() as u64 || !text.contains(start,end-start) {
+            continue;
+        }
+        let addr = base + start;
+        if reader.read::<u8>(addr as usize) != Some(UPDATE_ALL_SIGNATURE[0]) { continue; }
+        if reader.read::<[u8;19]>(addr as usize) != Some(UPDATE_ALL_SIGNATURE) { continue; }
+        if found.is_some_and(|old| old != addr) { return Err("Script UpdateAll signature is ambiguous."); }
+        found = Some(addr);
+    }
+    found.ok_or("Script UpdateAll function signature not found.")
+}
+
+static INSTALLED_BASE: Mutex<Option<u64>> = Mutex::new(None);
+static ORIGINAL_UPDATE: AtomicUsize = AtomicUsize::new(0);
+struct Request { base: u64, action: FitnessAction, epoch: u64, queued: Instant }
+static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+
+fn notify(message: &'static str, success: bool) {
+    crate::hook::report_trainer_notice("Fitness / Buffs", message, success);
+}
+
+fn install_script_hook(base: u64) -> Result<(), &'static str> {
+    let mut installed = INSTALLED_BASE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = *installed {
+        return if old == base { Ok(()) } else { Err("Title image changed; restart game before using natives.") };
+    }
+    if !trainer::known_waypoint_build(base) { return Err("Unsupported Scarlett executable."); }
+    let text = text_range(base).ok_or("Title executable section unavailable.")?;
+    // Check an independently documented native stub before touching script code.
+    if stub_hash(base, text, PED_ID.0) != Some(PED_ID.1) { return Err("GET_PLAYER_PED handler hash mismatch."); }
+    STATUS.store(1, Ordering::Release);
+    let addr = find_update_all(base, text)?;
+    if !executable_address(addr) { return Err("Script UpdateAll address is not executable."); }
+    let target = addr as *mut c_void;
+    let callback = update_detour as *const () as *mut c_void;
+    let original = unsafe { MinHook::create_hook(target, callback) }.map_err(|e| {
+        tracing::error!(?e, "Create script UpdateAll hook failed");
+        "Could not create script UpdateAll hook."
+    })?;
+    if original.is_null() {
+        let _ = unsafe { MinHook::remove_hook(target) };
+        return Err("MinHook returned no original UpdateAll trampoline.");
+    }
+
+    // The existing Menyoo proxy is process-lifetime. Keep this callback mapped
+    // even if an external loader attempts FreeLibrary while a detour is in flight.
+    // Reloading config cancels work; a process restart removes the detour.
+    let mut module = std::ptr::null_mut();
+    let pinned = unsafe { GetModuleHandleExW(0x0000_0004 | 0x0000_0001, callback as *const u16, &mut module) };
+    if pinned == 0 {
+        let _ = unsafe { MinHook::remove_hook(target) };
+        return Err("Could not retain Menyoo module for script hook lifetime.");
+    }
+    ORIGINAL_UPDATE.store(original as usize, Ordering::Release);
+    if let Err(e) = unsafe { MinHook::enable_hook(target) } {
+        tracing::error!(?e, "Enable script UpdateAll hook failed");
+        let _ = unsafe { MinHook::remove_hook(target) };
+        return Err("Could not enable script UpdateAll hook.");
+    }
+    *installed = Some(base);
+    tracing::info!(rva = addr - base, "GTAVI Master-style script UpdateAll hook installed");
+    Ok(())
+}
+
+pub fn clear() {
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut q) = REQUEST.try_lock() { *q = None; }
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    STATUS.store(8, Ordering::Release);
+}
+
+pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'static str> {
+    if !enabled(r) { return Err("Experimental native backend disabled in rvas.json."); }
+    let epoch = EPOCH.load(Ordering::Acquire);
+    let mut pending = REQUEST.try_lock().map_err(|_| "Script native dispatcher busy.")?;
+    if pending.as_ref().is_some_and(|p| p.epoch == epoch) { return Err("A script-native request is already pending."); }
+    if let Err(reason) = install_script_hook(base) {
+        STATUS.store(7, Ordering::Release);
+        return Err(reason);
+    }
+    if EPOCH.load(Ordering::Acquire) != epoch { return Err("RVA configuration changed during script hook setup."); }
+    *pending = Some(Request { base, action, epoch, queued: Instant::now() });
+    STATUS.store(2, Ordering::Release);
+    Ok(())
+}
+
+pub fn poll_timeout() {
+    if let Ok(mut q) = REQUEST.try_lock()
+        && q.as_ref().is_some_and(|r| r.queued.elapsed() >= Duration::from_secs(10))
+    {
+        *q = None;
+        STATUS.store(6, Ordering::Release);
+        notify("No script UpdateAll tick within 10 seconds; request cancelled.", false);
+    }
+}
+
+extern "system" fn update_detour(collection: *mut c_void) {
+    let addr = ORIGINAL_UPDATE.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: extern "system" fn(*mut c_void) = unsafe { std::mem::transmute(addr) };
+    original(collection);
+
+    // Reentrant/parallel UpdateAll calls do not drain the same job. No main-hook
+    // lock is held, and the engine's original update is always called first.
+    let Ok(mut pending) = REQUEST.try_lock() else { return; };
+    let Some(job) = pending.take() else { return; };
+    if job.epoch != EPOCH.load(Ordering::Acquire) { return; }
+    if job.queued.elapsed() >= Duration::from_secs(10) {
+        STATUS.store(6, Ordering::Release);
+        notify("Script-native request expired before execution.", false);
+        return;
+    }
+    STATUS.store(3, Ordering::Release);
+    let result = Session::open(job.base).and_then(|s| run_action(&s, job.action));
+    if EPOCH.load(Ordering::Acquire) != job.epoch {
+        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        STATUS.store(8, Ordering::Release);
+        return;
+    }
+    match result {
+        Ok(message) => { STATUS.store(4, Ordering::Release); notify(message, true); }
+        Err(reason) => { STATUS.store(5, Ordering::Release); notify(reason, false); }
+    }
+}
+
 #[repr(C)]
 struct Context {
     args: *mut u64,
@@ -423,178 +321,207 @@ struct Context {
 #[repr(align(16))]
 struct Aligned<const N: usize>([u64; N]);
 
-struct Session { base: u64, text: CodeRange, script: ScriptContext }
+// The constructor is private to the UpdateAll dispatcher. The current native
+// ABI retains the VM's return-cell count; scalar/Guid/void are 1/2/0 cells.
+struct Session { base: u64, text: CodeRange }
 impl Session {
-    fn open(base: u64, r: &RvaTable) -> Result<Self, &'static str> {
-        if !enabled(r) { return Err("Experimental fitness natives disabled in rvas.json."); }
-        if !trainer::known_waypoint_build(base) {
-            CONTEXT_STATUS.store(6, Ordering::Release);
-            return Err("Experimental native backend: unsupported executable build.");
-        }
-        let text = text_range(base).ok_or_else(|| {
-            CONTEXT_STATUS.store(6, Ordering::Release);
-            "Title executable section unavailable."
-        })?;
-        // Reject an incompatible handler table before scanning the entire executable.
-        if stub_hash(base, text, CURRENT_CHAR.0) != Some(CURRENT_CHAR.1) {
-            CONTEXT_STATUS.store(8, Ordering::Release);
-            return Err("Current-character native hash mismatch; this handler table is not compatible.");
-        }
-        let script = ScriptContext::open(base, text, r)?;
-        Ok(Self { base, text, script })
+    fn open(base: u64) -> Result<Self, &'static str> {
+        if !trainer::known_waypoint_build(base) { return Err("Scarlett build validation failed."); }
+        let text = text_range(base).ok_or("Title executable section unavailable.")?;
+        Ok(Self { base, text })
     }
-
-    fn handler(&self, native: (u64, u64)) -> Result<u64, &'static str> {
+    fn handler(&self, native: Native) -> Result<u64, &'static str> {
         if stub_hash(self.base, self.text, native.0) != Some(native.1) {
+            tracing::warn!(rva = native.0, hash = native.1, "Native handler hash mismatch");
             return Err("Native handler hash does not match this executable.");
         }
         Ok(self.base + native.0)
     }
-
-    fn call(&self, native: (u64, u64), args: &[u64], return_count: u32) -> Result<[u64; 4], &'static str> {
-        if args.len() > 32 || return_count > 4 || !self.script.is_current() {
-            return Err("No validated active script context for native call.");
-        }
+    fn preflight(&self, natives: &[Native]) -> Result<(), &'static str> {
+        for &native in natives { self.handler(native)?; }
+        Ok(())
+    }
+    fn call(&self, native: Native, args: &[u64], return_count: u32) -> Result<[u64;4], &'static str> {
+        if args.len() > 32 || return_count > 4 { return Err("Invalid native call frame."); }
         let address = self.handler(native)?;
-        let mut a = Aligned([0u64; 32]);
+        let mut a = Aligned([0u64;32]);
         a.0[..args.len()].copy_from_slice(args);
-        let mut result = Aligned([u64::MAX; 4]);
+        let mut result = Aligned([u64::MAX;4]);
         let mut ctx = Context {
             args: a.0.as_mut_ptr(),
             result: if return_count == 0 { std::ptr::null_mut() } else { result.0.as_mut_ptr() },
             arg_count: args.len() as u32, return_count,
         };
-        let handler: extern "system" fn(*mut Context) =
-            unsafe { std::mem::transmute(address as usize) };
+        let handler: extern "system" fn(*mut Context) = unsafe { std::mem::transmute(address as usize) };
         handler(&mut ctx);
         Ok(result.0)
     }
-    fn scalar(&self, native: (u64,u64), args: &[u64]) -> Result<u32, &'static str> {
-        let v = self.call(native, args, 1)?[0] as u32;
-        if v == u32::MAX { Err("Native returned no usable scalar.") } else { Ok(v) }
+    fn scalar(&self, native: Native, args: &[u64]) -> Result<u32, &'static str> {
+        let value = self.call(native,args,1)?[0] as u32;
+        if value == u32::MAX { Err("Native returned no usable scalar.") } else { Ok(value) }
+    }
+    fn flag(&self, native: Native, args: &[u64]) -> Result<bool, &'static str> {
+        match self.call(native,args,1)?[0] as u8 {
+            0 => Ok(false), 1 => Ok(true), _ => Err("Invalid native boolean result."),
+        }
+    }
+    fn float(&self, native: Native, args: &[u64]) -> Result<f32, &'static str> {
+        let value = f32::from_bits(self.scalar(native,args)?);
+        if value.is_finite() { Ok(value) } else { Err("Invalid native floating point result.") }
     }
     fn character(&self) -> Result<u32, &'static str> {
-        let id = self.scalar(CURRENT_CHAR, &[])?;
-        if character_name(id) == "Unknown character" { return Err("No supported active Story Mode character."); }
-        Ok(id)
+        let character = self.scalar(CURRENT_CHAR,&[])?;
+        if !CHARACTERS.contains(&character) { return Err("No supported active Story Mode character."); }
+        Ok(character)
     }
-    fn ped(&self) -> Result<[u64; 2], &'static str> {
-        let _ = self.character()?;
-        let ret = self.call(PED_ID, &[], 2)?;
-        if (ret[0] == 0 && ret[1] == 0) || ret[..2].contains(&u64::MAX) {
-            return Err("Native local player GUID unavailable.");
+    fn ped(&self) -> Result<[u64;2], &'static str> {
+        self.character()?;
+        let ret = self.call(PED_ID,&[0],2)?;
+        let ped = [ret[0],ret[1]];
+        if ped == [0,0] || ped.contains(&u64::MAX) || !self.flag(EXISTS,&ped)? {
+            return Err("Local player GUID is unavailable.");
         }
-        Ok([ret[0], ret[1]])
+        Ok(ped)
     }
-    fn get_stat(&self, character: u32, slot: u32) -> Result<i32, &'static str> {
-        Ok(self.scalar(STAT_GET, &[u64::from(character), u64::from(slot)])? as i32)
+    fn target_character(&self, character: u8) -> Result<usize, &'static str> {
+        if character == ACTIVE_CHARACTER {
+            let active = self.character()?;
+            CHARACTERS.iter().position(|&id| id == active).ok_or("Unknown current character.")
+        } else if character < 2 { Ok(character as usize) }
+        else { Err("Invalid character selection.") }
     }
-    fn probe(&self) -> Result<FitnessSnapshot, &'static str> {
-        let character = self.character()?;
-        let mut current = [0; 3];
-        let mut maximum = [0; 3];
-        for (i, slot) in RAW_SLOTS.into_iter().enumerate() {
-            let v = self.get_stat(character, slot)?;
-            let max = self.get_stat(character, slot + 30)?;
-            if !(1..=100_000).contains(&max) || !(0..=max).contains(&v) {
-                return Err("Fitness candidate slot values/maxima are implausible; mapping not verified.");
+    fn get_rank(&self, character: u32, slot: u32) -> Result<i32, &'static str> {
+        let value = self.scalar(STAT_GET,&[character as u64,slot as u64])? as i32;
+        if !(0..=100).contains(&value) { return Err("Attribute value outside upstream 0-100 range."); }
+        Ok(value)
+    }
+    fn probe(&self, index: usize) -> Result<FitnessSnapshot, &'static str> {
+        let character = CHARACTERS[index];
+        let mut current = [0;4]; let mut paired = [0;4];
+        for i in 0..4 {
+            current[i] = self.get_rank(character,i as u32)?;
+            paired[i] = self.get_rank(character,i as u32 + 30)?;
+        }
+        let result = FitnessSnapshot { character,current,paired };
+        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        tracing::info!(character, ?current, ?paired, "GTAVI Master attribute slots 0..3 / 30..33");
+        Ok(result)
+    }
+}
+
+#[repr(C, align(16))]
+struct StatId { kind: u32, item: u32, scope: u32, index: i32 }
+
+fn progress_target(current: i32, paired: i32, max: bool) -> Option<i32> {
+    if !(0..=100).contains(&current) || !(0..=100).contains(&paired) { return None; }
+    Some(if max { 100 } else { (current.max(paired)+10).min(100) })
+}
+
+fn apply_attributes(session: &Session, character: u8, mask: u8, max: bool) -> Result<&'static str,&'static str> {
+    if mask == 0 || mask & !0xF != 0 { return Err("Invalid attribute selection."); }
+    session.preflight(&[STAT_GET,STAT_SET,SAVE_STAT_SET,SAVE_STAT_GET])?;
+    let index = session.target_character(character)?;
+    let data = session.probe(index)?;
+    // Preflight both paired slots before applying any selected attribute.
+    let mut values = [None;4];
+    for i in 0..4 {
+        if mask & (1 << i) != 0 {
+            values[i] = Some(progress_target(data.current[i],data.paired[i],max).ok_or("Invalid paired attribute values.")?);
+        }
+    }
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    for (i,target) in values.into_iter().enumerate() {
+        let Some(target) = target else { continue; };
+        if character == ACTIVE_CHARACTER && session.character()? != data.character {
+            return Err("Active character changed; earlier attribute writes may have applied.");
+        }
+        for slot in [i as u32,i as u32+30] {
+            session.call(STAT_SET,&[data.character as u64,slot as u64,target as u64],0)?;
+            if session.get_rank(data.character,slot)? != target {
+                return Err("Attribute rank readback mismatch; some values may have changed.");
             }
-            current[i] = v;
-            maximum[i] = max;
         }
-        if self.character()? != character { return Err("Active character changed during fitness probe."); }
-        let s = FitnessSnapshot { character, current, maximum };
-        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-        tracing::info!(character, ?current, ?maximum, "Fitness candidate slots 0/1/3 and maxima 30/31/33");
-        Ok(s)
+        for kind in STAT_KINDS {
+            let id = StatId { kind,item: ATTRIBUTE_ITEMS[i],scope: STAT_SCOPES[index],index:-1 };
+            let ptr = &id as *const StatId as u64;
+            if !session.flag(SAVE_STAT_SET,&[ptr,target as u64])? {
+                return Err("Paired save-stat update failed; earlier rank changes may have applied.");
+            }
+            let mut actual = i32::MIN;
+            if !session.flag(SAVE_STAT_GET,&[ptr,&mut actual as *mut i32 as u64])? || actual != target {
+                return Err("Save-stat readback mismatch; earlier writes may have applied.");
+            }
+        }
     }
+    session.probe(index)?;
+    Ok("Attribute ranks, paired values and save-stat readback verified.")
 }
 
-fn progress_target(current: i32, max: i32, full: bool) -> Option<i32> {
-    if !(1..=100_000).contains(&max) || !(0..=max).contains(&current) { return None; }
-    Some(if full { max } else { (current + (max + 9) / 10).min(max) })
+fn refill_armor(session: &Session, ped: [u64;2]) -> Result<&'static str,&'static str> {
+    session.preflight(&[ARMOR_GET,ARMOR_MAX,ARMOR_SET])?;
+    let [lo,hi] = ped;
+    let mut parts = Vec::new();
+    for part in 0..6u64 {
+        let maximum = session.float(ARMOR_MAX,&[lo,hi,part])?;
+        let actual = session.float(ARMOR_GET,&[lo,hi,part])?;
+        if maximum > 0.0 && maximum <= 100_000.0 && actual >= 0.0 {
+            parts.push((part,maximum));
+        }
+    }
+    if parts.is_empty() { return Err("No equipped armor part with a valid capacity; equip a vest first."); }
+    for (part,maximum) in parts {
+        session.call(ARMOR_SET,&[lo,hi,maximum.to_bits() as u64,part],0)?;
+        let actual = session.float(ARMOR_GET,&[lo,hi,part])?;
+        if actual < maximum - (maximum * 0.01).max(0.01) {
+            return Err("Armor part readback failed; earlier parts may have refilled.");
+        }
+    }
+    Ok("Equipped armor parts refilled and verified.")
 }
 
-pub fn run(base: u64, r: &RvaTable, action: FitnessAction) -> Result<&'static str, &'static str> {
-    if matches!(action, FitnessAction::Probe | FitnessAction::Progress { .. }) {
-        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-    let session = Session::open(base, r)?;
-    let result = run_action(&session, r, action);
-    // Ensure an owned engine scope has been restored BEFORE reporting success.
-    drop(session);
-    if CONTEXT_BROKEN.load(Ordering::Acquire) {
-        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        return Err("Engine script scope restoration failed; restart game.");
-    }
-    result
-}
-
-fn run_action(session: &Session, r: &RvaTable, action: FitnessAction) -> Result<&'static str, &'static str> {
+fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&'static str> {
+    // All operations require a live current local Story Mode ped. Explicit
+    // attributes may target either protagonist, but never a non-story key.
+    let ped = session.ped()?;
+    let [lo,hi] = ped;
     match action {
-        FitnessAction::Probe => {
-            session.probe()?;
-            Ok("Candidate stat slots read. Compare against the Fitness app before mapping.")
-        }
-        FitnessAction::Progress { mask, max } => {
-            if mask == 0 || mask & !7 != 0 { return Err("Invalid fitness selection."); }
-            let _ = session.handler(STAT_SET)?;
-            // Preflight every requested mapping before changing any value.
-            let mut selected = Vec::new();
-            for kind in 0..3 {
-                if mask & (1 << kind) != 0 {
-                    selected.push(mapped_slot(r, kind).ok_or("Fitness slot mapping not confirmed in rvas.json.")?);
-                }
-            }
-            let s = session.probe()?;
-            // Do not display stale pre-write values if a multi-stat operation fails halfway.
+        FitnessAction::Probe | FitnessAction::ProbeCharacter(_) => {
             *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            for i in selected {
-                let slot = RAW_SLOTS[i];
-                let target = progress_target(s.current[i], s.maximum[i], max)
-                    .ok_or("Invalid fitness progress range.")?;
-                if session.character()? != s.character {
-                    return Err("Character changed; earlier stat writes may have applied.");
-                }
-                if session.get_stat(s.character, slot)? != s.current[i]
-                    || session.get_stat(s.character, slot + 30)? != s.maximum[i]
-                {
-                    return Err("Fitness value or maximum changed; refresh probe before retrying.");
-                }
-                if target != s.current[i] {
-                    session.call(STAT_SET, &[u64::from(s.character), u64::from(slot), target as u64], 0)?;
-                    if session.get_stat(s.character, slot)? != target {
-                        let _ = session.probe();
-                        return Err("Stat readback mismatch; earlier writes may have applied.");
-                    }
-                }
-            }
-            session.probe()?;
-            Ok("Configured stat value(s) verified; check Fitness level and save persistence.")
+            let character = match action { FitnessAction::ProbeCharacter(c) => c,_ => ACTIVE_CHARACTER };
+            session.probe(session.target_character(character)?)?;
+            Ok("Four attribute ranks and paired values read.")
         }
-        FitnessAction::Boost { kind, on } => {
-            let native = *BOOSTS.get(usize::from(kind)).ok_or("Invalid buff type.")?;
-            let [lo, hi] = session.ped()?;
-            session.call(native, &[lo, hi, u64::from(on), 1], 0)?;
-            Ok(if on { "Buff enable native issued; verify in-game buff icon." } else { "Buff disable native issued; verify in-game buff icon." })
+        FitnessAction::Progress {character,mask,max} => apply_attributes(session,character,mask,max),
+        FitnessAction::Boost {kind,on} => {
+            let native = *BOOSTS.get(kind as usize).ok_or("Invalid buff type.")?;
+            session.call(native,&[lo,hi,u64::from(on),1],0)?;
+            Ok(if on {"Buff native enabled; check in-game icon."} else {"Buff native disabled; check in-game icon."})
         }
         FitnessAction::RefillFocus => {
-            let [lo, hi] = session.ped()?;
-            let old = f32::from_bits(session.scalar(FOCUS_GET, &[lo, hi, 0])?);
+            session.preflight(&[FOCUS_GET,FOCUS_SET])?;
+            let old = session.float(FOCUS_GET,&[lo,hi,0])?;
             if !(0.0..=1.01).contains(&old) { return Err("Focus meter scale not verified."); }
-            if old < 0.99 {
-                session.call(FOCUS_SET, &[lo, hi, 0, u64::from(1.0f32.to_bits())], 0)?;
-            }
-            let new = f32::from_bits(session.scalar(FOCUS_GET, &[lo, hi, 0])?);
-            if !(0.99..=1.01).contains(&new) { return Err("Focus meter readback did not reach full."); }
-            Ok("Focus meter verified full (slot 0).")
+            session.call(FOCUS_SET,&[lo,hi,0,1.0f32.to_bits() as u64],0)?;
+            if !(0.99..=1.01).contains(&session.float(FOCUS_GET,&[lo,hi,0])?) { return Err("Focus meter readback mismatch."); }
+            Ok("Focus meter verified full.")
         }
-        FitnessAction::SetArmor => {
-            if !(1..=1000).contains(&r.fitness_armor_amount) { return Err("Set a verified armor amount in rvas.json first."); }
-            let [lo, hi] = session.ped()?;
-            session.call(ARMOR_SET, &[lo, hi, r.fitness_armor_amount], 0)?;
-            Ok("Armor setter issued; check armor meter/vest in game.")
+        FitnessAction::RefillStamina => {
+            session.preflight(&[STAMINA_GET,STAMINA_MAX,STAMINA_SET])?;
+            let max = session.float(STAMINA_MAX,&ped)?;
+            if max <= 0.0 || max > 100_000.0 { return Err("Stamina maximum unavailable."); }
+            session.call(STAMINA_SET,&[lo,hi,1.0f32.to_bits() as u64],0)?;
+            if session.float(STAMINA_GET,&ped)? < max * 0.98 { return Err("Stamina readback did not reach full."); }
+            Ok("Stamina refill verified.")
         }
+        FitnessAction::RefillHealth => {
+            session.preflight(&[HEALTH_GET,HEALTH_MAX,HEALTH_SET])?;
+            let max = session.scalar(HEALTH_MAX,&ped)? as i32;
+            if !(1..=1_000_000).contains(&max) { return Err("Player max health unavailable."); }
+            session.call(HEALTH_SET,&[lo,hi,max as u64,0,0,0,0],0)?;
+            if (session.scalar(HEALTH_GET,&ped)? as i32) < max { return Err("Health readback did not reach maximum."); }
+            Ok("Health refill verified.")
+        }
+        FitnessAction::SetArmor => refill_armor(session,ped),
     }
 }
 
@@ -602,43 +529,25 @@ fn run_action(session: &Session, r: &RvaTable, action: FitnessAction) -> Result<
 mod tests {
     use super::*;
     #[test]
-    fn native_context_layout_and_scalar_cells() {
-        assert_eq!(std::mem::size_of::<Context>(), 24);
-        assert_eq!(std::mem::offset_of!(Context, arg_count), 16);
-        assert_eq!(std::mem::offset_of!(Context, return_count), 20);
-        assert_eq!(std::mem::align_of::<Aligned<32>>(), 16);
-        assert_eq!(std::mem::size_of::<ScopeBuffer>(), 0x80);
-        assert_eq!(std::mem::align_of::<ScopeBuffer>(), 16);
+    fn native_context_and_save_stat_layout() {
+        assert_eq!(std::mem::size_of::<Context>(),24);
+        assert_eq!(std::mem::offset_of!(Context,arg_count),16);
+        assert_eq!(std::mem::offset_of!(Context,return_count),20);
+        assert_eq!(std::mem::size_of::<StatId>(),16);
+        assert_eq!(std::mem::offset_of!(StatId,index),12);
+        assert_eq!(std::mem::align_of::<Aligned<32>>(),16);
     }
     #[test]
-    fn fitness_mapping_requires_unique_explicit_candidate() {
-        let r = RvaTable { fitness_strength_stat_plus1: 1, fitness_cardio_stat_plus1: 2, fitness_focus_stat_plus1: 4, ..Default::default() };
-        assert_eq!(mapped_slot(&r, 0), Some(0));
-        assert_eq!(mapped_slot(&r, 2), Some(2));
-        let r = RvaTable { fitness_strength_stat_plus1: 1, fitness_cardio_stat_plus1: 1, ..Default::default() };
-        assert_eq!(mapped_slot(&r, 0), None);
-        assert_eq!(mapped_slot(&r, 1), None);
-        assert_eq!(mapped_slot(&r, 2), None);
+    fn paired_progress_never_decreases_and_caps_at_100() {
+        assert_eq!(progress_target(5,20,false),Some(30));
+        assert_eq!(progress_target(97,100,false),Some(100));
+        assert_eq!(progress_target(1,1,true),Some(100));
+        assert_eq!(progress_target(101,100,false),None);
     }
     #[test]
-    fn fitness_progress_is_bounded_by_reported_maximum() {
-        assert_eq!(progress_target(5, 100, false), Some(15));
-        assert_eq!(progress_target(97, 100, false), Some(100));
-        assert_eq!(progress_target(1, 100, true), Some(100));
-        assert_eq!(progress_target(101, 100, true), None);
-        assert_eq!(progress_target(0, 0, false), None);
-    }
-    #[test]
-    fn character_hash_and_host_tls_instruction() {
-        assert_eq!(joaat("player_jason"), 0x072B3FF4);
-        assert_eq!(joaat("player_lucia"), 0xD058819F);
-        assert_eq!(decode_tls_access(0x20000, &[0x65,0x48,0x8B,0x04,0x25,0x58,0,0,0]), Some(TlsAccess::Hardware));
-        let mut patched = [0xE8,0,0,0,0,0x0F,0x1F,0x40,0];
-        patched[1..5].copy_from_slice(&0x1000i32.to_le_bytes());
-        assert_eq!(decode_tls_access(0x20000, &patched), Some(TlsAccess::HostThunk(0x21005)));
-        patched[1..5].copy_from_slice(&(-0x1000i32).to_le_bytes());
-        assert_eq!(decode_tls_access(0x20000, &patched), Some(TlsAccess::HostThunk(0x1F005)));
-        patched[8] = 0xCC;
-        assert_eq!(decode_tls_access(0x20000, &patched), None);
+    fn protagonist_keys_match_upstream() {
+        assert_eq!(character_name(CHARACTERS[0]),"Lucia");
+        assert_eq!(character_name(CHARACTERS[1]),"Jason");
+        assert_eq!(character_name(0),"Unknown character");
     }
 }

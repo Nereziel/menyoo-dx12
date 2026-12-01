@@ -29,6 +29,7 @@ zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+minhook = "=0.9.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

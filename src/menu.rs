@@ -2876,6 +2876,7 @@ impl MenyooState {
 
     /// Periodic animation tick (rainbow fader, toast expiration, world poll, speedo/heading, auto-save).
     pub fn tick_animations(&mut self, now: Instant) {
+        crate::native_fitness::poll_timeout();
         let before = self.toasts.len();
         self.toasts.retain(|t| t.alpha(now) > 0.005);
         if self.toasts.len() != before || !self.toasts.is_empty() {
@@ -3397,7 +3398,7 @@ impl MenyooState {
                 let d = hook::live_diag_snapshot();
                 items.push(MenuItem::sep("---Sandbox Engine Cores, Stamina & Special---"));
                 let available = hook::survival_refill_available(&self.rvas);
-                items.push(MenuItem::submenu("Fitness Stats & Buffs (Experimental)", SubmenuId::FitnessStats, "Permanent stat progression and separate native buffs; opt-in runtime validation required", true));
+                items.push(MenuItem::submenu("Fitness Stats & Buffs (Experimental)", SubmenuId::FitnessStats, "GTAVI Master-style script dispatch, attribute ranks, armor and resource refills", true));
                 items.push(MenuItem::option("Replenish All Cores & Special", Action::ReplenishAllCores, "Request all mapped refill operations; not a fitness rank upgrade.", true));
                 for (flag, name, desc) in [
                     (hook::REFILL_HEALTH, "Refill Health", "Engine ped replenish helper"),
@@ -3440,30 +3441,34 @@ impl MenyooState {
                 use crate::native_fitness::{self as nf, FitnessAction as F};
                 let active = nf::enabled(&self.rvas) && hook::is_installed();
                 let snap = if active { nf::snapshot() } else { None };
-                items.push(MenuItem::tag("Native Backend", if active { "Opt-in / unverified".into() } else { "Disabled".into() }, "Requires experimental_fitness_native=1, matching Xbox VM and native handler hashes", true));
-                items.push(MenuItem::tag("Last Script Context", nf::context_status().into(), "VIctory title TLS and local story script context diagnostics", true));
-                items.push(MenuItem::tag("Last Character", snap.map(|s| nf::character_name(s.character)).unwrap_or("Not read").into(), "Refresh after switching between Jason and Lucia", true));
-                items.push(MenuItem::option("Read Fitness Candidate Slots", Action::FitnessNative(F::Probe), "Read-only candidate slots 0,1,3 and maxima 30,31,33 via checked title script context", active));
-                for (i, slot) in [0u32, 1, 3].into_iter().enumerate() {
-                    let mapped = (0..3).find(|&kind| nf::mapped_slot(&self.rvas, kind) == Some(i));
-                    let name = mapped.map(|kind| nf::NAMES[kind]).unwrap_or("Unmapped");
-                    let value = snap.map(|s| format!("{} / {}", s.current[i], s.maximum[i])).unwrap_or("Not read".into());
-                    items.push(MenuItem::tag(&format!("{name} (slot {slot})"), value, "Raw character stat value and reported maximum; compare with in-game Fitness profile", true));
+                items.push(MenuItem::tag("Native Backend", if active { "GTAVI Master-style UpdateAll".into() } else { "Disabled".into() }, "Opt-in Scarlett script hook; no TLS impersonation", true));
+                items.push(MenuItem::tag("Script Request", nf::context_status().into(), "Separate script-update dispatcher; report after native execution", true));
+                items.push(MenuItem::tag("Last Character", snap.map(|s| nf::character_name(s.character)).unwrap_or("Not read").into(), "Read either protagonist's attribute ranks", true));
+                items.push(MenuItem::option("Read Fitness / Attribute Ranks", Action::FitnessNative(F::Probe), "Four current and paired attribute values of the active protagonist", active));
+                items.push(MenuItem::option("Read Lucia Attributes", Action::FitnessNative(F::ProbeCharacter(0)), "Read-only", active));
+                items.push(MenuItem::option("Read Jason Attributes", Action::FitnessNative(F::ProbeCharacter(1)), "Read-only", active));
+                for (i,name) in nf::NAMES.into_iter().enumerate() {
+                    let value = snap.map(|s| format!("{} / {}",s.current[i],s.paired[i])).unwrap_or("Not read".into());
+                    items.push(MenuItem::tag(name,value,"Current and paired rank (0-100); not the Fitness app level",true));
                 }
-                items.push(MenuItem::sep("---Confirmed fitness stat mapping only---"));
-                for (kind, name) in nf::NAMES.into_iter().enumerate() {
-                    let mapped = nf::mapped_slot(&self.rvas, kind).is_some();
-                    items.push(MenuItem::option(&format!("{name} +10% Progress"), Action::FitnessNative(F::Progress { mask: 1 << kind, max: false }), "Add one tenth of the game's reported maximum; verify actual level after write", active && mapped));
-                    items.push(MenuItem::option(&format!("Max {name}"), Action::FitnessNative(F::Progress { mask: 1 << kind, max: true }), "Set the mapped stat to its verified current maximum, not a guessed rank", active && mapped));
+                items.push(MenuItem::sep("---Active character attributes---"));
+                for (kind,name) in nf::NAMES.into_iter().enumerate() {
+                    items.push(MenuItem::option(&format!("{name} +10"),Action::FitnessNative(F::Progress {character:nf::ACTIVE_CHARACTER,mask:1 << kind,max:false}),"Raise both paired ranks by 10, capped at 100; synchronize persistent statistics",active));
+                    items.push(MenuItem::option(&format!("Max {name}"),Action::FitnessNative(F::Progress {character:nf::ACTIVE_CHARACTER,mask:1 << kind,max:true}),"Set both paired ranks and save stats to 100",active));
                 }
-                items.push(MenuItem::option("Max All Fitness Stats", Action::FitnessNative(F::Progress { mask: 7, max: true }), "All three unique slot mappings must be confirmed; current Story Mode character only", active && (0..3).all(|k| nf::mapped_slot(&self.rvas,k).is_some())));
+                items.push(MenuItem::option("Max All Attributes (Active)",Action::FitnessNative(F::Progress {character:nf::ACTIVE_CHARACTER,mask:15,max:true}),"Set four active character attributes to 100; permanent change",active));
+                items.push(MenuItem::option("Max Lucia Attributes",Action::FitnessNative(F::Progress {character:0,mask:15,max:true}),"Set all four Lucia attributes to 100",active));
+                items.push(MenuItem::option("Max Jason Attributes",Action::FitnessNative(F::Progress {character:1,mask:15,max:true}),"Set all four Jason attributes to 100",active));
+                items.push(MenuItem::sep("---Native resource refills---"));
+                items.push(MenuItem::option("Refill Health (Native)",Action::FitnessNative(F::RefillHealth),"Read current max health, refill and verify",active));
+                items.push(MenuItem::option("Refill Stamina (Native)",Action::FitnessNative(F::RefillStamina),"Set full fraction 1.0, verify current stamina",active));
+                items.push(MenuItem::option("Refill Equipped Armor (6 parts)",Action::FitnessNative(F::SetArmor),"Read per-part capacity; refill and verify equipped armor; does not spawn a vest",active));
+                items.push(MenuItem::option("Refill Focus (Native Meter)",Action::FitnessNative(F::RefillFocus),"Read and set special ability meter slot 0; readback required",active));
                 items.push(MenuItem::sep("---Temporary Native Buffs---"));
-                for (kind, name) in ["Health / Strength", "Stamina / Cardio", "Focus"].into_iter().enumerate() {
-                    items.push(MenuItem::option(&format!("Apply {name} Buff"), Action::FitnessNative(F::Boost { kind: kind as u8, on: true }), "One-shot native boost enable, not a permanent stat rank", active));
-                    items.push(MenuItem::option(&format!("Remove {name} Buff"), Action::FitnessNative(F::Boost { kind: kind as u8, on: false }), "Explicit native boost disable; may remove a naturally acquired buff", active));
+                for (kind,name) in ["Health / Strength","Stamina / Cardio","Focus"].into_iter().enumerate() {
+                    items.push(MenuItem::option(&format!("Apply {name} Buff"),Action::FitnessNative(F::Boost {kind:kind as u8,on:true}),"Experimental one-shot boost; verify game buff icon",active));
+                    items.push(MenuItem::option(&format!("Remove {name} Buff"),Action::FitnessNative(F::Boost {kind:kind as u8,on:false}),"May remove a naturally acquired buff",active));
                 }
-                items.push(MenuItem::option("Refill Focus (Native Meter)", Action::FitnessNative(F::RefillFocus), "Read and set special ability meter slot 0; readback required", active));
-                items.push(MenuItem::option("Set Body Armor (Native)", Action::FitnessNative(F::SetArmor), "Requires verified fitness_armor_amount; actual wearable vest is not guaranteed", active && (1..=1000).contains(&self.rvas.fitness_armor_amount)));
             }
 
             SubmenuId::CashEditor => {
@@ -7082,7 +7087,7 @@ impl MenyooState {
                 if !crate::native_fitness::enabled(&self.rvas) {
                     self.push_toast("Fitness / Buffs", "Disabled", "Enable experimental_fitness_native only for a verified build.", Duration::from_secs(4), false);
                 } else if hook::enqueue(MainThreadCmd::FitnessNative(action)) {
-                    self.push_toast("Fitness / Buffs", "Pending", "Native request queued; verify runtime result.", Duration::from_secs(3), false);
+                    self.push_toast("Fitness / Buffs", "Pending", "Queued for the separate script UpdateAll dispatcher.", Duration::from_secs(3), false);
                 } else {
                     self.push_toast("Fitness / Buffs", "Unavailable", "Hook unavailable or command queue full.", Duration::from_secs(4), false);
                 }

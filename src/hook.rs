@@ -663,7 +663,7 @@ pub struct TrainerNotice {
 
 static TRAINER_NOTICES: Mutex<VecDeque<TrainerNotice>> = Mutex::new(VecDeque::new());
 
-fn report_trainer_notice(feature: &'static str, message: &'static str, success: bool) {
+pub(crate) fn report_trainer_notice(feature: &'static str, message: &'static str, success: bool) {
     if success {
         tracing::info!(feature = feature, detail = message, "Trainer operation");
     } else {
@@ -4315,9 +4315,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             report_survival_refill(base, rvas, mask);
         }
         MainThreadCmd::FitnessNative(action) => {
-            match crate::native_fitness::run(base, rvas, action) {
-                Ok(message) => report_trainer_notice("Fitness / Buffs", message, true),
-                Err(reason) => report_trainer_notice("Fitness / Buffs", reason, false),
+            if let Err(reason) = crate::native_fitness::submit(base, rvas, action) {
+                report_trainer_notice("Fitness / Buffs", reason, false);
             }
         }
         MainThreadCmd::CleanPedDamage => {
