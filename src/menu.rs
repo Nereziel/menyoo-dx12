@@ -3487,7 +3487,7 @@ impl MenyooState {
                     }).unwrap_or("Not read".into());
                     items.push(MenuItem::tag(&format!("Focus Slot {i}"), value, "Last probe: enabled / active / raw meter", true));
                 }
-                items.push(MenuItem::tag("Saved Meter (Slot 24)", focus.and_then(|s| s.saved_meter).map(|v| v.to_string()).unwrap_or("Not read".into()), "Candidate persistent meter field; not proof of the live HUD value", true));
+                items.push(MenuItem::tag("Attribute 24 (Meter Candidate)", focus.and_then(|s| s.saved_meter).map(|v| v.to_string()).unwrap_or("Not read".into()), "Runtime attribute identified in saves; not proof of the live HUD value", true));
                 items.push(MenuItem::sep("---Diagnostics---"));
                 items.push(MenuItem::tag("Native Backend", if native_active { nf::context_status().into() } else { "Disabled".into() }, "Script-native refills and buffs", true));
                 items.push(MenuItem::tag("Last Engine Refill", format!("0x{:02X} / 0x{:02X}", d.refill_issued, d.refill_request), "Issued/requested: health 01, armor 02, stamina 04, cores 08, special cores 10, focus 20, metabolism 40", true));
@@ -5398,7 +5398,7 @@ impl MenyooState {
                 }
             }
             Action::AdjustStaminaMultiplier { recharge } => {
-                let index = usize::from(recharge);
+                let index = if recharge { 1 } else { 0 };
                 self.stamina_multiplier_steps[index] =
                     (i32::from(self.stamina_multiplier_steps[index]) + step_dir).clamp(0, 20) as u8;
             }

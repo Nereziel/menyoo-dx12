@@ -1113,15 +1113,26 @@ fn service_stamina_override() {
         return;
     };
     let stale_epoch = record.epoch != EPOCH.load(Ordering::Acquire);
-    let switched = match session.ped() {
-        Ok(ped) => ped != record.ped || session.character().is_ok_and(|id| id != record.character),
-        Err(_) => {
-            // Loading/switching may temporarily hide the current ped. Never
-            // guess a replacement or restore to a guessed target.
-            matches!(session.flag(EXISTS, &record.ped), Ok(false))
+    let needs_restore = if stale_epoch {
+        true
+    } else {
+        match session.ped().and_then(|ped| session.character().map(|id| (ped, id))) {
+            Ok((ped, id)) => ped != record.ped || id != record.character,
+            Err(_) => {
+                // During loading, defer modifier reads unless the current
+                // target is positively resolved. A gone original is handled
+                // by the restore path, which performs no write in that case.
+                if matches!(session.flag(EXISTS, &record.ped), Ok(false)) {
+                    true
+                } else {
+                    state.observed = None;
+                    state.status = "Waiting for a valid current player.";
+                    return;
+                }
+            }
         }
     };
-    if stale_epoch || switched {
+    if needs_restore {
         let result = restore_stamina_locked(&session, &mut state);
         drop(state);
         crate::hook::report_trainer_notice("Stamina Modifiers", match result { Ok(message) | Err(message) => message }, result.is_ok());
