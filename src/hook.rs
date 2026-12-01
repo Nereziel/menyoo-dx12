@@ -10193,7 +10193,8 @@ fn begin_scene_load(base: u64, rvas: &RvaTable, entities: Vec<trainer::SavedSpoo
     if entities.is_empty() || entities.len() > MAX_SCENE_ENTITIES {
         return Err("Scene must contain 1..128 saved entities.");
     }
-    if [rvas.object_pool, rvas.pool_storage, rvas.pool_elem_size, rvas.pool_max_count,
+    // pool_storage is a member offset; zero is the valid default.
+    if [rvas.object_pool, rvas.pool_elem_size, rvas.pool_max_count,
         rvas.pool_flags, rvas.ped_pos_packed, rvas.ped_entity_id, rvas.entity_type,
         rvas.ped_right_vec, rvas.ped_forward_vec, rvas.ped_up_vec].contains(&0)
         || [rvas.fn_get_model_id_from_hash64, rvas.fn_object_params_init, rvas.fn_create_object_direct]
@@ -10225,7 +10226,8 @@ fn cancel_scene_load() {
         s.failed += 1;
         s.uncertain = true;
     }
-    s.skipped += s.queue.len();
+    let remaining = s.queue.len();
+        s.skipped += remaining;
     s.queue.clear();
     SCENE_LOAD_ACTIVE.store(false, Ordering::Release);
 }
@@ -10404,7 +10406,8 @@ fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
     if !scene_load_busy() { return; }
     if s.base != base || s.epoch != epoch || epoch != crate::native_fitness::configuration_epoch() || !is_installed() {
         if s.pending.take().is_some() { s.failed += 1; s.uncertain = true; }
-        s.skipped += s.queue.len();
+        let remaining = s.queue.len();
+        s.skipped += remaining;
         s.queue.clear();
         finish_scene_load(&s);
         return;
@@ -10415,7 +10418,8 @@ fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
         if job.started.elapsed() >= SCENE_LOCATE_TIMEOUT {
             s.failed += 1;
             s.uncertain = true;
-            s.skipped += s.queue.len();
+            let remaining = s.queue.len();
+        s.skipped += remaining;
             s.queue.clear();
             finish_scene_load(&s);
             return;
@@ -10434,7 +10438,8 @@ fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
             } else {
                 s.failed += 1;
                 s.uncertain = true;
-                s.skipped += s.queue.len();
+                let remaining = s.queue.len();
+        s.skipped += remaining;
                 s.queue.clear();
             }
         } else {
@@ -10446,7 +10451,8 @@ fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
         let Some(mut pre_existing) = scene_object_snapshot(base,rvas) else {
             // No object was submitted; fail rather than adopting a world prop.
             s.failed += 1;
-            s.skipped += s.queue.len();
+            let remaining = s.queue.len();
+        s.skipped += remaining;
             s.queue.clear();
             finish_scene_load(&s);
             return;
@@ -14238,6 +14244,31 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_scene_prop() -> trainer::SavedSpoonerEntity {
+        trainer::SavedSpoonerEntity {
+            kind:0, hash64:1, pos:[10.0,20.0,3.0],
+            right:[0.0,2.0,0.0], forward:[-2.0,0.0,0.0], up:[0.0,0.0,2.0],
+            frozen:true, invincible:false, attach_target:0, attach_bone:0,
+            attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
+        }
+    }
+
+    #[test]
+    fn scene_preserves_rotated_basis_without_double_scaling() {
+        let saved = test_scene_prop();
+        assert_eq!(scene_basis(&saved), Some([[0.0,1.0,0.0],[-1.0,0.0,0.0],[0.0,0.0,1.0]]));
+        assert!(valid_scene_prop(&saved));
+    }
+
+    #[test]
+    fn scene_rejects_invalid_transforms_and_non_props() {
+        let saved = test_scene_prop();
+        assert!(!valid_scene_prop(&trainer::SavedSpoonerEntity { kind:1, ..saved.clone() }));
+        assert!(!valid_scene_prop(&trainer::SavedSpoonerEntity { pos:[f32::NAN,0.0,0.0], ..saved.clone() }));
+        assert!(!valid_scene_prop(&trainer::SavedSpoonerEntity { up:[0.0;3], ..saved.clone() }));
+        assert!(!valid_scene_prop(&trainer::SavedSpoonerEntity { forward:saved.right, ..saved }));
+    }
 
     #[test]
     fn physique_morph_replay_keeps_latest_value_per_axis() {

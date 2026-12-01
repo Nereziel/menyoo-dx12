@@ -6155,12 +6155,12 @@ pub fn load_spooner_scene(stuff_dir: &Path, name: &str) -> Option<SavedSpoonerSc
             continue;
         };
         let hash64 = parse_json_hex(body, "hash64").unwrap_or(0);
-        let pos = parse_json_vec3(body, "pos").unwrap_or([0.0; 3]);
-        if hash64 == 0 {
-            continue;
-        }
+        // Keep malformed entries invalid rather than defaulting a missing
+        // position to the map origin or wrapping a kind into the prop type.
+        let pos = parse_json_vec3(body, "pos").unwrap_or([f32::NAN; 3]);
+        let kind = parse_json_hex(body, "kind").and_then(|v| u8::try_from(v).ok()).unwrap_or(u8::MAX);
         entities.push(SavedSpoonerEntity {
-            kind: parse_json_hex(body, "kind").unwrap_or(0) as u8,
+            kind,
             hash64,
             pos,
             right: parse_json_vec3(body, "right").unwrap_or([1.0, 0.0, 0.0]),
@@ -6310,6 +6310,19 @@ mod tests {
         assert!(hashes.contains(&0x4001));
         assert!(hashes.contains(&0x5001));
         assert!(hashes.contains(&0x6001));
+    }
+
+    #[test]
+    fn malformed_scene_entry_cannot_become_prop_at_world_origin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("Spooner");
+        std::fs::create_dir_all(&folder).expect("scene directory");
+        std::fs::write(folder.join("invalid.json"), r#"{"name":"invalid","entities":[{"kind":256,"hash64":"0x12"}]}"#)
+            .expect("write malformed scene");
+        let scene = load_spooner_scene(dir.path(),"invalid").expect("read scene");
+        assert_eq!(scene.entities.len(),1);
+        assert_eq!(scene.entities[0].kind,u8::MAX);
+        assert!(scene.entities[0].pos.iter().all(|v|v.is_nan()));
     }
 
     #[test]
