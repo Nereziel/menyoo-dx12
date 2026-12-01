@@ -2433,6 +2433,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if armory_teardown_pending() {
         return Err("Turn off Infinite Ammo, No Reload and No Weapon Degradation; resume gameplay for release.");
     }
+    if fuel_rate_teardown_pending() {
+        return Err("Reset Fuel Burn Rate to 1x and resume gameplay for restoration.");
+    }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ch) = cam_guard.as_mut() {
@@ -2704,6 +2707,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
+    let need_fuel_rate = FUEL_RATE_DIRTY.load(Ordering::Acquire)
+        || (tick % 15 == 0 && (fuel_rate_requested() || FUEL_RATE_TRACKED.load(Ordering::Acquire)));
     let need_armory = ARMORY_DIRTY.load(Ordering::Acquire)
         || (tick % 4 == 0 && (armory_requested(loops) != 0 || ARMORY_TRACKED.load(Ordering::Acquire)));
     let need_damage = DAMAGE_DIRTY.load(Ordering::Acquire)
@@ -2727,6 +2732,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_protection
         && !need_damage
         && !need_armory
+        && !need_fuel_rate
         && !need_meteor
         && !need_spawn_retry
         && !need_veh_drop
@@ -3006,6 +3012,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
     if need_damage || DAMAGE_DIRTY.load(Ordering::Acquire) {
         step_owned_damage(base, &rvas, loops, native_epoch);
+    }
+    if need_fuel_rate || FUEL_RATE_DIRTY.load(Ordering::Acquire) {
+        step_owned_fuel_rate(base, &rvas, native_epoch);
     }
     // 6. Periodic (~0.25s) protection, weapon & maintenance loops.
     if need_periodic {
@@ -11308,56 +11317,88 @@ fn step_one_shot_npcs(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// Refills GTA real-time vehicle fuel tanks to 100% (`CVehicleFuelComp`) and records live diagnostics!
-fn apply_refill_vehicle_fuel(base: u64, rvas: &RvaTable) {
-    if rvas.fn_get_veh_fuel_comp == 0 {
-        return;
+fn fuel_component(base: u64, rvas: &RvaTable, actor: TrackedActor) -> Result<u64, &'static str> {
+    if actor.identity.kind != 2 || !actor.is_live(base, rvas) { return Err("Fuel vehicle unavailable"); }
+    let addr = crate::native_fitness::checked_internal_rva(base, rvas.fn_get_veh_fuel_comp)
+        .ok_or("Fuel component getter unavailable")?;
+    let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(addr) };
+    Ok(get(actor.identity.entity_id))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FuelTanks {
+    count: u32,
+    array: u64,
+}
+
+fn fuel_tanks(comp: u64) -> Option<FuelTanks> {
+    if comp <= 0x10000 { return None; }
+    let count = trainer::safe_read::<u32>((comp + 0xc4) as usize)?;
+    let array = trainer::safe_read::<u64>((comp + 0xc8) as usize)?;
+    if !(1..=16).contains(&count) || array <= 0x10000 { return None; }
+    Some(FuelTanks { count, array })
+}
+
+fn read_fuel_totals(tanks: FuelTanks) -> Option<(f32, f32, bool)> {
+    let mut current = 0.0f32;
+    let mut maximum = 0.0f32;
+    let mut full = true;
+    for i in 0..u64::from(tanks.count) {
+        let addr = tanks.array.checked_add(i * 0x14)?;
+        let cur = trainer::safe_read::<f32>((addr + 0x04) as usize)?;
+        let max = trainer::safe_read::<f32>((addr + 0x08) as usize)?;
+        if !cur.is_finite() || !max.is_finite() || max < 0.0 { return None; }
+        current += cur.clamp(0.0, max);
+        maximum += max;
+        full &= cur >= max - 0.01;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
-        return;
-    };
-    let get_fuel: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_veh_fuel_comp) as usize) };
-    let comp = get_fuel(ent_id);
-    if comp < 0x10000 {
-        return;
+    (current.is_finite() && maximum.is_finite() && maximum > 0.01).then_some((current, maximum, full))
+}
+
+fn refill_vehicle_fuel_verified(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
+    let actor = actor_alpha_target(base, rvas, 2, crate::native_fitness::configuration_epoch())
+        .ok_or("No verified fuel vehicle")?;
+    let comp = fuel_component(base, rvas, actor)?;
+    let tanks = fuel_tanks(comp).ok_or("Fuel tank layout unavailable")?;
+    let (_, _, full) = read_fuel_totals(tanks).ok_or("Fuel tank values unavailable")?;
+    let valid = || fuel_component(base, rvas, actor) == Ok(comp) && fuel_tanks(comp) == Some(tanks);
+    if !valid() { return Err("Fuel tank layout changed"); }
+    if !full {
+        let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+        // Prefer one refill method. Do not call both on the same tanks.
+        if let Some(addr) = check(rvas.fn_veh_set_all_fuel_tanks) {
+            let set: extern "system" fn(u32, u64, f32) = unsafe { std::mem::transmute(addr) };
+            set(tanks.count, tanks.array, 1.0);
+        } else if let Some(addr) = check(rvas.fn_veh_refill_fuel_tank) {
+            let refill: extern "system" fn(u64) = unsafe { std::mem::transmute(addr) };
+            for i in 0..u64::from(tanks.count) {
+                if !valid() { return Err("Fuel tank layout changed during refill"); }
+                refill(tanks.array + i * 0x14);
+            }
+        } else { return Err("Fuel refill handlers unavailable"); }
     }
+    if !valid() { return Err("Fuel tank layout changed after refill"); }
+    let (current, maximum, full) = read_fuel_totals(tanks).ok_or("Fuel readback unavailable")?;
     DIAG_VEH_FUEL_COMP.store(comp, Ordering::Relaxed);
-    // NOTE: `[comp + 0xa8]` is the fuel *consumption rate* multiplier (written by `veh_set_fuel_rate`),
-    // NOT max fuel! Always refill strictly via the native fuel tank array (`+0xc4` count, `+0xc8` ptr, stride `0x14`).
-    let mut cur_now = 0.0f32;
-    let mut max_now = 0.0f32;
-    if let (Some(tank_cnt), Some(tanks_ptr)) = (
-        trainer::safe_read::<u32>((comp + 0xc4) as usize),
-        trainer::safe_read::<u64>((comp + 0xc8) as usize),
-    ) && tank_cnt > 0
-        && tank_cnt <= 16
-        && tanks_ptr > 0x10000
-    {
-        if rvas.fn_veh_set_all_fuel_tanks != 0 {
-            let set_all: extern "system" fn(u32, u64, f32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_all_fuel_tanks) as usize) };
-            set_all(tank_cnt, tanks_ptr, 1.0);
-        }
-        if rvas.fn_veh_refill_fuel_tank != 0 {
-            let refill_one: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_refill_fuel_tank) as usize) };
-            for i in 0..u64::from(tank_cnt) {
-                refill_one(tanks_ptr + i * 0x14);
+    DIAG_VEH_FUEL_CUR_BITS.store(current.to_bits(), Ordering::Relaxed);
+    DIAG_VEH_FUEL_MAX_BITS.store(maximum.to_bits(), Ordering::Relaxed);
+    if !full { return Err("Fuel refill not confirmed for every tank"); }
+    Ok(())
+}
+
+static FUEL_REFILL_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn apply_refill_vehicle_fuel(base: u64, rvas: &RvaTable) {
+    // Refilling is an irreversible resource action, not an override of the
+    // consumption multiplier. Avoid a warning toast every maintenance tick.
+    match refill_vehicle_fuel_verified(base, rvas) {
+        Ok(()) => { FUEL_REFILL_FAILED.store(false, Ordering::Release); }
+        Err(reason) => {
+            if !FUEL_REFILL_FAILED.swap(true, Ordering::AcqRel) {
+                report_trainer_notice("Vehicle Fuel", reason, false);
             }
         }
-        let t_cur = trainer::safe_read::<f32>((tanks_ptr + 0x04) as usize).unwrap_or(0.0);
-        let t_max = trainer::safe_read::<f32>((tanks_ptr + 0x08) as usize).unwrap_or(0.0);
-        if t_max.is_finite() && t_max > 0.01 {
-            cur_now = t_cur.clamp(0.0, t_max);
-            max_now = t_max;
-        }
     }
-    DIAG_VEH_FUEL_CUR_BITS.store(cur_now.to_bits(), Ordering::Relaxed);
-    DIAG_VEH_FUEL_MAX_BITS.store(max_now.to_bits(), Ordering::Relaxed);
 }
 
 /// 4-Layer Super Wash: wipes dirt, mud, blood, and snow channels on `CVehicleDirtComp`!
@@ -12647,34 +12688,106 @@ fn apply_vehicle_toggle_mod_native(base: u64, rvas: &RvaTable, bit: u32) {
     apply_vehicle_mod_bit(base, rvas, bit, true);
 }
 
-/// Sets hardware Fuel Consumption Rate Multiplier (`0.0x` zero-burn .. `5.0x`) on `CVehicleFuelComp + 0xa8`.
-fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
-    let clamped = rate.clamp(0.0, 5.0);
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    if rvas.fn_veh_set_fuel_rate != 0
-        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
-    {
-        let f: extern "system" fn(*const trainer::ScriptHandle, f32) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_set_fuel_rate) as usize) };
-        f(&vh, clamped);
+#[derive(Clone, Copy, Debug)]
+struct FuelRateLease {
+    actor: TrackedActor,
+    component: u64,
+    original: f32,
+}
+
+struct FuelRateState {
+    lease: Option<FuelRateLease>,
+    error: Option<&'static str>,
+}
+
+static FUEL_RATE_STATE: Mutex<FuelRateState> = Mutex::new(FuelRateState { lease: None, error: None });
+static FUEL_RATE_REQUEST_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static FUEL_RATE_TRACKED: AtomicBool = AtomicBool::new(false);
+static FUEL_RATE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn fuel_rate_requested() -> bool {
+    FUEL_RATE_REQUEST_BITS.load(Ordering::Acquire) != 1.0f32.to_bits()
+}
+
+pub fn fuel_rate_teardown_pending() -> bool {
+    is_installed() && (fuel_rate_requested() || FUEL_RATE_TRACKED.load(Ordering::Acquire)
+        || FUEL_RATE_STATE.try_lock().is_err())
+}
+
+pub fn fuel_rate_status() -> String {
+    let Ok(s) = FUEL_RATE_STATE.try_lock() else { return "Busy".into(); };
+    if s.lease.is_none() && !fuel_rate_requested() { return "Idle".into(); }
+    if let Some(reason) = s.error { return reason.into(); }
+    if s.lease.is_some() { "Original rate tracked".into() } else { "Waiting for vehicle".into() }
+}
+
+fn issue_fuel_rate(base: u64, rvas: &RvaTable, lease: FuelRateLease, value: f32) -> Result<(), &'static str> {
+    if !value.is_finite() || fuel_component(base, rvas, lease.actor)? != lease.component {
+        return Err("Fuel rate target changed");
     }
-    if rvas.fn_get_veh_fuel_comp != 0
-        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-    {
-        let get_fc: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_veh_fuel_comp) as usize) };
-        let fc = get_fc(ent_id);
-        if fc > 0x10000 {
-            DIAG_VEH_FUEL_COMP.store(fc, Ordering::Relaxed);
-            if let Some(readback) = trainer::safe_read::<f32>((fc + 0xa8) as usize) {
-                DIAG_VEH_FUEL_RATE_BITS.store(readback.to_bits(), Ordering::Relaxed);
-                return;
-            }
+    let addr = (lease.component + 0xa8) as usize;
+    let current = trainer::safe_read::<f32>(addr).filter(|v| v.is_finite()).ok_or("Fuel rate unreadable")?;
+    if current.to_bits() != value.to_bits() {
+        let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+        let setter = check(rvas.fn_veh_set_fuel_rate).ok_or("Fuel rate setter unavailable")?;
+        if check(rvas.fn_get_script_handle_for_entity).is_none() { return Err("Vehicle handle getter unavailable"); }
+        let h = get_entity_script_handle(base, rvas, lease.actor.identity.ptr).ok_or("Vehicle handle unavailable")?;
+        if fuel_component(base, rvas, lease.actor)? != lease.component { return Err("Fuel rate component changed"); }
+        let set: extern "system" fn(*const trainer::ScriptHandle, f32) = unsafe { std::mem::transmute(setter) };
+        set(&h, value);
+    }
+    if fuel_component(base, rvas, lease.actor)? != lease.component { return Err("Fuel rate component changed"); }
+    let after = trainer::safe_read::<f32>(addr).ok_or("Fuel rate readback unavailable")?;
+    DIAG_VEH_FUEL_COMP.store(lease.component, Ordering::Relaxed);
+    DIAG_VEH_FUEL_RATE_BITS.store(after.to_bits(), Ordering::Relaxed);
+    if after.to_bits() != value.to_bits() { return Err("Fuel rate readback mismatch"); }
+    Ok(())
+}
+
+fn reconcile_fuel_rate(base: u64, rvas: &RvaTable, slot: &mut Option<FuelRateLease>, target: Option<TrackedActor>, rate: f32)
+    -> Result<(), &'static str>
+{
+    if let Some(old) = *slot {
+        if !old.actor.is_live(base, rvas) || fuel_component(base, rvas, old.actor)? != old.component {
+            *slot = None;
+        } else if target != Some(old.actor) || rate == 1.0 {
+            issue_fuel_rate(base, rvas, old, old.original)?;
+            *slot = None;
         }
     }
-    DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    let Some(actor) = target.filter(|_| rate != 1.0) else { return Ok(()); };
+    if slot.is_none() {
+        if crate::native_fitness::checked_internal_rva(base, rvas.fn_veh_set_fuel_rate).is_none() {
+            return Err("Fuel rate setter unavailable");
+        }
+        let component = fuel_component(base, rvas, actor)?;
+        if component <= 0x10000 { return Err("Fuel component unavailable"); }
+        let original = trainer::safe_read::<f32>((component + 0xa8) as usize)
+            .filter(|v| v.is_finite()).ok_or("Original fuel rate unavailable")?;
+        *slot = Some(FuelRateLease { actor, component, original });
+    }
+    issue_fuel_rate(base, rvas, (*slot).ok_or("Fuel rate baseline unavailable")?, rate)
+}
+
+fn step_owned_fuel_rate(base: u64, rvas: &RvaTable, epoch: u64) {
+    if !is_installed() || epoch != crate::native_fitness::configuration_epoch() { return; }
+    let Ok(mut state) = FUEL_RATE_STATE.try_lock() else { return; };
+    FUEL_RATE_TRACKED.store(true, Ordering::Release);
+    FUEL_RATE_DIRTY.store(false, Ordering::Release);
+    let rate = f32::from_bits(FUEL_RATE_REQUEST_BITS.load(Ordering::Acquire));
+    let target = if rate != 1.0 { actor_alpha_target(base, rvas, 2, epoch) } else { None };
+    let error = reconcile_fuel_rate(base, rvas, &mut state.lease, target, rate).err();
+    if error != state.error {
+        if let Some(reason) = error { report_trainer_notice("Fuel Burn Rate", reason, false); }
+        state.error = error;
+    }
+    FUEL_RATE_TRACKED.store(state.lease.is_some(), Ordering::Release);
+}
+
+fn apply_vehicle_fuel_rate(_base: u64, _rvas: &RvaTable, rate: f32) {
+    if !rate.is_finite() { return; }
+    FUEL_RATE_REQUEST_BITS.store(rate.clamp(0.0, 5.0).to_bits(), Ordering::Release);
+    FUEL_RATE_DIRTY.store(true, Ordering::Release);
 }
 
 /// Classic Menyoo One-Click Max Upgrade: repair + super-wash + full fuel + 0x fuel burn +
@@ -14818,6 +14931,12 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn fuel_rate_neutral_is_distinct_from_zero_consumption() {
+        assert_ne!(0.0f32.to_bits(), 1.0f32.to_bits());
+        assert_eq!(1.0f32.clamp(0.0, 5.0).to_bits(), 1.0f32.to_bits());
     }
 
     #[test]
