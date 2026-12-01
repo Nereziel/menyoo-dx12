@@ -209,6 +209,9 @@ struct Request {
     cash: Option<CashTransaction>,
 }
 static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+// Published while holding REQUEST. The permanent detour can skip the mutex
+// when idle, without bypassing the epoch check or a queued cash transaction.
+static REQUEST_PENDING: AtomicBool = AtomicBool::new(false);
 static CASH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CASH_COOLDOWN: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -275,7 +278,10 @@ fn install_script_hook(base: u64) -> Result<(), &'static str> {
 
 pub fn clear() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut q) = REQUEST.try_lock() { *q = None; }
+    if let Ok(mut q) = REQUEST.try_lock() {
+        *q = None;
+        REQUEST_PENDING.store(false, Ordering::Release);
+    }
     if CASH_ACTIVE.load(Ordering::Acquire) {
         // An accepted engine reward cannot be revoked. Do not immediately allow
         // another cash write while a cancelled transaction may still complete.
@@ -304,14 +310,17 @@ pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'st
     }
     *pending = Some(Request { base, action, epoch, queued: Instant::now(), cash: None });
     STATUS.store(2, Ordering::Release);
+    REQUEST_PENDING.store(true, Ordering::Release);
     Ok(())
 }
 
 pub fn poll_timeout() {
+    if !REQUEST_PENDING.load(Ordering::Acquire) { return; }
     if let Ok(mut q) = REQUEST.try_lock()
         && q.as_ref().is_some_and(|r| r.queued.elapsed() >= Duration::from_secs(10))
         && let Some(job) = q.take()
     {
+        REQUEST_PENDING.store(false, Ordering::Release);
         STATUS.store(6, Ordering::Release);
         if matches!(job.action,FitnessAction::GrantCash(_)) {
             finish_cash(job.cash.is_some());
@@ -329,11 +338,13 @@ extern "system" fn update_detour(collection: *mut c_void) {
     if addr == 0 { return; }
     let original: extern "system" fn(*mut c_void) = unsafe { std::mem::transmute(addr) };
     original(collection);
+    if !REQUEST_PENDING.load(Ordering::Acquire) { return; }
 
     // Reentrant/parallel UpdateAll calls do not drain the same job. No main-hook
     // lock is held, and the engine's original update is always called first.
     let Ok(mut pending) = REQUEST.try_lock() else { return; };
     let Some(mut job) = pending.take() else { return; };
+    REQUEST_PENDING.store(false, Ordering::Release);
     let cash = matches!(job.action, FitnessAction::GrantCash(_));
     if job.epoch != EPOCH.load(Ordering::Acquire) {
         if cash { finish_cash(job.cash.is_some()); }
@@ -363,6 +374,7 @@ extern "system" fn update_detour(collection: *mut c_void) {
         Ok(Step::Pending) => {
             STATUS.store(2, Ordering::Release);
             *pending = Some(job);
+            REQUEST_PENDING.store(true, Ordering::Release);
         }
         Ok(Step::Complete(message)) => {
             if cash {

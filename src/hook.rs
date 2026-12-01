@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -502,7 +502,7 @@ struct ActiveHook {
     orig_rel32: i32,
     stub_mem: *mut u8,
     base: u64,
-    rvas: RvaTable,
+    rvas: Arc<RvaTable>,
 }
 
 // SAFETY: `stub_mem` is process-wide executable memory managed solely under `HOOK_STATE`.
@@ -652,7 +652,58 @@ pub fn nudge_detached_cam(dx: f32, dy: f32, dz: f32) -> bool {
     true
 }
 const COMMAND_QUEUE_CAPACITY: usize = 64;
-static CMD_QUEUE: Mutex<VecDeque<MainThreadCmd>> = Mutex::new(VecDeque::new());
+static CMD_QUEUE: PendingCommandQueue<MainThreadCmd> = PendingCommandQueue::new();
+
+// The hint is published under the same lock as the queue contents. A producer
+// racing an idle tick may wait until the next tick, but cannot lose a command.
+struct PendingCommandQueue<T> {
+    inner: Mutex<VecDeque<T>>,
+    pending: AtomicBool,
+}
+
+impl<T> PendingCommandQueue<T> {
+    const fn new() -> Self {
+        Self {
+            inner: Mutex::new(VecDeque::new()),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    fn push_if(&self, value: T, capacity: usize, enabled: impl FnOnce() -> bool) -> bool {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !enabled() {
+            return false;
+        }
+        if !push_bounded(&mut q, value, capacity) {
+            tracing::warn!("Main-thread command queue full; command rejected");
+            return false;
+        }
+        self.pending.store(true, Ordering::Release);
+        true
+    }
+
+    fn try_drain(&self) -> Vec<T> {
+        if !self.has_pending() {
+            return Vec::new();
+        }
+        let Ok(mut q) = self.inner.try_lock() else {
+            return Vec::new();
+        };
+        let batch = q.drain(..).collect();
+        self.pending.store(false, Ordering::Release);
+        batch
+    }
+
+    fn clear(&self) {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.clear();
+        self.pending.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct TrainerNotice {
@@ -1443,7 +1494,7 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     if let Ok(mut g) = HOOK_STATE.lock()
         && let Some(h) = g.as_mut()
     {
-        h.rvas = rvas.clone();
+        h.rvas = Arc::new(rvas.clone());
     }
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
@@ -1493,15 +1544,7 @@ pub fn enqueue(cmd: MainThreadCmd) -> bool {
     if !is_installed() {
         return false;
     }
-    let mut q = CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if !is_installed() {
-        return false;
-    }
-    if !push_bounded(&mut q, cmd, COMMAND_QUEUE_CAPACITY) {
-        tracing::warn!("Main-thread command queue full; command rejected");
-        return false;
-    }
-    true
+    CMD_QUEUE.push_if(cmd, COMMAND_QUEUE_CAPACITY, is_installed)
 }
 
 /// Safely resolves a batch of 32-bit localization text hashes on the title's main simulation
@@ -1991,7 +2034,7 @@ fn install_raw_callsite(
         orig_rel32,
         stub_mem,
         base,
-        rvas,
+        rvas: Arc::new(rvas),
     });
     HOOK_INSTALLED.store(true, Ordering::Release);
     Ok(())
@@ -2009,7 +2052,7 @@ pub fn uninstall() -> Result<(), &'static str> {
         return Ok(());
     };
     HOOK_INSTALLED.store(false, Ordering::Release);
-    CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CMD_QUEUE.clear();
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
     cancel_waypoint_teleport("Main-thread hook was disabled.");
@@ -2223,7 +2266,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_waypoint = HAS_PENDING_WAYPOINT.load(Ordering::Acquire);
 
     // Do not remove any commands until a usable hook snapshot has been acquired.
-    let commands_pending = CMD_QUEUE.try_lock().map(|q| !q.is_empty()).unwrap_or(true);
+    let commands_pending = CMD_QUEUE.has_pending();
 
     const PER_TICK_MASK: u64 = LOOP_EXPLOSIVE_AMMO
         | LOOP_FIRE_AMMO
@@ -2331,10 +2374,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let (base, rvas, batch) = match HOOK_STATE.try_lock() {
         Ok(g) => match g.as_ref() {
             Some(h) => {
-                let batch: Vec<MainThreadCmd> = CMD_QUEUE.try_lock()
-                    .map(|mut q| q.drain(..).collect())
-                    .unwrap_or_default();
-                (h.base, h.rvas.clone(), batch)
+                let batch = CMD_QUEUE.try_drain();
+                // A tick keeps its own immutable snapshot across an RVA hot-reload.
+                (h.base, Arc::clone(&h.rvas), batch)
             },
             None => {
                 MAIN_TICKS.store(tick, Ordering::Release);
@@ -2351,11 +2393,13 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let batch_len = batch.len();
 
     // 0a. Main-thread batch localization lookup (`theText::GetByHash`, 100% TLS-safe!).
-    let t_text0 = Instant::now();
-    if pending_text {
+    let text_ms = if pending_text {
+        let start = Instant::now();
         process_pending_text_resolve(base, &rvas);
-    }
-    let text_ms = t_text0.elapsed().as_millis();
+        start.elapsed().as_millis()
+    } else {
+        0
+    };
 
     // 0. Per-tick population density enforcement (GTA resets ped density globals every frame!).
     if ped_dens_bits != one_bits {
@@ -2366,29 +2410,37 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
 
     // 1. Drain one-shot queued commands first.
-    let t_cmd0 = Instant::now();
-    for cmd in batch {
-        run_cmd_on_main_thread(base, &rvas, cmd);
-        CMDS_EXECUTED.fetch_add(1, Ordering::Relaxed);
-    }
-    if pending_waypoint {
-        step_waypoint_teleport(base, &rvas);
-    }
-    let cmd_ms = t_cmd0.elapsed().as_millis();
+    let cmd_ms = if batch_len != 0 || pending_waypoint {
+        let start = Instant::now();
+        for cmd in batch {
+            run_cmd_on_main_thread(base, &rvas, cmd);
+            CMDS_EXECUTED.fetch_add(1, Ordering::Relaxed);
+        }
+        if pending_waypoint {
+            step_waypoint_teleport(base, &rvas);
+        }
+        start.elapsed().as_millis()
+    } else {
+        0
+    };
     // Reload loop masks AFTER one-shot commands (e.g. `WipeAllCrimeHeat` clearing `LOOP_EX_SIX_STAR_LOCK`)
     // so a cleared lock NEVER runs with a stale mask on the very same tick!
     let loops = LOOP_MASK.load(Ordering::Acquire);
     let loops_ex = LOOP_MASK_EX.load(Ordering::Acquire);
 
     // 1b. Drain batched Give All Weapons queue smoothly (4 weapons/tick = zero frame hitch!).
-    let t_wep0 = Instant::now();
-    if pending_weps {
-        step_weapon_give_queue(base, &rvas);
-    }
-    if need_wep_equip {
-        step_pending_weapon_equip(base, &rvas);
-    }
-    let wep_q_ms = t_wep0.elapsed().as_millis();
+    let wep_q_ms = if pending_weps || need_wep_equip {
+        let start = Instant::now();
+        if pending_weps {
+            step_weapon_give_queue(base, &rvas);
+        }
+        if need_wep_equip {
+            step_pending_weapon_equip(base, &rvas);
+        }
+        start.elapsed().as_millis()
+    } else {
+        0
+    };
 
     // 2. Async streaming vehicle & prop spawner retries + ground-drop vehicle placement.
     if need_spawn_retry {
@@ -13288,6 +13340,39 @@ mod tests {
         assert_eq!(q.pop_front(), Some(10));
         assert_eq!(q.pop_front(), Some(20));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn pending_command_queue_keeps_fifo_and_pending_hint_in_sync() {
+        let q = PendingCommandQueue::new();
+        assert!(!q.has_pending());
+        assert!(!q.push_if(0, 2, || false));
+        assert!(!q.has_pending());
+        assert!(q.push_if(10, 2, || true));
+        assert!(q.push_if(20, 2, || true));
+        assert!(!q.push_if(30, 2, || true));
+        assert!(q.has_pending());
+        {
+            let _guard = q.inner.lock().unwrap();
+            assert!(q.try_drain().is_empty());
+            assert!(q.has_pending());
+        }
+        assert_eq!(q.try_drain(), vec![10, 20]);
+        assert!(!q.has_pending());
+        assert!(q.try_drain().is_empty());
+        assert!(q.push_if(40, 2, || true));
+        q.clear();
+        assert!(!q.has_pending());
+        assert!(q.try_drain().is_empty());
+    }
+
+    #[test]
+    fn rva_tick_snapshot_survives_replacement() {
+        let mut active = Arc::new(RvaTable { local_player_ped: 1, ..Default::default() });
+        let tick = Arc::clone(&active);
+        active = Arc::new(RvaTable { local_player_ped: 2, ..Default::default() });
+        assert_eq!(tick.local_player_ped, 1);
+        assert_eq!(active.local_player_ped, 2);
     }
 
     #[test]
