@@ -1987,6 +1987,14 @@ impl MenyooState {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.", Duration::from_secs(4), false);
             return;
         }
+        if hook::armory_teardown_pending() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable Infinite Ammo, No Reload and No Weapon Degradation; resume gameplay for release.", Duration::from_secs(4), false);
+            return;
+        }
+        if hook::fuel_rate_teardown_pending() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Reset Fuel Burn Rate to 1x; resume gameplay for restoration.", Duration::from_secs(4), false);
+            return;
+        }
         if hook::grip_teardown_pending() {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Reset Grip Multiplier to 1x and disable Drift; resume gameplay for release.", Duration::from_secs(4), false);
             return;
@@ -4307,8 +4315,9 @@ impl MenyooState {
                 items.push(MenuItem::sep("---Sandbox Engine Real-Time Fuel & Wash---"));
                 items.push(MenuItem::tag("Live Fuel Tank", fuel_str, "Live Sandbox Engine CVehicleFuelComp fuel readout", true));
                 items.push(MenuItem::option("Refill Fuel Tank (100%)", Action::RefillVehicleFuel, "Tops up main fuel float & all auxiliary fuel tanks via CVehicleFuelComp!", true));
-                items.push(MenuItem::toggle("Infinite Fuel Loop", self.veh_inf_fuel, Action::ToggleVehInfFuel, "Continuously locks Sandbox Engine real-time fuel tanks at 100%!", true));
-                items.push(MenuItem::slider("Fuel Burn Rate", format!("{:.1}x", self.veh_fuel_rate), Action::AdjustVehFuelRate, "Native CVehicleFuelComp consumption scale (0.0x Zero Burn - 5.0x)", true));
+                items.push(MenuItem::toggle("Infinite Fuel Loop", self.veh_inf_fuel, Action::ToggleVehInfFuel, "Refills only non-full verified fuel tanks; does not change consumption rate.", true));
+                items.push(MenuItem::slider("Fuel Burn Rate", format!("{:.2}x", self.veh_fuel_rate), Action::AdjustVehFuelRate, "0x stops burn; 1x releases the override and restores the original rate.", true));
+                items.push(MenuItem::tag("Fuel Rate State", hook::fuel_rate_status(), "Tracked consumption baseline or component/setter error.", true));
                 items.push(MenuItem::option("4-Layer Super Wash", Action::SuperWashVehicle, "Wipes dirt, mud, blood & snow layers cleanly off vehicle!", true));
                 items.push(MenuItem::sep("---Driving Hax (Classic Menyoo)---"));
                 items.push(MenuItem::toggle("Car Jump (Space / RB)", self.veh_car_jump, Action::ToggleVehCarJump, "Press Spacebar or RB while driving to bunny-hop over traffic!", true));
@@ -4702,7 +4711,7 @@ impl MenyooState {
                     "Scan & equip live Sandbox Engine Weapon Attachments, Scopes, Suppressors & Grips!",
                     true,
                 ));
-                items.push(MenuItem::toggle("No Weapon Degradation", self.wep_no_degradation, Action::ToggleNoWepDegradation, "Locks degradation bit OFF + PCF_IgnoreWeaponDegradation (294) + auto-clean!", true));
+                items.push(MenuItem::toggle("No Weapon Degradation", self.wep_no_degradation, Action::ToggleNoWepDegradation, "Tracks original PCF 294 and degradation bit on verified carried weapons; cleaning remains irreversible.", true));
                 items.push(MenuItem::option("Clean Active Weapon (0% Wear)", Action::CleanActiveWeapon, "Zeroes active weapon degradation float & clears rust/mud/soot bits!", true));
                 items.push(MenuItem::slider("Weapon Soot Wear", format!("{}%", (self.wep_soot * 100.0).round() as u32), Action::AdjustWeaponSoot, "Live CWeaponComponentDegradation Soot channel (0% - 100%)!", true));
                 items.push(MenuItem::slider("Weapon Dirt / Mud Wear", format!("{}%", (self.wep_dirt * 100.0).round() as u32), Action::AdjustWeaponDirt, "Live CWeaponComponentDegradation Dirt/Mud channel (0% - 100%)!", true));
@@ -4721,8 +4730,9 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Triggerbot (Auto-Fire on RMB / LT)", self.wep_triggerbot, Action::ToggleTriggerbot, "Automatically fires lethal hit when aiming crosshair (RMB or LT) over any hostile NPC!", true));
                 items.push(MenuItem::toggle("Tranquilizer / Knockout Rounds", self.wep_tranq_rounds, Action::ToggleTranqRounds, "Non-lethal LMB / RT rounds knock down & surrender aimed NPCs without killing!", true));
                 items.push(MenuItem::slider("Fun Gun Mode (18 Guns)", FUN_GUN_MODES[self.fun_gun_mode % FUN_GUN_MODES.len()].into(), Action::CycleFunGunMode, "18 Fun Guns (LMB or Gamepad RT): Teleport, Gravity, Airstrike, Soul-Switch, Revive, Rope & Paintball!", true));
-                items.push(MenuItem::toggle("Infinite Ammo", self.wep_inf_ammo, Action::ToggleInfAmmo, "LIVE native SetWeaponInfiniteAmmo on active & carried weapons!", true));
-                items.push(MenuItem::toggle("No Reload", self.wep_no_reload, Action::ToggleNoReload, "LIVE native SetPedInfiniteAmmoClip + real SetAmmoInClip (clean normal reload when OFF)!", true));
+                items.push(MenuItem::toggle("Infinite Ammo", self.wep_inf_ammo, Action::ToggleInfAmmo, "Tracks ammo flags on manager-resolved weapons; restores known original bits on release.", true));
+                items.push(MenuItem::toggle("No Reload", self.wep_no_reload, Action::ToggleNoReload, "Tracks original ammo-component bit and refills a validated current clip.", true));
+                items.push(MenuItem::tag("Armory State", hook::armory_status(), "Tracks ammo/wear records and reports unavailable components; native inventory flags have no verified getters.", true));
                 items.push(MenuItem::toggle("One-Hit Kill", self.wep_one_hit, Action::ToggleOneHitKill, "LIVE 100.0x player weapon damage multiplier on CPed combat comp!", true));
                 items.push(MenuItem::slider("Damage Multiplier", format!("{:.1}x", self.wep_damage_mult), Action::AdjustWeaponDamage, "1x releases the override and restores captured combat-component values; One-Hit Kill takes priority.", true));
                 items.push(MenuItem::tag("Damage State", hook::damage_status(), "Tracks original damage values and readback errors, not actual combat effectiveness.", true));
@@ -6639,32 +6649,40 @@ impl MenyooState {
                 }
             }
             Action::ToggleInfAmmo => {
-                self.wep_inf_ammo = !self.wep_inf_ammo;
+                let next = !self.wep_inf_ammo;
+                if !hook::enqueue(MainThreadCmd::SetWeaponInfAmmo(next)) {
+                    self.push_toast("Armory", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.wep_inf_ammo = next;
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetWeaponInfAmmo(self.wep_inf_ammo));
                 self.push_toast(
                     "",
                     "",
                     if self.wep_inf_ammo {
-                        "Infinite Ammo ON — Native SetPedInfiniteAmmo active!"
+                        "Infinite Ammo requested; see Armory State."
                     } else {
-                        "Infinite Ammo OFF."
+                        "Infinite Ammo released; original tracked weapon bits will be restored."
                     },
                     Duration::from_secs(3),
                     false,
                 );
             }
             Action::ToggleNoReload => {
-                self.wep_no_reload = !self.wep_no_reload;
+                let next = !self.wep_no_reload;
+                if !hook::enqueue(MainThreadCmd::SetWeaponNoReload(next)) {
+                    self.push_toast("Armory", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.wep_no_reload = next;
                 self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetWeaponNoReload(self.wep_no_reload));
                 self.push_toast(
                     "",
                     "",
                     if self.wep_no_reload {
-                        "No Reload ON — Native SetPedInfiniteAmmoClip active!"
+                        "No Reload requested; see Armory State."
                     } else {
-                        "No Reload OFF — Normal reloading restored."
+                        "No Reload released; original tracked ammo bit will be restored."
                     },
                     Duration::from_secs(3),
                     false,
@@ -7718,16 +7736,20 @@ impl MenyooState {
             }
             Action::RefillVehicleFuel => {
                 if hook::enqueue(MainThreadCmd::RefillVehicleFuel) {
-                    self.push_toast("Sandbox Engine Fuel", "Tank Full (100%)", "Refilled main fuel float & all CVehicleFuelComp tanks!", Duration::from_secs(3), true);
+                    self.push_toast("Sandbox Engine Fuel", "Refill requested", "Waiting for fuel tank readback.", Duration::from_secs(3), false);
                 }
             }
             Action::ToggleVehInfFuel => {
+                if !self.veh_inf_fuel && (!hook::is_installed() || self.rvas.fn_get_veh_fuel_comp == 0 || (self.rvas.fn_veh_set_all_fuel_tanks == 0 && self.rvas.fn_veh_refill_fuel_tank == 0)) {
+                    self.push_toast("Vehicle Fuel", "Unavailable", "Main-thread hook and fuel getter/refill RVAs required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.veh_inf_fuel = !self.veh_inf_fuel;
                 self.sync_hook_loops();
                 if self.veh_inf_fuel {
                     let _ = hook::enqueue(MainThreadCmd::RefillVehicleFuel);
                 }
-                self.push_toast("Sandbox Engine Fuel", "Infinite Fuel", if self.veh_inf_fuel { "Real-time vehicle fuel tanks locked at 100%!" } else { "Normal fuel burn restored." }, Duration::from_secs(3), false);
+                self.push_toast("Sandbox Engine Fuel", "Infinite Fuel", if self.veh_inf_fuel { "Periodic fuel refill requested." } else { "Periodic refill stopped; Fuel Burn Rate is unchanged." }, Duration::from_secs(3), false);
             }
             Action::SuperWashVehicle => {
                 self.veh_dirt_level = 0.0;
@@ -7809,13 +7831,14 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::VehicleInstantStop);
             }
             Action::ToggleNoWepDegradation => {
-                self.wep_no_degradation = !self.wep_no_degradation;
-                self.sync_hook_loops();
-                let _ = hook::enqueue(MainThreadCmd::SetWeaponNeverDegrade(self.wep_no_degradation));
-                if self.wep_no_degradation {
-                    let _ = hook::enqueue(MainThreadCmd::CleanActiveWeapon);
+                let next = !self.wep_no_degradation;
+                if !hook::enqueue(MainThreadCmd::SetWeaponNeverDegrade(next)) {
+                    self.push_toast("Armory", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                    return;
                 }
-                self.push_toast("Armory", "No Weapon Wear", if self.wep_no_degradation { "Locked weapon wear OFF + PCF 294 + auto-clean active gun!" } else { "Normal weapon wear restored." }, Duration::from_secs(4), false);
+                self.wep_no_degradation = next;
+                self.sync_hook_loops();
+                self.push_toast("Armory", "No Weapon Wear", if self.wep_no_degradation { "Wear protection requested; see Armory State." } else { "Release requested; original tracked flag bits will be restored." }, Duration::from_secs(4), false);
             }
             Action::CleanActiveWeapon => {
                 if hook::enqueue(MainThreadCmd::CleanActiveWeapon) {
@@ -8217,9 +8240,16 @@ impl MenyooState {
                 let _ = hook::enqueue(MainThreadCmd::SetVehicleLivery(self.veh_livery));
             }
             Action::AdjustVehFuelRate => {
-                self.veh_fuel_rate = ((self.veh_fuel_rate + step_dir as f32 * 0.25) * 4.0).round() / 4.0;
-                self.veh_fuel_rate = self.veh_fuel_rate.clamp(0.0, 5.0);
-                let _ = hook::enqueue(MainThreadCmd::SetVehicleFuelRate(self.veh_fuel_rate));
+                let next = (((self.veh_fuel_rate + step_dir as f32 * 0.25) * 4.0).round() / 4.0).clamp(0.0, 5.0);
+                if next != 1.0 && (self.rvas.fn_get_veh_fuel_comp == 0 || self.rvas.fn_veh_set_fuel_rate == 0 || self.rvas.fn_get_script_handle_for_entity == 0) {
+                    self.push_toast("Fuel Burn Rate", "Unavailable", "Fuel getter, setter and script handle RVAs required.", Duration::from_secs(4), false);
+                    return;
+                }
+                if hook::enqueue(MainThreadCmd::SetVehicleFuelRate(next)) {
+                    self.veh_fuel_rate = next;
+                } else {
+                    self.push_toast("Fuel Burn Rate", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                }
             }
             Action::ToggleAimbot => {
                 self.wep_aimbot = !self.wep_aimbot;
