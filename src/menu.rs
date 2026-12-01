@@ -3398,7 +3398,10 @@ impl MenyooState {
                 let d = hook::live_diag_snapshot();
                 items.push(MenuItem::sep("---Sandbox Engine Cores, Stamina & Special---"));
                 let available = hook::survival_refill_available(&self.rvas);
+                let native_enabled = crate::native_fitness::enabled(&self.rvas);
+                let native_active = native_enabled && hook::is_installed();
                 items.push(MenuItem::submenu("Fitness Stats & Buffs (Experimental)", SubmenuId::FitnessStats, "GTAVI Master-style script dispatch, attribute ranks, armor and resource refills", true));
+                items.push(MenuItem::option("Apply All Buffs", Action::FitnessNative(crate::native_fitness::FitnessAction::AllBuffs { on: true }), "One script request: Health, Stamina and Focus temporary boosts", native_active));
                 items.push(MenuItem::option("Replenish All Cores & Special", Action::ReplenishAllCores, "Request all mapped refill operations; not a fitness rank upgrade.", true));
                 for (flag, name, desc) in [
                     (hook::REFILL_HEALTH, "Refill Health", "Engine ped replenish helper"),
@@ -3409,7 +3412,12 @@ impl MenyooState {
                     (hook::REFILL_SPECIAL_CORES, "Refill Special Cores", "Separate dual special cores helper"),
                     (hook::REFILL_METABOLISM, "Reset Metabolism / Fatigue", "Existing conditional metabolism timer reset"),
                 ] {
-                    items.push(MenuItem::option(name, Action::RefillSurvival(flag), desc, available & flag != 0));
+                    if flag == hook::REFILL_FOCUS && native_enabled {
+                        items.push(MenuItem::option(name, Action::FitnessNative(crate::native_fitness::FitnessAction::RefillFocus), "Native refill of enabled ability slots 0/1 with readback", native_active));
+                        items.push(MenuItem::option("Refill Focus (Legacy RVA)", Action::RefillSurvival(flag), "Old engine helper; meter readback unavailable", available & flag != 0));
+                    } else {
+                        items.push(MenuItem::option(name, Action::RefillSurvival(flag), desc, available & flag != 0));
+                    }
                 }
                 items.push(MenuItem::toggle("Infinite Body Armor", self.player_inf_armor, Action::ToggleInfArmor, "Repeat armor refill without enabling God Mode", available & hook::REFILL_ARMOR != 0));
                 items.push(MenuItem::tag("Last Refill (issued/requested)", format!("0x{:02X} / 0x{:02X}", d.refill_issued, d.refill_request), "Bit mask: health 01, armor 02, stamina 04, cores 08, special cores 10, focus 20, metabolism 40. Issued does not verify meter value.", true));
@@ -3463,8 +3471,10 @@ impl MenyooState {
                 items.push(MenuItem::option("Refill Health (Native)",Action::FitnessNative(F::RefillHealth),"Read current max health, refill and verify",active));
                 items.push(MenuItem::option("Refill Stamina (Native)",Action::FitnessNative(F::RefillStamina),"Set full fraction 1.0, verify current stamina",active));
                 items.push(MenuItem::option("Refill Equipped Armor (6 parts)",Action::FitnessNative(F::SetArmor),"Read per-part capacity; refill and verify equipped armor; does not spawn a vest",active));
-                items.push(MenuItem::option("Refill Focus (Native Meter)",Action::FitnessNative(F::RefillFocus),"Read and set special ability meter slot 0; readback required",active));
+                items.push(MenuItem::option("Refill Focus (Native Meter)",Action::FitnessNative(F::RefillFocus),"Refill enabled ability slots 0/1; verify normalized meter readback",active));
                 items.push(MenuItem::sep("---Temporary Native Buffs---"));
+                items.push(MenuItem::option("Apply All Buffs", Action::FitnessNative(F::AllBuffs { on: true }), "Apply Health, Stamina and Focus buffs in one script request", active));
+                items.push(MenuItem::option("Remove All Buffs", Action::FitnessNative(F::AllBuffs { on: false }), "Remove all three boosts; may remove naturally acquired buffs", active));
                 for (kind,name) in ["Health / Strength","Stamina / Cardio","Focus"].into_iter().enumerate() {
                     items.push(MenuItem::option(&format!("Apply {name} Buff"),Action::FitnessNative(F::Boost {kind:kind as u8,on:true}),"Experimental one-shot boost; verify game buff icon",active));
                     items.push(MenuItem::option(&format!("Remove {name} Buff"),Action::FitnessNative(F::Boost {kind:kind as u8,on:false}),"May remove a naturally acquired buff",active));

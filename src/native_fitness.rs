@@ -22,6 +22,7 @@ pub enum FitnessAction {
     ProbeCharacter(u8),
     Progress { character: u8, mask: u8, max: bool },
     Boost { kind: u8, on: bool },
+    AllBuffs { on: bool },
     RefillFocus,
     RefillStamina,
     RefillHealth,
@@ -43,6 +44,8 @@ const SAVE_STAT_GET: Native = (0x0446_3DE0, 0x37FD_10C1_8980_43D5);
 const SAVE_STAT_SET: Native = (0x0446_40B0, 0x6A19_A111_5B22_0A20);
 const PED_ID: Native = (0x0450_13E0, 0x2DFE_46C8_D8A0_DAA1); // GET_PLAYER_PED(0)
 const EXISTS: Native = (0x03C0_7510, 0xD1F0_E988_2BD4_2914);
+// xboxsx-930: IS_SPECIAL_ABILITY_ENABLED(Ped, int slot), 3 argument cells / 1 return.
+const FOCUS_ENABLED: Native = (0x0450_3960, 0xA062_B76B_2193_7A68);
 const FOCUS_GET: Native = (0x0450_1440, 0xCB46_5154_10D6_6217);
 const FOCUS_SET: Native = (0x0450_8320, 0x74C5_D2DA_F356_C98E);
 const ARMOR_GET: Native = (0x04BC_B960, 0x8A0D_0444_46E8_FB87);
@@ -561,6 +564,81 @@ fn refill_armor(session: &Session, ped: [u64;2]) -> Result<&'static str,&'static
     Ok("Equipped armor parts refilled and verified.")
 }
 
+// Script call sites use ability slots 0 and 1. Do not iterate unknown slots
+// or enable locked abilities just to fill a meter.
+const FOCUS_SLOTS: [u64; 2] = [0, 1];
+
+fn normalized_focus(value: f32) -> bool {
+    (0.0..=1.01).contains(&value)
+}
+
+fn focus_full(value: f32) -> bool {
+    (0.99..=1.01).contains(&value)
+}
+
+fn refill_focus(session: &Session, ped: [u64; 2]) -> Result<&'static str, &'static str> {
+    session.preflight(&[FOCUS_ENABLED, FOCUS_GET, FOCUS_SET])?;
+    let [lo, hi] = ped;
+    let mut before = [None; FOCUS_SLOTS.len()];
+    // Read every supported enabled slot before writing any meter.
+    for (i, slot) in FOCUS_SLOTS.into_iter().enumerate() {
+        let enabled = session.flag(FOCUS_ENABLED, &[lo, hi, slot])?;
+        if enabled {
+            let value = session.float(FOCUS_GET, &[lo, hi, slot])?;
+            tracing::info!(slot, value, "Focus meter before refill");
+            if !normalized_focus(value) {
+                return Err("Focus meter scale not verified; see log.");
+            }
+            before[i] = Some(value);
+        } else {
+            tracing::info!(slot, "Focus ability slot disabled; skipped");
+        }
+    }
+    if before.iter().all(Option::is_none) {
+        return Err("No enabled Focus ability in slot 0 or 1. Check gameplay state.");
+    }
+
+    let mut changed = false;
+    let mut verified = true;
+    for (slot, value) in FOCUS_SLOTS.into_iter().zip(before) {
+        let Some(value) = value else { continue; };
+        if !focus_full(value) {
+            session.call(FOCUS_SET, &[lo, hi, slot, 1.0f32.to_bits() as u64], 0)?;
+            changed = true;
+        }
+        let actual = session.float(FOCUS_GET, &[lo, hi, slot])?;
+        tracing::info!(slot, before = value, after = actual, "Focus meter refill readback");
+        verified &= focus_full(actual);
+    }
+    if !verified {
+        return Err("Focus readback mismatch; see slot values in log. Other slots may be full.");
+    }
+    Ok(if changed {
+        "Enabled Focus meter(s) verified full."
+    } else {
+        "Enabled Focus meter(s) already full; check ability HUD."
+    })
+}
+
+fn set_buffs(session: &Session, ped: [u64; 2], natives: &[Native], on: bool)
+    -> Result<(), &'static str>
+{
+    // One dispatcher job; preflight every requested handler before the first
+    // write. Never enqueue three jobs into the one-request script mailbox.
+    session.preflight(natives)?;
+    let [lo, hi] = ped;
+    for (index, &native) in natives.iter().enumerate() {
+        if let Err(reason) = session.call(native, &[lo, hi, u64::from(on), 1], 0) {
+            tracing::warn!(index, on, reason, "Buff dispatch failed");
+            return Err(if index == 0 { reason } else {
+                "Partial buff dispatch; earlier native calls may have applied."
+            });
+        }
+        tracing::info!(rva = native.0, on, "Buff native call issued");
+    }
+    Ok(())
+}
+
 fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&'static str> {
     // All operations require a live current local Story Mode ped. Explicit
     // attributes may target either protagonist, but never a non-story key.
@@ -576,17 +654,18 @@ fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&
         FitnessAction::Progress {character,mask,max} => apply_attributes(session,character,mask,max),
         FitnessAction::Boost {kind,on} => {
             let native = *BOOSTS.get(kind as usize).ok_or("Invalid buff type.")?;
-            session.call(native,&[lo,hi,u64::from(on),1],0)?;
-            Ok(if on {"Buff native enabled; check in-game icon."} else {"Buff native disabled; check in-game icon."})
+            set_buffs(session, ped, &[native], on)?;
+            Ok(if on {"Buff native issued; check in-game icon."} else {"Buff removal issued; check in-game icon."})
         }
-        FitnessAction::RefillFocus => {
-            session.preflight(&[FOCUS_GET,FOCUS_SET])?;
-            let old = session.float(FOCUS_GET,&[lo,hi,0])?;
-            if !(0.0..=1.01).contains(&old) { return Err("Focus meter scale not verified."); }
-            session.call(FOCUS_SET,&[lo,hi,0,1.0f32.to_bits() as u64],0)?;
-            if !(0.99..=1.01).contains(&session.float(FOCUS_GET,&[lo,hi,0])?) { return Err("Focus meter readback mismatch."); }
-            Ok("Focus meter verified full.")
+        FitnessAction::AllBuffs {on} => {
+            set_buffs(session, ped, &BOOSTS, on)?;
+            Ok(if on {
+                "Health, Stamina and Focus buff calls issued; verify HUD icons."
+            } else {
+                "All three buff removal calls issued; verify HUD icons."
+            })
         }
+        FitnessAction::RefillFocus => refill_focus(session, ped),
         FitnessAction::RefillStamina => {
             session.preflight(&[STAMINA_GET,STAMINA_MAX,STAMINA_SET])?;
             let max = session.float(STAMINA_MAX,&ped)?;
@@ -785,6 +864,25 @@ mod tests {
         assert_eq!(cash_batch(CASH_MAX-1,2),None);
         assert_eq!(cash_batch(0,0),None);
     }
+    #[test]
+    fn focus_scale_and_full_readback_are_bounded() {
+        assert_eq!(FOCUS_SLOTS, [0, 1]);
+        assert!(normalized_focus(0.0));
+        assert!(normalized_focus(0.5));
+        assert!(focus_full(1.0));
+        assert!(!focus_full(0.5));
+        assert!(!normalized_focus(-0.1));
+        assert!(!normalized_focus(100.0));
+        assert!(!normalized_focus(f32::NAN));
+        assert!(!focus_full(f32::INFINITY));
+    }
+
+    #[test]
+    fn all_buffs_contains_three_distinct_handlers() {
+        assert_eq!(BOOSTS.len(), 3);
+        assert!(BOOSTS.iter().enumerate().all(|(i, n)| !BOOSTS[..i].contains(n)));
+    }
+
     #[test]
     fn protagonist_keys_match_upstream() {
         assert_eq!(character_name(CHARACTERS[0]),"Lucia");
