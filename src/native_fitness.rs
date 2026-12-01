@@ -120,6 +120,12 @@ fn discover_tls_probe(base: u64, text: CodeRange) -> Option<u64> {
     let mut page = text.start;
     while page.checked_add(29).is_some_and(|v| v <= text.end) {
         // Read a page with overlap so a pattern crossing a boundary is not missed.
+        // A completely unreadable page cannot contain a readable candidate.
+        // Skip it rather than spending thousands of VirtualQuery calls on it.
+        if text.contains(page, 4096) && safe_read::<[u8; 4096]>((base + page) as usize).is_none() {
+            page += 4096;
+            continue;
+        }
         // On the last/partially readable page, scan individual candidate addresses.
         if text.contains(page, 4124) {
             if let Some(bytes) = safe_read::<[u8; 4124]>((base + page) as usize) {
@@ -228,6 +234,10 @@ impl Session {
         if !enabled(r) { return Err("Experimental fitness natives disabled in rvas.json."); }
         if !trainer::known_waypoint_build(base) { return Err("Experimental native backend: unsupported executable build."); }
         let text = text_range(base).ok_or("Title executable section unavailable.")?;
+        // Reject an incompatible handler table before scanning the entire executable.
+        if stub_hash(base, text, CURRENT_CHAR.0) != Some(CURRENT_CHAR.1) {
+            return Err("Current-character native hash mismatch; this handler table is not compatible.");
+        }
         let tls = tls_offset(base, text, r).ok_or("Unique script TLS signature not found; configure native_tls_probe_rva.")?;
         if !active_script_thread(tls) { return Err("No active scrThread in this hook; no native called."); }
         Ok(Self { base, text, tls })
@@ -324,6 +334,8 @@ pub fn run(base: u64, r: &RvaTable, action: FitnessAction) -> Result<&'static st
                 }
             }
             let s = session.probe()?;
+            // Do not display stale pre-write values if a multi-stat operation fails halfway.
+            *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
             for i in selected {
                 let slot = RAW_SLOTS[i];
                 let target = progress_target(s.current[i], s.maximum[i], max)
@@ -331,8 +343,10 @@ pub fn run(base: u64, r: &RvaTable, action: FitnessAction) -> Result<&'static st
                 if session.character()? != s.character {
                     return Err("Character changed; earlier stat writes may have applied.");
                 }
-                if session.get_stat(s.character, slot)? != s.current[i] {
-                    return Err("Fitness value changed; refresh probe before retrying.");
+                if session.get_stat(s.character, slot)? != s.current[i]
+                    || session.get_stat(s.character, slot + 30)? != s.maximum[i]
+                {
+                    return Err("Fitness value or maximum changed; refresh probe before retrying.");
                 }
                 if target != s.current[i] {
                     session.call(STAT_SET, &[u64::from(s.character), u64::from(slot), target as u64])?;

@@ -94,9 +94,10 @@ struct Callback {
 
 extern "system" fn collect(payload: usize, element: u64, variant: u32) -> u32 {
     let Some(scan_addr) = safe_read::<usize>(payload) else { return 0; };
-    if scan_addr < 0x10000 || element < 0x10000 { return 0; }
+    if scan_addr < 0x10000 { return 0; }
     // The title invokes the callback synchronously with our stack-owned Scan payload.
     let scan = unsafe { &mut *(scan_addr as *mut Scan) };
+    if element < 0x10000 { scan.invalid = true; return 0; }
     let (Some(list), Some(count)) = (
         safe_read::<u64>((element + 8) as usize),
         safe_read::<u16>((element + 0x10) as usize),

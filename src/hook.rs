@@ -9465,6 +9465,15 @@ fn component_for(base: u64, ent_id: u32, rva: u64) -> Option<u64> {
 
 fn apply_survival_refill(base: u64, rvas: &RvaTable, requested: u8) -> u8 {
     let mask = requested & survival_refill_available(rvas);
+    // Clear component diagnostics even if the player or entity-ID lookup fails.
+    for (flag, diag) in [
+        (REFILL_STAMINA, &DIAG_PED_STAMINA_COMP),
+        (REFILL_CORES, &DIAG_PED_CORES_COMP),
+        (REFILL_FOCUS, &DIAG_PED_SPECIAL_COMP),
+        (REFILL_METABOLISM, &DIAG_PED_METAB_COMP),
+    ] {
+        if requested & flag != 0 { diag.store(0, Ordering::Relaxed); }
+    }
     let Some(ped) = read_local_ped(base, rvas) else { return 0; };
     let mut issued = 0;
     // Ped-based helpers do not need an entity-ID/component lookup.
@@ -9482,7 +9491,6 @@ fn apply_survival_refill(base: u64, rvas: &RvaTable, requested: u8) -> u8 {
     if rvas.ped_entity_id == 0 { return issued; }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else { return issued; };
     if requested & REFILL_STAMINA != 0 {
-        DIAG_PED_STAMINA_COMP.store(0, Ordering::Relaxed);
         if mask & REFILL_STAMINA != 0
             && let Some(comp) = component_for(base, ent_id, rvas.fn_get_ped_stamina_comp)
         {
@@ -9493,7 +9501,6 @@ fn apply_survival_refill(base: u64, rvas: &RvaTable, requested: u8) -> u8 {
         }
     }
     if requested & REFILL_CORES != 0 {
-        DIAG_PED_CORES_COMP.store(0, Ordering::Relaxed);
         if mask & REFILL_CORES != 0
             && let Some(comp) = component_for(base, ent_id, rvas.fn_get_ped_cores_comp)
             && trainer::safe_read::<u64>((comp + 0x10D30) as usize).is_some()
@@ -9505,7 +9512,6 @@ fn apply_survival_refill(base: u64, rvas: &RvaTable, requested: u8) -> u8 {
         }
     }
     if requested & REFILL_FOCUS != 0 {
-        DIAG_PED_SPECIAL_COMP.store(0, Ordering::Relaxed);
         if mask & REFILL_FOCUS != 0
             && let Some(comp) = component_for(base, ent_id, rvas.fn_get_ped_special_comp)
             && let Some(slot) = trainer::safe_read::<u8>((comp + 0x10) as usize)
@@ -9518,7 +9524,6 @@ fn apply_survival_refill(base: u64, rvas: &RvaTable, requested: u8) -> u8 {
         }
     }
     if requested & REFILL_METABOLISM != 0 {
-        DIAG_PED_METAB_COMP.store(0, Ordering::Relaxed);
         if mask & REFILL_METABOLISM != 0
             && let Some(comp) = component_for(base, ent_id, rvas.fn_get_ped_metabolism_comp)
         {
