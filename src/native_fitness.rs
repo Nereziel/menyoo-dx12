@@ -268,6 +268,7 @@ struct LocalInstance {
     instance: u64,
     thread: u64,
     id: u32,
+    state: u8,
 }
 
 fn local_instance(base: u64, tls: u64, slot: usize) -> Option<LocalInstance> {
@@ -279,12 +280,13 @@ fn local_instance(base: u64, tls: u64, slot: usize) -> Option<LocalInstance> {
     { return None; }
     let program = safe_read::<u64>((instance + INSTANCE_PROGRAM) as usize).filter(|&p| p > 0x10000)?;
     let thread = safe_read::<u64>((instance + INSTANCE_OWNER_THREAD) as usize).filter(|&p| p > 0x10000)?;
+    let state = safe_read::<u8>((thread + 0x10) as usize)?;
     if safe_read::<u64>(thread as usize) != Some(base + STORY_THREAD_VTABLE_RVA)
         || safe_read::<u64>((thread + 8) as usize) != Some(instance)
         || safe_read::<u64>((thread + 0x20) as usize) != Some(program)
-        || !matches!(safe_read::<u8>((thread + 0x10) as usize), Some(1 | 2))
+        || !matches!(state, 1 | 2)
     { return None; }
-    Some(LocalInstance { slot, instance, thread, id: safe_read::<u32>((instance + 0x348) as usize)? })
+    Some(LocalInstance { slot, instance, thread, id: safe_read::<u32>((instance + 0x348) as usize)?, state })
 }
 
 #[repr(C, align(16))]
@@ -347,10 +349,10 @@ impl ScriptContext {
 
         // Only use a script instance that belongs to the calling thread. Never
         // scan global script threads or write the TLS slot manually.
-        let Some(selected) = local.first().copied() else {
+        let Some(selected) = local.iter().find(|i| i.state == 2).copied() else {
             CONTEXT_STATUS.store(3, Ordering::Release);
-            tracing::warn!(?access, "No valid local story script instance; a script tick integration is required");
-            return Err("No local story script instance on main hook; script tick hook needed.");
+            tracing::warn!(?access, valid_local = local.len(), "No idle local story instance; a script tick integration is required");
+            return Err("No idle local story instance on main hook; script tick hook needed.");
         };
         let enter: extern "system" fn(u64, u64, *mut ScopeBuffer, bool, u32) =
             unsafe { std::mem::transmute((base + SCOPE_ENTER_RVA) as usize) };
@@ -425,8 +427,14 @@ struct Session { base: u64, text: CodeRange, script: ScriptContext }
 impl Session {
     fn open(base: u64, r: &RvaTable) -> Result<Self, &'static str> {
         if !enabled(r) { return Err("Experimental fitness natives disabled in rvas.json."); }
-        if !trainer::known_waypoint_build(base) { return Err("Experimental native backend: unsupported executable build."); }
-        let text = text_range(base).ok_or("Title executable section unavailable.")?;
+        if !trainer::known_waypoint_build(base) {
+            CONTEXT_STATUS.store(6, Ordering::Release);
+            return Err("Experimental native backend: unsupported executable build.");
+        }
+        let text = text_range(base).ok_or_else(|| {
+            CONTEXT_STATUS.store(6, Ordering::Release);
+            "Title executable section unavailable."
+        })?;
         // Reject an incompatible handler table before scanning the entire executable.
         if stub_hash(base, text, CURRENT_CHAR.0) != Some(CURRENT_CHAR.1) {
             CONTEXT_STATUS.store(8, Ordering::Release);
@@ -512,6 +520,17 @@ pub fn run(base: u64, r: &RvaTable, action: FitnessAction) -> Result<&'static st
         *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     let session = Session::open(base, r)?;
+    let result = run_action(&session, r, action);
+    // Ensure an owned engine scope has been restored BEFORE reporting success.
+    drop(session);
+    if CONTEXT_BROKEN.load(Ordering::Acquire) {
+        *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return Err("Engine script scope restoration failed; restart game.");
+    }
+    result
+}
+
+fn run_action(session: &Session, r: &RvaTable, action: FitnessAction) -> Result<&'static str, &'static str> {
     match action {
         FitnessAction::Probe => {
             session.probe()?;
