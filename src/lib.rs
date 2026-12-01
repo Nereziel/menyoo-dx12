@@ -28,6 +28,7 @@ pub mod previews;
 pub mod render;
 pub mod sound;
 pub mod trainer;
+mod wallet;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};

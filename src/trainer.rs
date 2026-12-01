@@ -551,6 +551,8 @@ pub struct RvaTable {
     pub weapon_category_hash: u32,
     pub weapon_category_hash2: u32,
     pub currency_cash_hash: u32,
+    /// Inventory item definition hash; not necessarily the currency definition hash.
+    pub cash_item_type_hash: u32,
     pub cash_wallet_slot: u32,
     pub cash_bank_slot: u32,
     pub cash_pocket_slot: u32,
@@ -921,6 +923,7 @@ impl RvaTable {
         t.weapon_category_hash = parse_json_hex(&text, "weapon_category_hash").unwrap_or(0) as u32;
         t.weapon_category_hash2 = parse_json_hex(&text, "weapon_category_hash2").unwrap_or(0) as u32;
         t.currency_cash_hash = parse_json_hex(&text, "currency_cash_hash").unwrap_or(0) as u32;
+        t.cash_item_type_hash = parse_json_hex(&text, "cash_item_type_hash").unwrap_or(0) as u32;
         t.cash_wallet_slot = parse_json_hex(&text, "cash_wallet_slot").unwrap_or(0) as u32;
         t.cash_bank_slot = parse_json_hex(&text, "cash_bank_slot").unwrap_or(0) as u32;
         t.cash_pocket_slot = parse_json_hex(&text, "cash_pocket_slot").unwrap_or(0) as u32;
@@ -2679,7 +2682,7 @@ pub fn scan_live_vehicle_catalog(base: u64, rvas: &RvaTable) -> Vec<CheatVehicle
 // https://github.com/KillianG/gta6-mod-sdk/blob/main/docs/build-6AF783D4.md#position-and-teleport
 const KNOWN_WAYPOINT_GROUND_RVA: u64 = 0x076C_FCE0;
 
-fn known_waypoint_build(base: u64) -> bool {
+pub(crate) fn known_waypoint_build(base: u64) -> bool {
     if base < 0x10000 || safe_read::<u16>(base as usize) != Some(0x5A4D) {
         return false;
     }

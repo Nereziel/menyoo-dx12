@@ -559,6 +559,8 @@ pub enum Action {
     ToggleMeteorShower,
     // Schema v8.0 Survival & Cores, Vehicle Fuel/Lights/Mods & Weapon Maintenance
     ReplenishAllCores,
+    RefillSurvival(u8),
+    ToggleInfArmor,
     CleanPedDamage,
     ClearBountyAndHeat,
     ToggleInfCoresSpecial,
@@ -1227,6 +1229,7 @@ pub struct MenyooState {
     pub player_auto_clean: bool,
     pub player_ignored: bool,
     pub player_inf_stamina: bool,
+    pub player_inf_armor: bool,
     pub player_inf_cores_special: bool,
     pub player_no_witnesses: bool,
     pub player_one_shot_npcs: bool,
@@ -1522,6 +1525,7 @@ impl MenyooState {
             player_auto_clean: false,
             player_ignored: false,
             player_inf_stamina: false,
+            player_inf_armor: false,
             player_inf_cores_special: false,
             player_no_witnesses: false,
             player_one_shot_npcs: false,
@@ -1968,6 +1972,7 @@ impl MenyooState {
         if self.player_parachute_glide { mask_ex |= hook::LOOP_EX_PARACHUTE_GLIDE; }
         if self.player_scuba_dive { mask_ex |= hook::LOOP_EX_SCUBA_DIVE; }
         if self.player_eagle_eye { mask_ex |= hook::LOOP_EX_EAGLE_EYE; }
+        if self.player_inf_armor { mask_ex |= hook::LOOP_EX_INF_ARMOR; }
         if self.veh_slam_z.abs() > 0.01 { mask_ex |= hook::LOOP_EX_VEH_SLAM_STANCE; }
         if self.wep_triggerbot { mask_ex |= hook::LOOP_EX_TRIGGERBOT; }
         if self.wep_tranq_rounds { mask_ex |= hook::LOOP_EX_TRANQ_ROUNDS; }
@@ -3339,9 +3344,9 @@ impl MenyooState {
                 items.push(MenuItem::submenu("Peds, Pets & Bodyguards", SubmenuId::PedSpawner, "Armed Defenders/Attackers, Pet Companion, Animal Riding & Train Warp!", true));
                 items.push(MenuItem::sep("---Main-Thread Cheats---"));
                 items.push(MenuItem::option("Replenish Player", Action::ReplenishPlayer, "Calls built-in Cheat #2 (Health + Armor + Stamina + Vehicle Repair)", true));
-                items.push(MenuItem::option("Max All Player Stats", Action::MaxAllPlayerStats, "Maxes Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags!", true));
+                items.push(MenuItem::option("Refill All Survival Bars", Action::MaxAllPlayerStats, "Refills available resources; does not increase permanent fitness stats.", true));
                 items.push(MenuItem::toggle("Invincibility (God Mode)", self.player_invincible, Action::TogglePlayerInvincible, "True native DPF_NotDamagedByAnything + health & armor replenish", true));
-                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes player stamina & health silently", true));
+                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenishes stamina only, without invoking the health replenish helper", true));
                 items.push(MenuItem::toggle("Never Wanted", self.player_never_wanted, Action::ToggleNeverWanted, "Clears & locks Metro PD wanted level at 0 stars", true));
                 items.push(MenuItem::slider("Wanted Level (6-Star Scale)", format!("{} / 6", self.player_wanted_level), Action::AdjustWantedLevel, "True 6-Star Metro Wanted Scale (0 - 6, uncapped max_wanted_level)!", true));
                 items.push(MenuItem::option("Wipe All Crime Heat & ID", Action::WipeAllCrimeHeat, "Clears wanted stars, vehicle plate heat, hot-area timer & bounty!", true));
@@ -3388,12 +3393,26 @@ impl MenyooState {
             SubmenuId::SurvivalCores => {
                 let d = hook::live_diag_snapshot();
                 items.push(MenuItem::sep("---Sandbox Engine Cores, Stamina & Special---"));
-                items.push(MenuItem::option("Replenish All Cores & Special", Action::ReplenishAllCores, "Refills Health, Armor, Hunger/Survival Cores, Metabolism, Stamina & Special Ability Bar!", true));
-                items.push(MenuItem::toggle("Infinite Cores & Special Loop", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Continuously locks Sandbox Engine survival cores, metabolism, stamina & special bar at 100%!", true));
+                let available = hook::survival_refill_available(&self.rvas);
+                items.push(MenuItem::option("Replenish All Cores & Special", Action::ReplenishAllCores, "Request all mapped refill operations; not a fitness rank upgrade.", true));
+                for (flag, name, desc) in [
+                    (hook::REFILL_HEALTH, "Refill Health", "Engine ped replenish helper"),
+                    (hook::REFILL_ARMOR, "Refill Body Armor / Vest", "Restore available armor via ped_replenish_armor"),
+                    (hook::REFILL_STAMINA, "Refill Stamina (Cardio bar)", "Stamina component only"),
+                    (hook::REFILL_FOCUS, "Refill Focus", "Special ability bar only"),
+                    (hook::REFILL_CORES, "Refill Survival Cores", "Survival core component"),
+                    (hook::REFILL_SPECIAL_CORES, "Refill Special Cores", "Separate dual special cores helper"),
+                    (hook::REFILL_METABOLISM, "Reset Metabolism / Fatigue", "Existing conditional metabolism timer reset"),
+                ] {
+                    items.push(MenuItem::option(name, Action::RefillSurvival(flag), desc, available & flag != 0));
+                }
+                items.push(MenuItem::toggle("Infinite Body Armor", self.player_inf_armor, Action::ToggleInfArmor, "Repeat armor refill without enabling God Mode", available & hook::REFILL_ARMOR != 0));
+                items.push(MenuItem::tag("Last Refill (issued/requested)", format!("0x{:02X} / 0x{:02X}", d.refill_issued, d.refill_request), "Bit mask: health 01, armor 02, stamina 04, cores 08, special cores 10, focus 20, metabolism 40. Issued does not verify meter value.", true));
+                items.push(MenuItem::toggle("Infinite Cores & Special Loop", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Periodically requests all configured survival refills; missing components are skipped", true));
                 items.push(MenuItem::option("Clean Ped Blood & Dirt", Action::CleanPedDamage, "Clears blood splatters, mud & wound decals via native ped_clean_damage!", true));
                 items.push(MenuItem::option("Clear Bounty & Regional Heat", Action::ClearBountyAndHeat, "Clears global bounty state, PCF_HasBounty flag & active wanted stars!", true));
                 items.push(MenuItem::option("Wipe All Crime-ID & Vehicle Heat", Action::WipeAllCrimeHeat, "Full Metro crime wiper: clears stars, vehicle plate heat & hot-zone timers!", true));
-                items.push(MenuItem::toggle("Infinite Eagle Eye / Focus", self.player_eagle_eye, Action::ToggleEagleEye, "Locks Sandbox Engine Special Ability / Eagle Eye focus bar & cores at 100%!", true));
+                items.push(MenuItem::toggle("Infinite Eagle Eye / Focus", self.player_eagle_eye, Action::ToggleEagleEye, "Repeatedly refills the Focus meter only; does not restore health or armor", true));
                 items.push(MenuItem::toggle("CCTV / Surveillance Shield", self.player_cctv_shield, Action::ToggleCctvStealthShield, "Shields player from security cameras, witnesses & crime recognition!", true));
                 items.push(MenuItem::toggle("No Open-Carry Civilian Panic", self.player_no_open_carry_panic, Action::ToggleNoOpenCarryPanic, "Clears HasBrandishedWeapon so holding firearms never panics NPCs!", true));
                 items.push(MenuItem::sep("---Regional Heat & Combat Flags---"));
@@ -3429,13 +3448,15 @@ impl MenyooState {
                     format!("{sign}${formatted}")
                 };
                 items.push(MenuItem::sep("---Live Story Mode Balances---"));
-                items.push(MenuItem::tag("Pocket Cash", fmt_dollars(d.cash_pocket), "Live Story Mode pocket CURRENCY_CASH balance (matches top-right HUD)", true));
-                items.push(MenuItem::tag("Wallet Cash", fmt_dollars(d.cash_wallet), "Live Story Mode wallet + holding CURRENCY_CASH balance", true));
-                items.push(MenuItem::tag("Bank Account", fmt_dollars(d.cash_bank), "Live Story Mode bank + safe CURRENCY_CASH balance", true));
+                let mask = if hook::is_installed() { d.cash_valid } else { 0 };
+                let show = |bit, value| if mask & bit != 0 { fmt_dollars(value) } else { "Unavailable".into() };
+                items.push(MenuItem::tag("Pocket Cash", show(1, d.cash_pocket), "Last validated balance query; not an assumed zero", true));
+                items.push(MenuItem::tag(if mask & 16 != 0 { "Other Accounts" } else { "Wallet Slot" }, show(2, d.cash_wallet), "Distinct account balances, not duplicated aliases", true));
+                items.push(MenuItem::tag("Bank / Stash", show(4, d.cash_bank), "Title stash balance or configured bank slot", true));
                 items.push(MenuItem::tag(
-                    "Total Net Cash",
-                    fmt_dollars(d.cash_wallet.saturating_add(d.cash_bank).saturating_add(d.cash_pocket)),
-                    "Combined Pocket + Wallet + Bank currency balance",
+                    if mask & 16 != 0 { "Title Total" } else { "Configured Slot Total" },
+                    show(8, d.cash_total),
+                    "Exact title total on supported build; otherwise sum of three distinct configured slots",
                     true,
                 ));
                 items.push(MenuItem::option("Refresh Live Balances", Action::RefreshCashBalances, "Queries CInventory::GetCurrencyBalance on main simulation thread", true));
@@ -5058,7 +5079,7 @@ impl MenyooState {
             // --- Player & LIVE Controls ---
             Action::ReplenishPlayer => {
                 if hook::enqueue(MainThreadCmd::ReplenishAndRepair) {
-                    self.push_toast("", "", "Chugged a Sprunk & topped off your gear. Health & car restored!", Duration::from_secs(4), true);
+                    self.push_toast("Player Replenish", "Pending", "Replenish request queued.", Duration::from_secs(3), false);
                 } else {
                     self.push_toast("Menyoo", "Hook Off", "Enable Main-Thread Cheat Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
@@ -5231,6 +5252,10 @@ impl MenyooState {
                 );
             }
             Action::ToggleInfStamina => {
+                if !self.player_inf_stamina && (!hook::is_installed() || hook::survival_refill_available(&self.rvas) & hook::REFILL_STAMINA == 0) {
+                    self.push_toast("Player Options", "Unavailable", "Stamina getter/refill RVAs and game hook required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.player_inf_stamina = !self.player_inf_stamina;
                 self.sync_hook_loops();
                 self.push_toast(
@@ -5265,8 +5290,11 @@ impl MenyooState {
                 }
             }
             Action::RefreshCashBalances => {
-                let _ = hook::enqueue(MainThreadCmd::RefreshCashBalances);
-                self.push_toast("Cash & Bank", "Refreshed", "Queried live Story Mode Wallet & Bank balances.", Duration::from_secs(2), false);
+                if hook::enqueue(MainThreadCmd::RefreshCashBalances) {
+                    self.push_toast("Cash & Bank", "Pending", "Balance query queued.", Duration::from_secs(2), false);
+                } else {
+                    self.push_toast("Cash & Bank", "Unavailable", "Hook unavailable or command queue full.", Duration::from_secs(3), false);
+                }
             }
             Action::AdjustWardrobeSeed => {
                 self.wardrobe_seed = ((self.wardrobe_seed as i32 + step_dir).rem_euclid(256)) as u32;
@@ -7011,10 +7039,28 @@ impl MenyooState {
             // --- Schema v8.0 Survival & Cores, Vehicle Fuel/Lights/Mods & Weapon Maintenance ---
             Action::ReplenishAllCores => {
                 if hook::enqueue(MainThreadCmd::ReplenishAllCores) {
-                    self.push_toast("Survival & Cores", "Cores & Special", "Replenished Health, Armor, Cores, Metabolism, Stamina & Special Ability!", Duration::from_secs(4), true);
+                    self.push_toast("Survival & Cores", "Pending", "Refill request queued; see runtime result.", Duration::from_secs(3), false);
                 } else {
                     self.push_toast("Survival & Cores", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
+            }
+            Action::RefillSurvival(mask) => {
+                if hook::survival_refill_available(&self.rvas) & mask == 0 {
+                    self.push_toast("Survival & Cores", "Unavailable", "Required refill RVA missing.", Duration::from_secs(4), false);
+                } else if hook::enqueue(MainThreadCmd::RefillSurvival(mask)) {
+                    self.push_toast("Survival & Cores", "Pending", "Refill request queued.", Duration::from_secs(3), false);
+                } else {
+                    self.push_toast("Survival & Cores", "Unavailable", "Hook unavailable or command queue full.", Duration::from_secs(4), false);
+                }
+            }
+            Action::ToggleInfArmor => {
+                if !self.player_inf_armor && (!hook::is_installed() || hook::survival_refill_available(&self.rvas) & hook::REFILL_ARMOR == 0) {
+                    self.push_toast("Body Armor", "Unavailable", "Armor refill RVA and game hook required.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.player_inf_armor = !self.player_inf_armor;
+                self.sync_hook_loops();
+                self.push_toast("Body Armor", "Auto Refill", if self.player_inf_armor { "Armor refill loop enabled." } else { "Armor refill loop stopped." }, Duration::from_secs(3), false);
             }
             Action::CleanPedDamage => {
                 if hook::enqueue(MainThreadCmd::CleanPedDamage) {
@@ -7028,12 +7074,16 @@ impl MenyooState {
                 }
             }
             Action::ToggleInfCoresSpecial => {
+                if !self.player_inf_cores_special && (!hook::is_installed() || hook::survival_refill_available(&self.rvas) == 0) {
+                    self.push_toast("Survival & Cores", "Unavailable", "No refill RVAs or main-thread hook.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.player_inf_cores_special = !self.player_inf_cores_special;
                 self.sync_hook_loops();
                 if self.player_inf_cores_special {
                     let _ = hook::enqueue(MainThreadCmd::ReplenishAllCores);
                 }
-                self.push_toast("Survival & Cores", "Infinite Cores & Special", if self.player_inf_cores_special { "Survival cores, stamina & special bar locked at 100%!" } else { "Infinite cores loop OFF." }, Duration::from_secs(3), false);
+                self.push_toast("Survival & Cores", "Infinite Cores & Special", if self.player_inf_cores_special { "Periodic refill of available survival components requested." } else { "Infinite cores loop OFF." }, Duration::from_secs(3), false);
             }
             Action::ToggleNoWitnesses => {
                 self.player_no_witnesses = !self.player_no_witnesses;
@@ -7654,9 +7704,13 @@ impl MenyooState {
                 self.push_toast("Underwater", if self.player_scuba_dive { "Scuba Deep Dive ON" } else { "Scuba Mode OFF" }, if self.player_scuba_dive { "Infinite oxygen + hold W underwater for jet dive propulsion!" } else { "Normal diving restored." }, Duration::from_secs(3), false);
             }
             Action::ToggleEagleEye => {
+                if !self.player_eagle_eye && (!hook::is_installed() || hook::survival_refill_available(&self.rvas) & hook::REFILL_FOCUS == 0) {
+                    self.push_toast("Focus", "Unavailable", "Special component getter/refill RVA and hook required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.player_eagle_eye = !self.player_eagle_eye;
                 self.sync_hook_loops();
-                self.push_toast("Survival & Cores", if self.player_eagle_eye { "Infinite Eagle Eye ON" } else { "Eagle Eye Loop OFF" }, if self.player_eagle_eye { "Special Ability / Focus bar locked at 100%!" } else { "Normal special drain restored." }, Duration::from_secs(3), false);
+                self.push_toast("Survival & Cores", if self.player_eagle_eye { "Infinite Eagle Eye ON" } else { "Eagle Eye Loop OFF" }, if self.player_eagle_eye { "Focus-only refill loop enabled." } else { "Normal special drain restored." }, Duration::from_secs(3), false);
             }
             Action::ToggleHandFlamePtfx => {
                 self.player_hand_flame_ptfx = !self.player_hand_flame_ptfx;
@@ -7665,7 +7719,9 @@ impl MenyooState {
             }
             Action::MaxAllPlayerStats => {
                 if hook::enqueue(MainThreadCmd::MaxAllPlayerStats) {
-                    self.push_toast("Player Options", "MAX STATS", "Maxed Health, Armor, Survival Cores, Stamina, Special Bar & Combat Flags!", Duration::from_secs(4), true);
+                    self.push_toast("Player Options", "Pending", "Survival refill queued; permanent fitness ranks unchanged.", Duration::from_secs(3), false);
+                } else {
+                    self.push_toast("Player Options", "Unavailable", "Hook unavailable or command queue full.", Duration::from_secs(4), false);
                 }
             }
             Action::AdjustWardrobeSlot(slot) => {

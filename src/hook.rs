@@ -115,6 +115,17 @@ pub const LOOP_EX_MAYHEM_TRAFFIC: u64 = 1 << 24;
 pub const LOOP_EX_HULK_SLAM: u64 = 1 << 25;
 pub const LOOP_EX_GRAPPLE_PULL: u64 = 1 << 26;
 pub const LOOP_EX_FREEZE_WORLD: u64 = 1 << 27;
+pub const LOOP_EX_INF_ARMOR: u64 = 1 << 28;
+
+pub const REFILL_HEALTH: u8 = 1 << 0;
+pub const REFILL_ARMOR: u8 = 1 << 1;
+pub const REFILL_STAMINA: u8 = 1 << 2;
+pub const REFILL_CORES: u8 = 1 << 3;
+pub const REFILL_SPECIAL_CORES: u8 = 1 << 4;
+pub const REFILL_FOCUS: u8 = 1 << 5;
+pub const REFILL_METABOLISM: u8 = 1 << 6;
+pub const REFILL_ALL: u8 = REFILL_HEALTH | REFILL_ARMOR | REFILL_STAMINA | REFILL_CORES
+    | REFILL_SPECIAL_CORES | REFILL_FOCUS | REFILL_METABOLISM;
 
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
@@ -211,6 +222,7 @@ pub enum MainThreadCmd {
     SpoonerGrabAimed,
     // Schema v8.0 GTA Survival, Vehicle Fuel/Lights/Mods & Weapon Maintenance
     ReplenishAllCores,
+    RefillSurvival(u8),
     CleanPedDamage,
     ClearBountyAndHeat,
     SetPedConfigFlag { flag: u32, enable: bool },
@@ -848,6 +860,9 @@ static DIAG_LAST_REMOVE_TX: AtomicU32 = AtomicU32::new(0);
 static DIAG_CASH_WALLET: AtomicI64 = AtomicI64::new(0);
 static DIAG_CASH_BANK: AtomicI64 = AtomicI64::new(0);
 static DIAG_CASH_POCKET: AtomicI64 = AtomicI64::new(0);
+static DIAG_CASH_TOTAL: AtomicI64 = AtomicI64::new(0);
+// bit 0 pocket, 1 other/wallet, 2 bank/stash, 3 total; bit 4 title getters.
+static DIAG_CASH_VALID: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_CASH_TX: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_NEON_APPLIED: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_WARDROBE_SEED: AtomicU32 = AtomicU32::new(0);
@@ -862,6 +877,8 @@ static DIAG_PED_CORES_COMP: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_STAMINA_COMP: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_SPECIAL_COMP: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_METAB_COMP: AtomicU64 = AtomicU64::new(0);
+static DIAG_REFILL_REQUEST: AtomicU32 = AtomicU32::new(0);
+static DIAG_REFILL_ISSUED: AtomicU32 = AtomicU32::new(0);
 static DIAG_REFILL_CLIPS_FILLED: AtomicU32 = AtomicU32::new(0);
 static DIAG_REMOVED_WEP_ITEMS: AtomicU32 = AtomicU32::new(0);
 static DIAG_PED_TASK_COMP: AtomicU64 = AtomicU64::new(0);
@@ -972,6 +989,8 @@ pub struct LiveDiagSnapshot {
     pub cash_wallet: i64,
     pub cash_bank: i64,
     pub cash_pocket: i64,
+    pub cash_total: i64,
+    pub cash_valid: u32,
     pub last_cash_tx: u32,
     pub last_neon_applied: u32,
     pub last_wardrobe_seed: u32,
@@ -986,6 +1005,8 @@ pub struct LiveDiagSnapshot {
     pub ped_stamina_comp: u64,
     pub ped_special_comp: u64,
     pub ped_metab_comp: u64,
+    pub refill_request: u8,
+    pub refill_issued: u8,
     pub refill_clips_filled: u32,
     pub removed_wep_items: u32,
     pub ped_task_comp: u64,
@@ -1091,6 +1112,8 @@ pub fn live_diag_snapshot() -> LiveDiagSnapshot {
         cash_wallet: DIAG_CASH_WALLET.load(Ordering::Relaxed),
         cash_bank: DIAG_CASH_BANK.load(Ordering::Relaxed),
         cash_pocket: DIAG_CASH_POCKET.load(Ordering::Relaxed),
+        cash_total: DIAG_CASH_TOTAL.load(Ordering::Relaxed),
+        cash_valid: DIAG_CASH_VALID.load(Ordering::Acquire),
         last_cash_tx: DIAG_LAST_CASH_TX.load(Ordering::Relaxed),
         last_neon_applied: DIAG_LAST_NEON_APPLIED.load(Ordering::Relaxed),
         last_wardrobe_seed: DIAG_LAST_WARDROBE_SEED.load(Ordering::Relaxed),
@@ -1105,6 +1128,8 @@ pub fn live_diag_snapshot() -> LiveDiagSnapshot {
         ped_stamina_comp: DIAG_PED_STAMINA_COMP.load(Ordering::Relaxed),
         ped_special_comp: DIAG_PED_SPECIAL_COMP.load(Ordering::Relaxed),
         ped_metab_comp: DIAG_PED_METAB_COMP.load(Ordering::Relaxed),
+        refill_request: DIAG_REFILL_REQUEST.load(Ordering::Relaxed) as u8,
+        refill_issued: DIAG_REFILL_ISSUED.load(Ordering::Relaxed) as u8,
         refill_clips_filled: DIAG_REFILL_CLIPS_FILLED.load(Ordering::Relaxed),
         removed_wep_items: DIAG_REMOVED_WEP_ITEMS.load(Ordering::Relaxed),
         ped_task_comp: DIAG_PED_TASK_COMP.load(Ordering::Relaxed),
@@ -1419,6 +1444,7 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     {
         h.rvas = rvas.clone();
     }
+    DIAG_CASH_VALID.store(0, Ordering::Release);
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
 }
 
@@ -1982,6 +2008,7 @@ pub fn uninstall() -> Result<(), &'static str> {
     };
     HOOK_INSTALLED.store(false, Ordering::Release);
     CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    DIAG_CASH_VALID.store(0, Ordering::Release);
     cancel_waypoint_teleport("Main-thread hook was disabled.");
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
@@ -2591,11 +2618,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if (loops & LOOP_JUMP_AROUND) != 0 && tick % 30 == 0 {
             step_jump_around(base, &rvas);
         }
-        if (loops & LOOP_INF_STAMINA) != 0 {
-            apply_ped_replenish_stamina_only(base, &rvas);
-        }
         if (loops & LOOP_INF_CORES_SPECIAL) != 0 {
             apply_ped_replenish_all_cores(base, &rvas);
+        } else if (loops & LOOP_INF_STAMINA) != 0 {
+            apply_ped_replenish_stamina_only(base, &rvas);
         }
         if (loops & LOOP_VEH_INF_FUEL) != 0 {
             apply_refill_vehicle_fuel(base, &rvas);
@@ -3905,11 +3931,13 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
 fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
     match cmd {
         MainThreadCmd::ReplenishAndRepair => {
-            if rvas.fn_replenish_and_repair != 0 {
-                // SAFETY: verified 0-arg void built-in cheat handler on main simulation thread.
+            if rvas.fn_replenish_and_repair != 0 && read_local_ped(base, rvas).is_some() {
                 let f: extern "system" fn() =
                     unsafe { std::mem::transmute((base + rvas.fn_replenish_and_repair) as usize) };
                 f();
+                report_trainer_notice("Player Replenish", "Built-in replenish/repair handler issued.", true);
+            } else {
+                report_survival_refill(base, rvas, REFILL_HEALTH | REFILL_ARMOR | REFILL_STAMINA);
             }
         }
         MainThreadCmd::PedReplenishSilent => {
@@ -4258,6 +4286,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::RefreshCashBalances => {
             refresh_cash_balances(base, rvas);
+            let valid = DIAG_CASH_VALID.load(Ordering::Acquire) & 7 != 0;
+            report_trainer_notice("Cash & Bank", if valid { "Available account balances refreshed." } else { "No unambiguous account balance available." }, valid);
         }
         MainThreadCmd::SetPedWardrobeSeed(seed) => {
             apply_ped_wardrobe_seed(base, rvas, seed);
@@ -4276,7 +4306,10 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             spooner_grab_aimed(base, rvas);
         }
         MainThreadCmd::ReplenishAllCores => {
-            apply_ped_replenish_all_cores(base, rvas);
+            report_survival_refill(base, rvas, REFILL_ALL);
+        }
+        MainThreadCmd::RefillSurvival(mask) => {
+            report_survival_refill(base, rvas, mask);
         }
         MainThreadCmd::CleanPedDamage => {
             apply_ped_clean_damage(base, rvas);
@@ -7430,6 +7463,7 @@ fn apply_ped_wardrobe_seed(base: u64, rvas: &RvaTable, seed: u32) {
 /// Resolves `CPedInventory*` via primary `get_ped_inventory` (used by currency readers),
 /// falling back to `get_ped_inv_alt`.
 fn read_local_ped_inventory_primary(base: u64, rvas: &RvaTable) -> Option<u64> {
+    if rvas.ped_entity_id == 0 { return None; }
     let ped = read_local_ped(base, rvas)?;
     let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
     for fn_rva in [rvas.fn_get_ped_inventory, rvas.fn_get_ped_inv_alt] {
@@ -7446,44 +7480,86 @@ fn read_local_ped_inventory_primary(base: u64, rvas: &RvaTable) -> Option<u64> {
     None
 }
 
-/// Reads live Story Mode Wallet, Bank & Pocket `CURRENCY_CASH` balances (in cents) via `inv_get_currency_balance`.
+/// Read each account exactly once. A missing account is unknown, not zero.
 fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
-    if rvas.fn_inv_get_currency_balance == 0 || rvas.currency_cash_hash == 0 {
+    DIAG_CASH_VALID.store(0, Ordering::Release);
+    if read_local_ped(base, rvas).is_none() { return; }
+    if let Some(b) = crate::wallet::read_balances(base) {
+        DIAG_CASH_POCKET.store(b.cash, Ordering::Relaxed);
+        DIAG_CASH_BANK.store(b.stash, Ordering::Relaxed);
+        DIAG_CASH_WALLET.store(b.other_accounts().unwrap_or(0), Ordering::Relaxed);
+        DIAG_CASH_TOTAL.store(b.total, Ordering::Relaxed);
+        DIAG_CASH_VALID.store(0x1F, Ordering::Release);
         return;
     }
-    let Some(inv) = read_local_ped_inventory_primary(base, rvas) else {
-        return;
-    };
-    // SAFETY: verified 3-arg `CInventory::GetCurrencyBalance(inv, currency_hash32, slot_hash32) -> i64`.
-    let get_bal: extern "system" fn(u64, u32, u32) -> i64 =
+    if rvas.fn_inv_get_currency_balance == 0 || rvas.currency_cash_hash == 0 { return; }
+    let Some(inv) = read_local_ped_inventory_primary(base, rvas) else { return; };
+    let get: extern "system" fn(u64, u32, u32) -> i64 =
         unsafe { std::mem::transmute((base + rvas.fn_inv_get_currency_balance) as usize) };
-    const CASH_HOLDING_SLOT: u32 = 0x0606_76cb;
-    const CASH_SAFE_SLOT: u32 = 0xa176_8710;
-    if rvas.cash_wallet_slot != 0 {
-        let w = get_bal(inv, rvas.currency_cash_hash, rvas.cash_wallet_slot)
-            .saturating_add(get_bal(inv, rvas.currency_cash_hash, CASH_HOLDING_SLOT));
-        DIAG_CASH_WALLET.store(w, Ordering::Relaxed);
+    let slots = [rvas.cash_pocket_slot, rvas.cash_wallet_slot, rvas.cash_bank_slot];
+    let mut values = [0i64; 3];
+    let mut mask = 0u32;
+    for (i, &slot) in slots.iter().enumerate() {
+        if slot == 0 || slots.iter().filter(|&&s| s == slot).count() != 1 { continue; }
+        let value = get(inv, rvas.currency_cash_hash, slot);
+        if (0..=1_000_000_000_000).contains(&value) {
+            values[i] = value;
+            mask |= 1 << i;
+        }
     }
-    if rvas.cash_bank_slot != 0 {
-        let b = get_bal(inv, rvas.currency_cash_hash, rvas.cash_bank_slot)
-            .saturating_add(get_bal(inv, rvas.currency_cash_hash, CASH_SAFE_SLOT));
-        DIAG_CASH_BANK.store(b, Ordering::Relaxed);
+    DIAG_CASH_POCKET.store(values[0], Ordering::Relaxed);
+    DIAG_CASH_WALLET.store(values[1], Ordering::Relaxed);
+    DIAG_CASH_BANK.store(values[2], Ordering::Relaxed);
+    if mask == 7 {
+        DIAG_CASH_TOTAL.store(values.iter().sum(), Ordering::Relaxed);
+        mask |= 8;
     }
-    if rvas.cash_pocket_slot != 0 {
-        let p = get_bal(inv, rvas.currency_cash_hash, rvas.cash_pocket_slot);
-        DIAG_CASH_POCKET.store(p, Ordering::Relaxed);
-    }
+    DIAG_CASH_VALID.store(mask, Ordering::Release);
 }
 
-/// Adds Story Mode cash (`CURRENCY_CASH`, stored in whole dollars at `[CInventoryCurrencyItem + 0x18]`,
-/// verified 1:1 against the live HUD: `20000` == `$20,000` pocket, `2480` == `$2,480` bank!)
-/// directly into the player's live `[inv + 0x10]` SwissTable currency entry, with transaction fallback.
+/// Change one validated inventory item; the signature-checked cash backend can also
+/// read the title's true balances and publish its wallet-changed HUD notification.
 fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: bool) {
-    if amount_dollars <= 0 || rvas.currency_cash_hash == 0 {
-        report_trainer_notice("Cash & Bank", "Invalid amount or missing currency hash.", false);
+    DIAG_LAST_CASH_TX.store(0, Ordering::Relaxed);
+    if amount_dollars <= 0 {
+        report_trainer_notice("Cash & Bank", "Invalid cash amount.", false);
         return;
     }
-    let add_amount = amount_dollars.clamp(1, 100_000_000);
+    let add_amount = amount_dollars.min(100_000_000);
+    let Some(ped) = read_local_ped(base, rvas) else {
+        report_trainer_notice("Cash & Bank", "Local player unavailable.", false);
+        return;
+    };
+    if !bank {
+        // Prefer the title's per-currency iterator on its verified build. No slot hash guess.
+        match crate::wallet::find_cash_item(base, ped) {
+            Ok(Some(item)) => {
+                let Some(before) = trainer::safe_read::<i64>((item + 0x18) as usize) else {
+                    report_trainer_notice("Cash & Bank", "Cash quantity unreadable.", false);
+                    return;
+                };
+                write_cash_quantity(base, rvas, item, None, crate::wallet::MONEY_ITEM_HASH, before, add_amount, false);
+                return;
+            }
+            Err(reason) => {
+                report_trainer_notice("Cash & Bank", reason, false);
+                refresh_cash_balances(base, rvas);
+                return;
+            }
+            Ok(None) => {}
+        }
+    }
+    let item_hash = if rvas.cash_item_type_hash != 0 {
+        rvas.cash_item_type_hash
+    } else if trainer::known_waypoint_build(base) {
+        crate::wallet::MONEY_ITEM_HASH
+    } else {
+        rvas.currency_cash_hash
+    };
+    if item_hash == 0 || rvas.ped_entity_id == 0 {
+        report_trainer_notice("Cash & Bank", "Missing cash item hash or player entity ID RVA.", false);
+        return;
+    }
     let inv_primary = read_local_ped_inventory_primary(base, rvas);
     let inv_alt = read_local_ped_inventory_alt(base, rvas).map(|(_, _, inv)| inv);
     let mut invs = Vec::with_capacity(2);
@@ -7538,7 +7614,7 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
                 }
                 if let Some(meta) = reader.read::<u64>((item_ptr + 0x38) as usize)
                     && meta > 0x10000
-                    && reader.read::<u32>((meta + 8) as usize) == Some(rvas.currency_cash_hash)
+                    && reader.read::<u32>((meta + 8) as usize) == Some(item_hash)
                 {
                     let slot_h = reader.read::<u32>((item_ptr + 0x40) as usize).unwrap_or(0);
                     let Some(val) = reader.read::<i64>((item_ptr + 0x18) as usize) else { continue };
@@ -7563,22 +7639,55 @@ fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: b
         refresh_cash_balances(base, rvas);
         return;
     };
-    let Some(next_val) = cur_val.checked_add(add_amount) else {
-        report_trainer_notice("Cash & Bank", "Balance overflow; no money written.", false);
+    write_cash_quantity(base, rvas, item_ptr, Some(slot_h), item_hash, cur_val, add_amount, bank);
+}
+
+fn write_cash_quantity(
+    base: u64, rvas: &RvaTable, item: u64, slot: Option<u32>, item_hash: u32,
+    before: i64, amount: i64, bank: bool,
+) {
+    let Some(next) = bounded_cash_balance(before, amount) else {
+        report_trainer_notice("Cash & Bank", "Invalid balance or account at supported limit.", false);
         return;
     };
-    let addr = (item_ptr + 0x18) as usize;
-    if trainer::safe_read::<i64>(addr) == Some(cur_val)
-        && trainer::safe_write::<i64>(addr, next_val)
-        && trainer::safe_read::<i64>(addr) == Some(next_val)
+    let old_title = crate::wallet::read_balances(base);
+    let addr = (item + 0x18) as usize;
+    if crate::wallet::item_type(item) != Some(item_hash)
+        || slot.is_some_and(|s| trainer::safe_read::<u32>((item + 0x40) as usize) != Some(s))
+        || trainer::safe_read::<i64>(addr) != Some(before)
+        || !trainer::safe_write::<i64>(addr, next)
+        || trainer::safe_read::<i64>(addr) != Some(next)
     {
-        DIAG_LAST_CASH_TX.store(slot_h, Ordering::Relaxed);
-        report_trainer_notice("Cash & Bank", "Requested account balance write verified.", true);
+        report_trainer_notice("Cash & Bank", "Cash item changed or quantity write/readback failed.", false);
+        refresh_cash_balances(base, rvas);
+        return;
+    }
+    DIAG_LAST_CASH_TX.store(slot.unwrap_or(item_hash), Ordering::Relaxed);
+    let after_title = crate::wallet::read_balances(base);
+    if let (Some(old), Some(new)) = (old_title, after_title) {
+        let expected = next - before;
+        let delta = if bank { new.stash - old.stash } else { new.cash - old.cash };
+        let other_unchanged = if bank { new.cash == old.cash } else { new.stash == old.stash };
+        if delta == expected && other_unchanged && new.total - old.total == expected {
+            if crate::wallet::post_hud(base, new) {
+                report_trainer_notice("Cash & Bank", "Title balance verified; wallet HUD update issued.", true);
+            } else {
+                report_trainer_notice("Cash & Bank", "Balance verified; HUD update unavailable.", true);
+            }
+        } else {
+            report_trainer_notice("Cash & Bank", "Quantity changed, but title account delta did not match; inspect balances.", false);
+        }
+        tracing::info!(bank, before, next, delta, expected, "Cash account readback");
     } else {
-        DIAG_LAST_CASH_TX.store(0, Ordering::Relaxed);
-        report_trainer_notice("Cash & Bank", "Balance changed or write/readback failed.", false);
+        report_trainer_notice("Cash & Bank", "Item quantity verified; title balance/HUD not verified on this build.", true);
     }
     refresh_cash_balances(base, rvas);
+}
+
+fn bounded_cash_balance(before: i64, amount: i64) -> Option<i64> {
+    if !(0..crate::wallet::MAX_BALANCE).contains(&before) || amount <= 0 { return None; }
+    let next = before.saturating_add(amount).min(crate::wallet::MAX_BALANCE);
+    (next > before).then_some(next)
 }
 
 // Prefer a uniquely configured slot. Aliases may be used only when unambiguous,
@@ -9315,122 +9424,134 @@ fn spawn_placed_prop(
 // Schema v8.0 GTA Exclusive Systems & Classic Menyoo Live Helpers
 // ---------------------------------------------------------------------------
 
-/// Replenishes player stamina & health silently (uses real `CPedStaminaComp` when mapped).
-fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    if let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
-        && rvas.fn_get_ped_stamina_comp != 0
-        && rvas.fn_ped_replenish_stamina != 0
-    {
-        let get_st: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_stamina_comp) as usize) };
-        let comp = get_st(ent_id);
-        if comp > 0x10000 {
-            DIAG_PED_STAMINA_COMP.store(comp, Ordering::Relaxed);
-            let rep_st: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_stamina) as usize) };
-            rep_st(comp);
-        }
+/// Report only configured operations, not a claim that the engine's meters reached 100%.
+pub fn survival_refill_available(r: &RvaTable) -> u8 {
+    let mut mask = 0;
+    if r.fn_ped_replenish_silent != 0 { mask |= REFILL_HEALTH; }
+    if r.fn_ped_replenish_armor != 0 { mask |= REFILL_ARMOR; }
+    if r.fn_ped_replenish_special_cores != 0 { mask |= REFILL_SPECIAL_CORES; }
+    if r.ped_entity_id != 0 {
+        if r.fn_get_ped_stamina_comp != 0 && r.fn_ped_replenish_stamina != 0 { mask |= REFILL_STAMINA; }
+        if r.fn_get_ped_cores_comp != 0 && r.fn_replenish_core_full != 0 { mask |= REFILL_CORES; }
+        if r.fn_get_ped_special_comp != 0 && r.fn_ped_refill_special_bar != 0 { mask |= REFILL_FOCUS; }
+        if r.fn_get_ped_metabolism_comp != 0 { mask |= REFILL_METABOLISM; }
     }
-    if rvas.fn_ped_replenish_silent != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-        f(ped);
-    }
+    mask
 }
 
-/// Full GTA Survival Replenish: Health, Armor, Metabolism Exhaustion Reset, Stamina,
-/// Survival/Hunger Cores, Special Cores, and Special Ability Bar!
-fn apply_ped_replenish_all_cores(base: u64, rvas: &RvaTable) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return;
-    };
-    if rvas.fn_ped_replenish_silent != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-        f(ped);
-    }
-    if rvas.fn_ped_replenish_armor != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
-        f(ped);
-    }
-    // 1. Metabolism / fatigue timer reset (verified from engine replenish helper)
-    if rvas.fn_get_ped_metabolism_comp != 0 {
-        let get_m: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_metabolism_comp) as usize) };
-        let comp = get_m(ent_id);
-        if comp > 0x10000 {
-            DIAG_PED_METAB_COMP.store(comp, Ordering::Relaxed);
-            let f1d8 = trainer::safe_read::<u8>((comp + 0x1d8) as usize).unwrap_or(1);
-            let f348 = trainer::safe_read::<u8>((comp + 0x348) as usize).unwrap_or(1);
-            let f290 = trainer::safe_read::<u8>((comp + 0x290) as usize).unwrap_or(1);
-            let f349 = trainer::safe_read::<u8>((comp + 0x349) as usize).unwrap_or(1);
-            if f1d8 == 0 && f348 == 0 {
-                let _ = trainer::safe_write::<u32>((comp + 0x154) as usize, 0);
-            }
-            if f290 == 0 && f349 == 0 {
-                let _ = trainer::safe_write::<u32>((comp + 0x20c) as usize, 0);
-            }
-            if f1d8 == 0 {
-                let _ = trainer::safe_write::<u32>((comp + 0x158) as usize, 0);
-            }
+fn component_for(base: u64, ent_id: u32, rva: u64) -> Option<u64> {
+    if rva == 0 { return None; }
+    let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute((base + rva) as usize) };
+    let comp = get(ent_id);
+    (comp > 0x10000 && trainer::safe_read::<u64>(comp as usize).is_some()).then_some(comp)
+}
+
+fn apply_survival_refill(base: u64, rvas: &RvaTable, requested: u8) -> u8 {
+    let mask = requested & survival_refill_available(rvas);
+    let Some(ped) = read_local_ped(base, rvas) else { return 0; };
+    let mut issued = 0;
+    // Ped-based helpers do not need an entity-ID/component lookup.
+    for (flag, rva) in [
+        (REFILL_HEALTH, rvas.fn_ped_replenish_silent),
+        (REFILL_ARMOR, rvas.fn_ped_replenish_armor),
+        (REFILL_SPECIAL_CORES, rvas.fn_ped_replenish_special_cores),
+    ] {
+        if mask & flag != 0 {
+            let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rva) as usize) };
+            f(ped);
+            issued |= flag;
         }
     }
-    // 2. Stamina / breath replenishment
-    if rvas.fn_get_ped_stamina_comp != 0 && rvas.fn_ped_replenish_stamina != 0 {
-        let get_st: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_stamina_comp) as usize) };
-        let comp = get_st(ent_id);
-        if comp > 0x10000 {
+    if rvas.ped_entity_id == 0 { return issued; }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else { return issued; };
+    if requested & REFILL_STAMINA != 0 {
+        DIAG_PED_STAMINA_COMP.store(0, Ordering::Relaxed);
+        if mask & REFILL_STAMINA != 0
+            && let Some(comp) = component_for(base, ent_id, rvas.fn_get_ped_stamina_comp)
+        {
             DIAG_PED_STAMINA_COMP.store(comp, Ordering::Relaxed);
-            let rep: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_stamina) as usize) };
-            rep(comp);
+            let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_stamina) as usize) };
+            f(comp);
+            issued |= REFILL_STAMINA;
         }
     }
-    // 3. Survival / hunger core full replenish
-    if rvas.fn_get_ped_cores_comp != 0 && rvas.fn_replenish_core_full != 0 {
-        let get_c: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_cores_comp) as usize) };
-        let comp = get_c(ent_id);
-        if comp > 0x10000 {
+    if requested & REFILL_CORES != 0 {
+        DIAG_PED_CORES_COMP.store(0, Ordering::Relaxed);
+        if mask & REFILL_CORES != 0
+            && let Some(comp) = component_for(base, ent_id, rvas.fn_get_ped_cores_comp)
+            && trainer::safe_read::<u64>((comp + 0x10D30) as usize).is_some()
+        {
             DIAG_PED_CORES_COMP.store(comp, Ordering::Relaxed);
-            let core_sub = comp + 0x10d30;
-            if trainer::safe_read::<u64>(core_sub as usize).is_some() {
-                let rep_core: extern "system" fn(u64) =
-                    unsafe { std::mem::transmute((base + rvas.fn_replenish_core_full) as usize) };
-                rep_core(core_sub);
-            }
+            let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rvas.fn_replenish_core_full) as usize) };
+            f(comp + 0x10D30);
+            issued |= REFILL_CORES;
         }
     }
-    // 4. Special dual cores replenish
-    if rvas.fn_ped_replenish_special_cores != 0 {
-        let rep_spec: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_special_cores) as usize) };
-        rep_spec(ped);
-    }
-    // 5. Special ability / focus bar refill
-    if rvas.fn_get_ped_special_comp != 0 && rvas.fn_ped_refill_special_bar != 0 {
-        let get_sp: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_special_comp) as usize) };
-        let comp = get_sp(ent_id);
-        if comp > 0x10000 {
+    if requested & REFILL_FOCUS != 0 {
+        DIAG_PED_SPECIAL_COMP.store(0, Ordering::Relaxed);
+        if mask & REFILL_FOCUS != 0
+            && let Some(comp) = component_for(base, ent_id, rvas.fn_get_ped_special_comp)
+            && let Some(slot) = trainer::safe_read::<u8>((comp + 0x10) as usize)
+            && slot < 16
+        {
             DIAG_PED_SPECIAL_COMP.store(comp, Ordering::Relaxed);
-            if let Some(slot_idx) = trainer::safe_read::<u8>((comp + 0x10) as usize)
-                && slot_idx < 16
-            {
-                let refill_bar: extern "system" fn(u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_ped_refill_special_bar) as usize) };
-                refill_bar(slot_idx);
+            let f: extern "system" fn(u8) = unsafe { std::mem::transmute((base + rvas.fn_ped_refill_special_bar) as usize) };
+            f(slot);
+            issued |= REFILL_FOCUS;
+        }
+    }
+    if requested & REFILL_METABOLISM != 0 {
+        DIAG_PED_METAB_COMP.store(0, Ordering::Relaxed);
+        if mask & REFILL_METABOLISM != 0
+            && let Some(comp) = component_for(base, ent_id, rvas.fn_get_ped_metabolism_comp)
+        {
+            DIAG_PED_METAB_COMP.store(comp, Ordering::Relaxed);
+            // Retain the existing build-specific timer reset, but never invent missing flag values.
+            let flags = (0x1D8, 0x348, 0x290, 0x349);
+            let (a,b,c,d) = (
+                trainer::safe_read::<u8>((comp + flags.0) as usize),
+                trainer::safe_read::<u8>((comp + flags.1) as usize),
+                trainer::safe_read::<u8>((comp + flags.2) as usize),
+                trainer::safe_read::<u8>((comp + flags.3) as usize),
+            );
+            if let (Some(a), Some(b), Some(c), Some(d)) = (a,b,c,d) {
+                let mut changed = false;
+                let mut ok = true;
+                for (condition, offset) in [(a == 0 && b == 0, 0x154), (c == 0 && d == 0, 0x20C), (a == 0, 0x158)] {
+                    if condition {
+                        changed = true;
+                        ok &= trainer::safe_write::<u32>((comp + offset) as usize, 0)
+                            && trainer::safe_read::<u32>((comp + offset) as usize) == Some(0);
+                    }
+                }
+                if changed && ok { issued |= REFILL_METABOLISM; }
             }
         }
     }
+    issued
+}
+
+fn report_survival_refill(base: u64, rvas: &RvaTable, requested: u8) {
+    let requested = requested & REFILL_ALL;
+    let issued = apply_survival_refill(base, rvas, requested);
+    DIAG_REFILL_REQUEST.store(u32::from(requested), Ordering::Relaxed);
+    DIAG_REFILL_ISSUED.store(u32::from(issued), Ordering::Relaxed);
+    tracing::info!(requested, issued, "Survival refill dispatch");
+    let (message, success) = if requested != 0 && issued == requested {
+        ("Requested refill calls issued; verify the in-game meters.", true)
+    } else if issued != 0 {
+        ("Partial refill: some RVAs/components unavailable. See Last Refill in Survival.", false)
+    } else {
+        ("No refill applied: player, component or RVA unavailable.", false)
+    };
+    report_trainer_notice("Survival & Cores", message, success);
+}
+
+fn apply_ped_replenish_stamina_only(base: u64, rvas: &RvaTable) {
+    let _ = apply_survival_refill(base, rvas, REFILL_STAMINA);
+}
+fn apply_ped_replenish_all_cores(base: u64, rvas: &RvaTable) {
+    let _ = apply_survival_refill(base, rvas, REFILL_ALL);
 }
 
 /// Clears blood, dirt, and wound decals from the local player ped via `ped_clean_damage`.
@@ -11532,24 +11653,9 @@ fn apply_sky_launch_parachute(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_max_all_player_stats(base: u64, rvas: &RvaTable) {
-    apply_ped_replenish_all_cores(base, rvas);
-    apply_ped_clean_damage(base, rvas);
-    if let Some(ped) = read_local_ped(base, rvas) {
-        if rvas.fn_ped_replenish_silent != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_silent) as usize) };
-            f(ped);
-        }
-        if rvas.fn_ped_replenish_armor != 0 {
-            let f: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
-            f(ped);
-        }
-        // Verified GTA `ePedScriptConfigFlags`: clear reload/weapon-blocking/degradation penalties
-        set_ped_config_flag(base, rvas, ped, 424, true); // PCF_DisableReloadMultiplier
-        set_ped_config_flag(base, rvas, ped, 214, true); // PCF_DisableWeaponBlocking
-        set_ped_config_flag(base, rvas, ped, 294, true); // PCF_IgnoreWeaponDegradation
-    }
+    // Legacy action name retained for compatibility. Refilling resources is not
+    // permanent fitness progression; do not modify unrelated combat config flags.
+    report_survival_refill(base, rvas, REFILL_ALL);
 }
 
 /// Native 12-byte `MetaPedOutfitHandle` (`PedVariationSaveData + 0x70`, initialized by the configured RVA / the configured RVA).
@@ -12865,9 +12971,12 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 7. Infinite Eagle Eye / Focus Lock: keeps GTA Special Ability bar & cores topped at 100%!
-    if (ex & LOOP_EX_EAGLE_EYE) != 0 && tick % 10 == 0 {
-        apply_ped_replenish_all_cores(base, rvas);
+    // Focus and armor loops are separate from health and the all-cores refill.
+    if LOOP_MASK.load(Ordering::Relaxed) & LOOP_INF_CORES_SPECIAL == 0 && tick % 10 == 0 {
+        let mut refill = 0;
+        if ex & LOOP_EX_EAGLE_EYE != 0 { refill |= REFILL_FOCUS; }
+        if ex & LOOP_EX_INF_ARMOR != 0 { refill |= REFILL_ARMOR; }
+        if refill != 0 { let _ = apply_survival_refill(base, rvas, refill); }
     }
 
     // 8. Body Carrying Ped Loop: carries grabbed ped cleanly on player's right shoulder (pool-validated)!
@@ -13127,6 +13236,22 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cash_balance_is_capped_and_never_decreased() {
+        assert_eq!(bounded_cash_balance(100, 25), Some(125));
+        assert_eq!(bounded_cash_balance(crate::wallet::MAX_BALANCE - 1, i64::MAX), Some(crate::wallet::MAX_BALANCE));
+        assert_eq!(bounded_cash_balance(crate::wallet::MAX_BALANCE, 100), None);
+        assert_eq!(bounded_cash_balance(-1, 100), None);
+    }
+
+    #[test]
+    fn survival_refill_availability_does_not_substitute_health_for_focus_or_stamina() {
+        let r = RvaTable { fn_ped_replenish_silent: 1, fn_ped_replenish_armor: 2, ..Default::default() };
+        assert_eq!(survival_refill_available(&r), REFILL_HEALTH | REFILL_ARMOR);
+        let r = RvaTable { ped_entity_id: 0xC, fn_get_ped_special_comp: 1, fn_ped_refill_special_bar: 2, ..Default::default() };
+        assert_eq!(survival_refill_available(&r), REFILL_FOCUS);
+    }
 
     #[test]
     fn bounded_queue_rejects_full_without_dropping_existing_commands() {

@@ -49,6 +49,7 @@
     "weapon_category_hash": "0x0",
     "weapon_category_hash2": "0x0",
     "currency_cash_hash": "0x0",
+    "cash_item_type_hash": "0x0",
     "cash_wallet_slot": "0x0",
     "cash_bank_slot": "0x0",
     "cash_pocket_slot": "0x0",
