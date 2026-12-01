@@ -336,7 +336,6 @@ pub enum Action {
     ToggleInfStamina,
     ForcePlayerSkyfall,
     RandomizeWardrobe,
-    AddStoryCash { amount: i64, bank: bool },
     CycleCashAmount,
     RefreshCashBalances,
     AdjustWardrobeSeed,
@@ -3364,7 +3363,7 @@ impl MenyooState {
 
             SubmenuId::PlayerOptions => {
                 items.push(MenuItem::submenu("Survival & Cores", SubmenuId::SurvivalCores, "Survival Cores, Metabolism, Special Ability, Heat Shield, Witnesses & Flags!", true));
-                items.push(MenuItem::submenu("Cash / Wallet & Bank", SubmenuId::CashEditor, "Read live Story Mode Wallet & Bank balances & add cash (CURRENCY_CASH)", true));
+                items.push(MenuItem::submenu("Cash / Wallet & Bank", SubmenuId::CashEditor, "Read Story Mode balances and grant cash via game-owned transactions", true));
                 items.push(MenuItem::submenu("Wardrobe & Saved Outfits", SubmenuId::WardrobeOutfits, "6 Per-Slot Wardrobe/Grooming dials, deterministic seeds & Outfits/*.json", true));
                 items.push(MenuItem::submenu("Animations, Stances & Carry", SubmenuId::PlayerAnimations, "World Scenarios, Hands Up, Guard, Crouch, Prone, Restrain & Body Carry!", true));
                 items.push(MenuItem::submenu("First-Person & Camera", SubmenuId::PlayerControls, "True First-Person Mode (On-Foot & Vehicle POV), Photo/Drone FreeCam & Live FOV!", true));
@@ -3520,7 +3519,7 @@ impl MenyooState {
                 let show = |bit, value| if mask & bit != 0 { fmt_dollars(value) } else { "Unavailable".into() };
                 items.push(MenuItem::tag("Pocket Cash", show(1, d.cash_pocket), "Last validated balance query; not an assumed zero", true));
                 items.push(MenuItem::tag(if mask & 16 != 0 { "Other Accounts" } else { "Wallet Slot" }, show(2, d.cash_wallet), "Distinct account balances, not duplicated aliases", true));
-                items.push(MenuItem::tag("Bank / Stash", show(4, d.cash_bank), "Title stash balance or configured bank slot", true));
+                items.push(MenuItem::tag("Bank / Stash", show(4, d.cash_bank), "Read-only title stash or configured bank balance; deposits unavailable", true));
                 items.push(MenuItem::tag(
                     if mask & 16 != 0 { "Title Total" } else { "Configured Slot Total" },
                     show(8, d.cash_total),
@@ -3530,10 +3529,8 @@ impl MenyooState {
                 items.push(MenuItem::option("Refresh Live Balances", Action::RefreshCashBalances, "Queries CInventory::GetCurrencyBalance on main simulation thread", true));
                 items.push(MenuItem::sep("---Add Money---"));
                 let amount = CASH_AMOUNTS[self.cash_amount_index.min(CASH_AMOUNTS.len() - 1)];
-                items.push(MenuItem::slider("Amount", fmt_dollars(amount), Action::CycleCashAmount, "Left/right: $100, $1,000, $10,000, $100,000, $1,000,000, $10,000,000", true));
-                items.push(MenuItem::option("Grant Cash (Transaction)", Action::FitnessNative(F::GrantCash(amount)), "Experimental game-owned reward; confirm exact balance before another batch", native_active && !busy));
-                items.push(MenuItem::option("Add Cash (Direct)", Action::AddStoryCash { amount, bank: false }, "Alternative direct edit of a validated existing cash item; never automatic", hook_active && !busy));
-                items.push(MenuItem::option("Deposit to Bank (Direct)", Action::AddStoryCash { amount, bank: true }, "Requires a unique validated bank account slot", hook_active && !busy));
+                items.push(MenuItem::slider("Amount", fmt_dollars(amount), Action::CycleCashAmount, "Left/right: $100, $1,000, $10,000, $100,000, $1,000,000", true));
+                items.push(MenuItem::option("Grant Cash (Transaction)", Action::FitnessNative(F::GrantCash(amount)), "Game-owned reward for the active character; confirm balance before another batch", native_active && !busy));
                 items.push(MenuItem::sep("---Transaction Diagnostics---"));
                 items.push(MenuItem::tag("Transaction State", if busy { "Pending / cooldown".into() } else if native_active { "Ready".into() } else { "Disabled".into() }, "No automatic fallback or retry after an uncertain reward", true));
                 items.push(MenuItem::tag("Last Result", tx.status.into(), tx.status, true));
@@ -5347,21 +5344,6 @@ impl MenyooState {
             Action::RandomizeWardrobe => {
                 if hook::enqueue(MainThreadCmd::RandomizePlayerWardrobe) {
                     self.push_toast("Player Options", "Wardrobe", "Applied native SetPedRandomVariation!", Duration::from_secs(3), true);
-                }
-            }
-            Action::AddStoryCash { amount, bank } => {
-                if crate::native_fitness::cash_busy() {
-                    self.push_toast("Cash & Bank", "Busy", "Wait for the transaction or uncertainty cooldown.", Duration::from_secs(3), false);
-                } else if hook::enqueue(MainThreadCmd::AddStoryCash { amount, bank }) {
-                    self.push_toast(
-                        "Cash & Bank",
-                        "CURRENCY_CASH",
-                        &format!("Requested +${amount}; waiting for account validation."),
-                        Duration::from_secs(4),
-                        false,
-                    );
-                } else {
-                    self.push_toast("Cash & Bank", "Hook Off", "Enable Main-Thread Hook in RVA Inspector first.", Duration::from_secs(4), false);
                 }
             }
             Action::CycleCashAmount => {
@@ -8647,4 +8629,27 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
         ((g + m) * 255.0).round() as u8,
         ((b + m) * 255.0).round() as u8,
     )
+}
+
+#[cfg(test)]
+mod cash_menu_tests {
+    use super::*;
+
+    #[test]
+    fn cash_menu_uses_only_game_owned_grants_and_read_only_bank_balance() {
+        let mut state = MenyooState::new();
+        state.current_sub = SubmenuId::CashEditor;
+        for (index, amount) in CASH_AMOUNTS.into_iter().enumerate() {
+            state.cash_amount_index = index;
+            let items = state.build_items();
+            let grants: Vec<i64> = items.iter().filter_map(|item| match item.action {
+                Action::FitnessNative(crate::native_fitness::FitnessAction::GrantCash(amount)) => Some(amount),
+                _ => None,
+            }).collect();
+            assert_eq!(grants, vec![amount]);
+            assert!(items.iter().all(|item| !item.label.contains("(Direct)")));
+            let bank = items.iter().find(|item| item.label == "Bank / Stash").expect("bank balance");
+            assert!(matches!(bank.action, Action::None));
+        }
+    }
 }

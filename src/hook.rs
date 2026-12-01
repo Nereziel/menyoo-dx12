@@ -214,7 +214,6 @@ pub enum MainThreadCmd {
         collision: bool,
     },
     // Schema v7.0 Ultimate Metro live actions
-    AddStoryCash { amount: i64, bank: bool },
     RefreshCashBalances,
     RefreshCashBalancesQuiet,
     SetPedWardrobeSeed(u32),
@@ -916,7 +915,6 @@ static DIAG_CASH_POCKET: AtomicI64 = AtomicI64::new(0);
 static DIAG_CASH_TOTAL: AtomicI64 = AtomicI64::new(0);
 // bit 0 pocket, 1 other/wallet, 2 bank/stash, 3 total; bit 4 title getters.
 static DIAG_CASH_VALID: AtomicU32 = AtomicU32::new(0);
-static DIAG_LAST_CASH_TX: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_NEON_APPLIED: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_WARDROBE_SEED: AtomicU32 = AtomicU32::new(0);
 static DIAG_VEH_FUEL_COMP: AtomicU64 = AtomicU64::new(0);
@@ -1044,7 +1042,6 @@ pub struct LiveDiagSnapshot {
     pub cash_pocket: i64,
     pub cash_total: i64,
     pub cash_valid: u32,
-    pub last_cash_tx: u32,
     pub last_neon_applied: u32,
     pub last_wardrobe_seed: u32,
     pub veh_fuel_comp: u64,
@@ -1167,7 +1164,6 @@ pub fn live_diag_snapshot() -> LiveDiagSnapshot {
         cash_pocket: DIAG_CASH_POCKET.load(Ordering::Relaxed),
         cash_total: DIAG_CASH_TOTAL.load(Ordering::Relaxed),
         cash_valid: DIAG_CASH_VALID.load(Ordering::Acquire),
-        last_cash_tx: DIAG_LAST_CASH_TX.load(Ordering::Relaxed),
         last_neon_applied: DIAG_LAST_NEON_APPLIED.load(Ordering::Relaxed),
         last_wardrobe_seed: DIAG_LAST_WARDROBE_SEED.load(Ordering::Relaxed),
         veh_fuel_comp: DIAG_VEH_FUEL_COMP.load(Ordering::Relaxed),
@@ -4336,9 +4332,6 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 scale,
                 collision,
             );
-        }
-        MainThreadCmd::AddStoryCash { amount, bank } => {
-            apply_add_story_cash(base, rvas, amount, bank);
         }
         MainThreadCmd::RefreshCashBalancesQuiet => {
             refresh_cash_balances(base, rvas);
@@ -7579,213 +7572,6 @@ fn refresh_cash_balances(base: u64, rvas: &RvaTable) {
         mask |= 8;
     }
     DIAG_CASH_VALID.store(mask, Ordering::Release);
-}
-
-/// Change one validated inventory item; the signature-checked cash backend can also
-/// read the title's true balances and publish its wallet-changed HUD notification.
-fn apply_add_story_cash(base: u64, rvas: &RvaTable, amount_dollars: i64, bank: bool) {
-    if crate::native_fitness::cash_busy() {
-        report_trainer_notice("Cash & Bank", "Wait for the pending cash reward or cooldown before direct writes.", false);
-        return;
-    }
-    DIAG_LAST_CASH_TX.store(0, Ordering::Relaxed);
-    if amount_dollars <= 0 {
-        report_trainer_notice("Cash & Bank", "Invalid cash amount.", false);
-        return;
-    }
-    let add_amount = amount_dollars.min(100_000_000);
-    let Some(ped) = read_local_ped(base, rvas) else {
-        report_trainer_notice("Cash & Bank", "Local player unavailable.", false);
-        return;
-    };
-    if !bank {
-        // Prefer the title's per-currency iterator on its verified build. No slot hash guess.
-        match crate::wallet::find_cash_item(base, ped) {
-            Ok(Some(item)) => {
-                let Some(before) = trainer::safe_read::<i64>((item + 0x18) as usize) else {
-                    report_trainer_notice("Cash & Bank", "Cash quantity unreadable.", false);
-                    return;
-                };
-                write_cash_quantity(base, rvas, item, None, crate::wallet::MONEY_ITEM_HASH, before, add_amount, false);
-                return;
-            }
-            Err(reason) => {
-                report_trainer_notice("Cash & Bank", reason, false);
-                refresh_cash_balances(base, rvas);
-                return;
-            }
-            Ok(None) => {}
-        }
-    }
-    let item_hash = if rvas.cash_item_type_hash != 0 {
-        rvas.cash_item_type_hash
-    } else if trainer::known_waypoint_build(base) {
-        crate::wallet::MONEY_ITEM_HASH
-    } else {
-        rvas.currency_cash_hash
-    };
-    if item_hash == 0 || rvas.ped_entity_id == 0 {
-        report_trainer_notice("Cash & Bank", "Missing cash item hash or player entity ID RVA.", false);
-        return;
-    }
-    let inv_primary = read_local_ped_inventory_primary(base, rvas);
-    let inv_alt = read_local_ped_inventory_alt(base, rvas).map(|(_, _, inv)| inv);
-    let mut invs = Vec::with_capacity(2);
-    if let Some(p) = inv_primary {
-        invs.push(p);
-    }
-    if let Some(a) = inv_alt
-        && !invs.contains(&a)
-    {
-        invs.push(a);
-    }
-    if invs.is_empty() {
-        report_trainer_notice("Cash & Bank", "Player inventory unavailable.", false);
-        return;
-    }
-
-    // 1. Locate live `CInventoryCurrencyItem` inside `[inv + 0x10]` SwissTable:
-    //    `[[item + 0x38] + 0x08] == currency_cash_hash`, `[item + 0x40] == slot_hash32`, `[item + 0x18] == balance_dollars: i64`.
-    let mut cash_items: Vec<(u64, u32, i64)> = Vec::new();
-    let mut reader = trainer::FastSafeReader::new();
-    for &inv in &invs {
-        let Some(inner) = reader.read::<u64>((inv + 0x10) as usize) else {
-            continue;
-        };
-        if inner < 0x10000 {
-            continue;
-        }
-        let (Some(groups), Some(table)) = (
-            reader.read::<u32>((inner + 0x60) as usize),
-            reader.read::<u64>((inner + 0x68) as usize),
-        ) else {
-            continue;
-        };
-        if groups == 0 || groups > 4096 || table < 0x10000 {
-            continue;
-        }
-        for g in 0..u64::from(groups) {
-            let g_addr = table + g * 0x190;
-            let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
-                break;
-            };
-            for (s, &c) in ctrl.iter().enumerate() {
-                if (c & 0x80) != 0 {
-                    continue;
-                }
-                let slot_addr = g_addr + 0x10 + (s as u64) * 0x18;
-                let Some(item_ptr) = reader.read::<u64>((slot_addr + 0x10) as usize) else {
-                    continue;
-                };
-                if item_ptr < 0x10000 {
-                    continue;
-                }
-                if let Some(meta) = reader.read::<u64>((item_ptr + 0x38) as usize)
-                    && meta > 0x10000
-                    && reader.read::<u32>((meta + 8) as usize) == Some(item_hash)
-                {
-                    let slot_h = reader.read::<u32>((item_ptr + 0x40) as usize).unwrap_or(0);
-                    let Some(val) = reader.read::<i64>((item_ptr + 0x18) as usize) else { continue };
-                    if !cash_items.iter().any(|&(p, _, _)| p == item_ptr) {
-                        cash_items.push((item_ptr, slot_h, val));
-                    }
-                }
-            }
-        }
-    }
-
-    if bank && rvas.cash_bank_slot == 0 {
-        report_trainer_notice("Cash & Bank", "Configure a verified bank account slot before depositing.", false);
-        return;
-    }
-    let primary = if bank { rvas.cash_bank_slot } else { rvas.cash_pocket_slot };
-    let aliases = if bank { [0, 0] } else { [rvas.cash_wallet_slot, 0x0606_76CB] };
-    let forbidden = if bank {
-        [rvas.cash_pocket_slot, rvas.cash_wallet_slot, 0x0606_76CB]
-    } else {
-        [rvas.cash_bank_slot, 0xA176_8710, 0]
-    };
-    let Some((item_ptr, slot_h, cur_val)) = choose_cash_item(&cash_items, primary, &aliases, &forbidden) else {
-        DIAG_LAST_CASH_TX.store(0, Ordering::Relaxed);
-        report_trainer_notice("Cash & Bank", "Requested account missing or ambiguous; no money written.", false);
-        refresh_cash_balances(base, rvas);
-        return;
-    };
-    write_cash_quantity(base, rvas, item_ptr, Some(slot_h), item_hash, cur_val, add_amount, bank);
-}
-
-fn write_cash_quantity(
-    base: u64, rvas: &RvaTable, item: u64, slot: Option<u32>, item_hash: u32,
-    before: i64, amount: i64, bank: bool,
-) {
-    let Some(next) = bounded_cash_balance(before, amount) else {
-        report_trainer_notice("Cash & Bank", "Invalid balance or account at supported limit.", false);
-        return;
-    };
-    let old_title = crate::wallet::read_balances(base);
-    if slot.is_none() && old_title.is_none() {
-        report_trainer_notice("Cash & Bank", "Title cash balance unavailable; no cash written.", false);
-        return;
-    }
-    let addr = (item + 0x18) as usize;
-    if crate::wallet::item_type(item) != Some(item_hash)
-        || slot.is_some_and(|s| trainer::safe_read::<u32>((item + 0x40) as usize) != Some(s))
-        || trainer::safe_read::<i64>(addr) != Some(before)
-        || !trainer::safe_write::<i64>(addr, next)
-        || trainer::safe_read::<i64>(addr) != Some(next)
-    {
-        report_trainer_notice("Cash & Bank", "Cash item changed or quantity write/readback failed.", false);
-        refresh_cash_balances(base, rvas);
-        return;
-    }
-    DIAG_LAST_CASH_TX.store(slot.unwrap_or(item_hash), Ordering::Relaxed);
-    let after_title = crate::wallet::read_balances(base);
-    if let (Some(old), Some(new)) = (old_title, after_title) {
-        let expected = next - before;
-        let delta = if bank { new.stash - old.stash } else { new.cash - old.cash };
-        let other_unchanged = if bank { new.cash == old.cash } else { new.stash == old.stash };
-        if delta == expected && other_unchanged && new.total - old.total == expected {
-            if crate::wallet::post_hud(base, new) {
-                report_trainer_notice("Cash & Bank", "Title balance verified; wallet HUD update issued.", true);
-            } else {
-                report_trainer_notice("Cash & Bank", "Balance verified; HUD update unavailable.", true);
-            }
-        } else {
-            report_trainer_notice("Cash & Bank", "Quantity changed, but title account delta did not match; inspect balances.", false);
-        }
-        tracing::info!(bank, before, next, delta, expected, "Cash account readback");
-    } else {
-        report_trainer_notice("Cash & Bank", "Item quantity verified; title balance/HUD not verified on this build.", true);
-    }
-    refresh_cash_balances(base, rvas);
-}
-
-fn bounded_cash_balance(before: i64, amount: i64) -> Option<i64> {
-    if !(0..crate::wallet::MAX_BALANCE).contains(&before) || amount <= 0 { return None; }
-    let next = before.saturating_add(amount).min(crate::wallet::MAX_BALANCE);
-    (next > before).then_some(next)
-}
-
-// Prefer a uniquely configured slot. Aliases may be used only when unambiguous,
-// never if they also identify the other account. Zero is not a valid slot hash.
-fn choose_cash_item(
-    items: &[(u64, u32, i64)],
-    primary: u32,
-    aliases: &[u32],
-    forbidden: &[u32],
-) -> Option<(u64, u32, i64)> {
-    let eligible = |slot: u32| slot != 0 && !forbidden.contains(&slot);
-    let unique = |slots: &[u32]| {
-        let mut matches = items.iter().copied().filter(|&(_, slot, value)| {
-            eligible(slot) && slots.contains(&slot) && value >= 0
-        });
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
-    };
-    if eligible(primary) && items.iter().any(|&(_, slot, _)| slot == primary) {
-        return unique(&[primary]);
-    }
-    unique(aliases)
 }
 
 /// Writes live Underglow Neon RGB to `[veh_shader_effect + veh_shader_neon_rgb]` (`+0x124`) & commits.
@@ -13319,14 +13105,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cash_balance_is_capped_and_never_decreased() {
-        assert_eq!(bounded_cash_balance(100, 25), Some(125));
-        assert_eq!(bounded_cash_balance(crate::wallet::MAX_BALANCE - 1, i64::MAX), Some(crate::wallet::MAX_BALANCE));
-        assert_eq!(bounded_cash_balance(crate::wallet::MAX_BALANCE, 100), None);
-        assert_eq!(bounded_cash_balance(-1, 100), None);
-    }
-
-    #[test]
     fn survival_refill_availability_does_not_substitute_health_for_focus_or_stamina() {
         let r = RvaTable { fn_ped_replenish_silent: 1, fn_ped_replenish_armor: 2, ..Default::default() };
         assert_eq!(survival_refill_available(&r), REFILL_HEALTH | REFILL_ARMOR);
@@ -13376,16 +13154,6 @@ mod tests {
         active = Arc::new(RvaTable { local_player_ped: 2, ..Default::default() });
         assert_eq!(tick.local_player_ped, 1);
         assert_eq!(active.local_player_ped, 2);
-    }
-
-    #[test]
-    fn cash_account_selection_never_uses_an_unrelated_or_ambiguous_slot() {
-        let pocket = (0x10000, 10, 100);
-        let bank = (0x20000, 20, 100);
-        assert_eq!(choose_cash_item(&[pocket, bank], 20, &[], &[10]), Some(bank));
-        assert_eq!(choose_cash_item(&[pocket], 20, &[], &[10]), None);
-        assert_eq!(choose_cash_item(&[bank, (0x30000, 20, 5)], 20, &[], &[10]), None);
-        assert_eq!(choose_cash_item(&[pocket], 0, &[10], &[10]), None);
     }
 
     #[test]
