@@ -1567,7 +1567,7 @@ pub fn set_weapon_damage_mult(mult: f32) {
 }
 
 pub fn set_veh_power_mult(mult: f32) {
-    VEH_POWER_MULT_BITS.store(mult.clamp(0.5, 10.0).to_bits(), Ordering::Relaxed);
+    if mult.is_finite() { VEH_POWER_MULT_BITS.store(mult.clamp(0.5, 10.0).to_bits(), Ordering::Relaxed); }
 }
 
 pub fn set_fun_gun_mode(mode: u32) {
@@ -2427,6 +2427,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if damage_teardown_pending() {
         return Err("Turn off One-Hit Kill and reset Damage Multiplier to 1x; resume gameplay for restoration.");
     }
+    if grip_teardown_pending() {
+        return Err("Reset Grip Multiplier to 1x and disable Drift; resume gameplay for release.");
+    }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ch) = cam_guard.as_mut() {
@@ -2690,7 +2693,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_ex_teardown = DETACHED_CAM_SEEDED.load(Ordering::Relaxed)
         || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
-    let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
+    let need_custom_grip = grip_requested() || GRIP_TRACKED.load(Ordering::Acquire);
     let need_visibility = tick % 5 == 0 && (visibility_requested(loops, loops_ex) || VISIBILITY_TRACKED.load(Ordering::Acquire));
     let need_local_freeze = local_freeze_requested(loops) || LOCAL_FREEZE_TRACKED.load(Ordering::Acquire);
 
@@ -2964,26 +2967,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     if loops_ex != 0 {
         step_extended_loops_v11(base, &rvas, loops_ex, tick, menu_open);
     }
-    // 5d. Maintain custom vehicle tire grip multiplier across physics ticks when active (`!= 1.0x`)!
-    // Uses pure SEH-safe `CVehicleWheelComp` axle writes + `[veh_engine_comp + 0x444]` override float.
-    let custom_grip_bits = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed);
-    if custom_grip_bits != 0
-        && let Some(veh) = active_or_last_vehicle(base, &rvas)
-    {
-        let mult = f32::from_bits(custom_grip_bits);
-        let wc = record_veh_wheel_comp(base, &rvas, veh);
-        write_vehicle_axle_grip(wc, mult);
-        if rvas.fn_get_veh_engine_comp != 0
-            && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-        {
-            let get_eng: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
-            let eng = get_eng(ent_id);
-            if eng > 0x10000 {
-                DIAG_VEH_ENGINE_COMP.store(eng, Ordering::Relaxed);
-                let _ = trainer::safe_write::<f32>((eng + 0x444) as usize, mult);
-            }
-        }
+    // Continue cleanup even when the last grip/drift request has been disabled.
+    if grip_requested() || GRIP_TRACKED.load(Ordering::Acquire) {
+        step_owned_grip(base, &rvas, native_epoch);
     }
     // 5e. Maintain Vehicle Radio Mute across vehicle ticks:
     //     both engine bit 0 (`[veh_engine_comp + 0x228] & 1`) AND native audio comp mute (`[audio_comp + 0x669] bit 0 = 0`)!
@@ -8166,6 +8152,8 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
 }
 
 fn step_veh_power_boost(base: u64, rvas: &RvaTable) {
+    if local_freeze_teardown_pending() || photo_freeze_active()
+        || LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_FREEZE_WORLD != 0 { return; }
     let mult = f32::from_bits(VEH_POWER_MULT_BITS.load(Ordering::Relaxed));
     if mult <= 1.05 {
         return;
@@ -8173,9 +8161,8 @@ fn step_veh_power_boost(base: u64, rvas: &RvaTable) {
     if !input_accel_held() {
         return; // W or Xbox RT
     }
-    let Some(veh) = read_current_vehicle(base, rvas) else {
-        return;
-    };
+    let Some(id) = read_current_vehicle(base, rvas).and_then(|ptr| EntityIdentity::capture(base, rvas, ptr)).filter(|id| id.kind == 2) else { return; };
+    let veh = id.ptr;
     let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
         return;
     };
@@ -8186,7 +8173,9 @@ fn step_veh_power_boost(base: u64, rvas: &RvaTable) {
         let max_spd = f32::from_bits(VEH_MAX_SPEED_BITS.load(Ordering::Relaxed)).clamp(20.0, 220.0);
         let extra = (mult - 1.0).clamp(0.0, 9.0);
         let speed = (18.0 + extra * 14.0).min(max_spd);
-        set_entity_velocity_native(base, rvas, veh, [nx * speed, ny * speed, 0.0]);
+        if speed.is_finite() && id.is_live(base, rvas) && read_current_vehicle(base, rvas) == Some(veh) {
+            set_entity_velocity_native(base, rvas, veh, [nx * speed, ny * speed, 0.0]);
+        }
     }
 }
 
@@ -11753,79 +11742,261 @@ fn apply_vehicle_bulletproof_tires(base: u64, rvas: &RvaTable, bulletproof: bool
     }
 }
 
-/// Helper: writes `[base_grip * mult; 4]` onto every axle block (`+0x60..+0x70`) in `CVehicleWheelComp`.
-fn write_vehicle_axle_grip(wc: u64, mult: f32) {
-    if wc > 0x10000
-        && let (Some(axle_cnt), Some(axle_arr)) = (
-            trainer::safe_read::<i32>((wc + 0x64) as usize),
-            trainer::safe_read::<u64>((wc + 0x68) as usize),
-        )
-        && axle_cnt > 0
-        && axle_cnt <= 16
-        && axle_arr > 0x10000
-    {
-        for i in 0..(axle_cnt as u64) {
-            if let Some(axle) = trainer::safe_read::<u64>((axle_arr + i * 8) as usize)
-                && axle > 0x10000
-                && let Some(base_grip) = trainer::safe_read::<f32>((axle + 0x3c) as usize)
-                && base_grip.is_finite()
-                && base_grip > 0.001
-            {
-                let v = base_grip * mult;
-                let _ = trainer::safe_write::<[f32; 4]>((axle + 0x60) as usize, [v; 4]);
+// Existing CVehicleWheelComp/axle and engine layouts. Do not mix the
+// native grip-mult setter with these writes: its other side effects have
+// no verified getter. Capture exact words before changing either component.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GripLayout {
+    wheel: u64,
+    engine: u64,
+    array: u64,
+    axles: Vec<u64>,
+}
+
+#[derive(Debug)]
+struct GripOverride {
+    actor: TrackedActor,
+    layout: GripLayout,
+    axle_original: Vec<[u32; 4]>,
+    engine_original: u32,
+}
+
+struct GripState {
+    custom: Option<GripOverride>,
+    drift: Option<TrackedActor>,
+    error: Option<&'static str>,
+}
+
+static GRIP_STATE: Mutex<GripState> = Mutex::new(GripState { custom: None, drift: None, error: None });
+static GRIP_TRACKED: AtomicBool = AtomicBool::new(false);
+static DRIFT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn grip_requested() -> bool {
+    VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Acquire) != 0
+        || DRIFT_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn grip_teardown_pending() -> bool {
+    is_installed() && (grip_requested() || GRIP_TRACKED.load(Ordering::Acquire)
+        || GRIP_STATE.try_lock().is_err())
+}
+
+pub fn grip_status() -> String {
+    let Ok(s) = GRIP_STATE.try_lock() else { return "Busy".into(); };
+    if s.custom.is_none() && s.drift.is_none() && !grip_requested() { return "Idle".into(); }
+    if let Some(reason) = s.error { return reason.into(); }
+    if let Some(rec) = s.custom.as_ref() { return format!("{} axle baseline(s) tracked", rec.layout.axles.len()); }
+    if s.drift.is_some() { "Drift request issued".into() } else { "Waiting for vehicle".into() }
+}
+
+fn grip_layout(base: u64, rvas: &RvaTable, actor: TrackedActor) -> Result<GripLayout, &'static str> {
+    if actor.identity.kind != 2 || !actor.is_live(base, rvas) { return Err("Grip actor unavailable"); }
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let get_wheel: extern "system" fn(u32) -> u64 = unsafe {
+        std::mem::transmute(check(rvas.fn_get_veh_wheel_comp).ok_or("Wheel component getter unavailable")?)
+    };
+    let get_engine: extern "system" fn(u32) -> u64 = unsafe {
+        std::mem::transmute(check(rvas.fn_get_veh_engine_comp).ok_or("Engine component getter unavailable")?)
+    };
+    let wheel = get_wheel(actor.identity.entity_id);
+    let engine = get_engine(actor.identity.entity_id);
+    if wheel <= 0x10000 || engine <= 0x10000 { return Err("Grip components unavailable"); }
+    let count = trainer::safe_read::<i32>((wheel + 0x64) as usize).ok_or("Axle count unavailable")?;
+    let array = trainer::safe_read::<u64>((wheel + 0x68) as usize).ok_or("Axle array unavailable")?;
+    if !(1..=16).contains(&count) || array <= 0x10000 { return Err("Unsupported axle layout"); }
+    let mut axles = Vec::with_capacity(count as usize);
+    for i in 0..count as u64 {
+        let axle = trainer::safe_read::<u64>((array + i * 8) as usize).filter(|&p| p > 0x10000)
+            .ok_or("Axle pointer unavailable")?;
+        if axles.contains(&axle) { return Err("Duplicate axle pointer"); }
+        axles.push(axle);
+    }
+    if !actor.is_live(base, rvas) || get_wheel(actor.identity.entity_id) != wheel
+        || get_engine(actor.identity.entity_id) != engine
+    { return Err("Grip components changed"); }
+    Ok(GripLayout { wheel, engine, array, axles })
+}
+
+fn same_grip_axle(old: &GripLayout, current: &GripLayout, index: usize) -> bool {
+    old.wheel == current.wheel && old.array == current.array
+        && old.axles.get(index).is_some_and(|p| current.axles.get(index) == Some(p))
+}
+
+fn grip_axle_matches(layout: &GripLayout, index: usize) -> bool {
+    trainer::safe_read::<u64>((layout.wheel + 0x68) as usize) == Some(layout.array)
+        && trainer::safe_read::<i32>((layout.wheel + 0x64) as usize) == Some(layout.axles.len() as i32)
+        && layout.axles.get(index).is_some_and(|&p| {
+            trainer::safe_read::<u64>((layout.array + index as u64 * 8) as usize) == Some(p)
+        })
+}
+
+fn write_grip_word(addr: usize, wanted: u32) -> Result<(), &'static str> {
+    let current = trainer::safe_read::<u32>(addr).ok_or("Grip engine word unreadable")?;
+    if current != wanted && (!trainer::safe_write::<u32>(addr, wanted)
+        || trainer::safe_read::<u32>(addr) != Some(wanted))
+    { return Err("Grip engine readback mismatch"); }
+    Ok(())
+}
+
+fn write_grip_axle(layout: &GripLayout, i: usize, wanted: [u32; 4]) -> Result<(), &'static str> {
+    if !grip_axle_matches(layout, i) { return Err("Axle topology changed"); }
+    let addr = (layout.axles[i] + 0x60) as usize;
+    let current = trainer::safe_read::<[u32; 4]>(addr).ok_or("Axle grip words unreadable")?;
+    if current != wanted && (!trainer::safe_write::<[u32; 4]>(addr, wanted)
+        || trainer::safe_read::<[u32; 4]>(addr) != Some(wanted))
+    { return Err("Axle grip readback mismatch"); }
+    Ok(())
+}
+
+fn capture_grip(base: u64, rvas: &RvaTable, actor: TrackedActor, layout: GripLayout) -> Result<GripOverride, &'static str> {
+    let engine_original = trainer::safe_read::<u32>((layout.engine + 0x444) as usize)
+        .filter(|&b| f32::from_bits(b).is_finite()).ok_or("Engine grip baseline unavailable")?;
+    let mut axle_original = Vec::with_capacity(layout.axles.len());
+    for (i, &axle) in layout.axles.iter().enumerate() {
+        if !grip_axle_matches(&layout, i) { return Err("Axle topology changed during capture"); }
+        let words = trainer::safe_read::<[u32; 4]>((axle + 0x60) as usize)
+            .filter(|w| w.iter().all(|&b| f32::from_bits(b).is_finite()))
+            .ok_or("Axle grip baseline unavailable")?;
+        axle_original.push(words);
+    }
+    if grip_layout(base, rvas, actor)? != layout { return Err("Grip topology changed during capture"); }
+    Ok(GripOverride { actor, layout, axle_original, engine_original })
+}
+
+fn restore_grip(base: u64, rvas: &RvaTable, old: &GripOverride, current: &GripLayout) -> Result<(), &'static str> {
+    if grip_layout(base, rvas, old.actor)? != *current { return Err("Grip topology changed before release"); }
+    // Never apply old values to replaced components or axle slots.
+    for (i, &words) in old.axle_original.iter().enumerate() {
+        if same_grip_axle(&old.layout, current, i) {
+            if !old.actor.is_live(base, rvas) { return Err("Grip actor changed during release"); }
+            write_grip_axle(current, i, words)?;
+        }
+    }
+    if old.layout.engine == current.engine {
+        if !old.actor.is_live(base, rvas) { return Err("Grip actor changed during release"); }
+        write_grip_word((current.engine + 0x444) as usize, old.engine_original)?;
+    }
+    Ok(())
+}
+
+fn maintain_grip(base: u64, rvas: &RvaTable, record: &GripOverride, mult: f32, layout: &GripLayout) -> Result<(), &'static str> {
+    if &record.layout != layout || !record.actor.is_live(base, rvas) { return Err("Grip topology changed before write"); }
+    // Read every desired value before any writes to avoid a partial update
+    // caused by an unreadable or non-finite base-grip field.
+    let mut wanted = Vec::with_capacity(layout.axles.len());
+    for (i, &axle) in layout.axles.iter().enumerate() {
+        if !grip_axle_matches(layout, i) { return Err("Axle topology changed"); }
+        let base_grip = trainer::safe_read::<f32>((axle + 0x3c) as usize)
+            .filter(|v| v.is_finite() && *v > 0.001).ok_or("Base grip unavailable")?;
+        let scaled = base_grip * mult;
+        if !scaled.is_finite() { return Err("Invalid scaled grip"); }
+        wanted.push([scaled.to_bits(); 4]);
+    }
+    for (i, words) in wanted.into_iter().enumerate() {
+        if !record.actor.is_live(base, rvas) { return Err("Grip actor changed during write"); }
+        write_grip_axle(layout, i, words)?;
+    }
+    if !record.actor.is_live(base, rvas) { return Err("Grip actor changed during write"); }
+    write_grip_word((layout.engine + 0x444) as usize, mult.to_bits())
+}
+
+fn reconcile_grip(base: u64, rvas: &RvaTable, slot: &mut Option<GripOverride>,
+    target: Option<TrackedActor>, desired: Option<f32>) -> Result<(), &'static str>
+{
+    let mut resolved = None;
+    if let Some(old) = slot.as_ref() {
+        if !old.actor.is_live(base, rvas) {
+            *slot = None;
+        } else {
+            let current = grip_layout(base, rvas, old.actor)?;
+            if target != Some(old.actor) || desired.is_none() || old.layout != current {
+                restore_grip(base, rvas, old, &current)?;
+                *slot = None;
+            } else {
+                resolved = Some(current);
             }
         }
     }
+    let (Some(actor), Some(mult)) = (target, desired) else { return Ok(()); };
+    let layout = match resolved { Some(v) => v, None => grip_layout(base, rvas, actor)? };
+    if slot.is_none() {
+        *slot = Some(capture_grip(base, rvas, actor, layout.clone())?);
+    }
+    let record = slot.as_ref().ok_or("Grip baseline unavailable")?;
+    DIAG_VEH_WHEEL_COMP.store(layout.wheel, Ordering::Relaxed);
+    DIAG_VEH_ENGINE_COMP.store(layout.engine, Ordering::Relaxed);
+    maintain_grip(base, rvas, record, mult, &layout)
 }
 
-/// Toggles Low-Grip / Drift Tires via native `SET_VEHICLE_REDUCE_GRIP(&veh_h, drift_on)`.
-fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    if drift_on {
-        VEH_GRIP_MULT_OVERRIDE_BITS.store(0, Ordering::Relaxed);
-    }
-    let wc = record_veh_wheel_comp(base, rvas, veh);
-    if rvas.fn_veh_set_reduce_grip != 0
-        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
-    {
-        let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_set_reduce_grip) as usize) };
-        set_drift(&vh, u8::from(drift_on));
-    }
-    if !drift_on {
-        write_vehicle_axle_grip(wc, 1.0);
-    }
+fn issue_drift(base: u64, rvas: &RvaTable, actor: TrackedActor, enabled: bool) -> Result<(), &'static str> {
+    if actor.identity.kind != 2 || !actor.is_live(base, rvas) { return Err("Drift actor unavailable"); }
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let addr = check(rvas.fn_veh_set_reduce_grip).ok_or("Reduce-grip setter unavailable")?;
+    if check(rvas.fn_get_script_handle_for_entity).is_none() { return Err("Vehicle handle getter unavailable"); }
+    let handle = get_entity_script_handle(base, rvas, actor.identity.ptr).ok_or("Vehicle script handle unavailable")?;
+    if !actor.is_live(base, rvas) { return Err("Drift actor changed"); }
+    let set: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe { std::mem::transmute(addr) };
+    set(&handle, u8::from(enabled));
+    Ok(()) // No original-state getter or native result.
 }
 
-/// Sets custom tire grip multiplier (`0.25x` super drift .. `2.50x` super grip) on every axle block
-/// of `CVehicleWheelComp` (`+0x64/+0x68` -> `[axle+0x60..+0x70] = [base_grip * mult; 4]`) + native
-/// `[veh_engine_comp + 0x444]` hook, persisted per-tick while `mult != 1.0` so physics recovery never overwrites it!
-fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
+fn reconcile_drift(base: u64, rvas: &RvaTable, slot: &mut Option<TrackedActor>, target: Option<TrackedActor>) -> Result<(), &'static str> {
+    if let Some(old) = *slot {
+        if !old.is_live(base, rvas) { *slot = None; }
+        else if target != Some(old) {
+            issue_drift(base, rvas, old, false)?;
+            *slot = None;
+        }
+    }
+    if slot.is_none() && let Some(actor) = target {
+        issue_drift(base, rvas, actor, true)?;
+        *slot = Some(actor);
+    }
+    Ok(())
+}
+
+fn step_owned_grip(base: u64, rvas: &RvaTable, epoch: u64) {
+    if !is_installed() || epoch != crate::native_fitness::configuration_epoch() { return; }
+    let Ok(mut state) = GRIP_STATE.try_lock() else { return; };
+    GRIP_TRACKED.store(true, Ordering::Release);
+    let bits = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Acquire);
+    let mult = f32::from_bits(bits);
+    let custom = (bits != 0 && mult.is_finite() && (0.1..=3.0).contains(&mult)).then_some(mult);
+    let drift = DRIFT_REQUESTED.load(Ordering::Acquire) && custom.is_none();
+    let target = if custom.is_some() || drift { actor_alpha_target(base, rvas, 2, epoch) } else { None };
+    // Finish releasing one mode before acquiring the other.
+    let result = if drift {
+        reconcile_grip(base, rvas, &mut state.custom, None, None)
+            .and_then(|_| reconcile_drift(base, rvas, &mut state.drift, target))
+    } else {
+        reconcile_drift(base, rvas, &mut state.drift, None)
+            .and_then(|_| reconcile_grip(base, rvas, &mut state.custom, target, custom))
     };
+    let error = result.err();
+    if error != state.error {
+        if let Some(reason) = error { report_trainer_notice("Vehicle Grip", reason, false); }
+        state.error = error;
+    }
+    GRIP_TRACKED.store(state.custom.is_some() || state.drift.is_some(), Ordering::Release);
+}
+
+fn apply_vehicle_drift_mode(_base: u64, _rvas: &RvaTable, drift_on: bool) {
+    if drift_on && VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Acquire) != 0 {
+        report_trainer_notice("Vehicle Grip", "Reset Grip Multiplier to 1x before enabling Drift.", false);
+        return;
+    }
+    DRIFT_REQUESTED.store(drift_on, Ordering::Release);
+}
+
+fn apply_vehicle_grip_mult(_base: u64, _rvas: &RvaTable, mult: f32) {
+    if !mult.is_finite() { return; }
     let clamped = mult.clamp(0.1, 3.0);
     let is_default = (clamped - 1.0).abs() < 0.01;
-    VEH_GRIP_MULT_OVERRIDE_BITS.store(
-        if is_default { 0 } else { clamped.to_bits() },
-        Ordering::Relaxed,
-    );
-    let wc = record_veh_wheel_comp(base, rvas, veh);
-    if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
-        if rvas.fn_veh_set_reduce_grip != 0 {
-            let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_reduce_grip) as usize) };
-            set_drift(&vh, 0);
-        }
-        if rvas.fn_veh_set_grip_mult != 0 {
-            let set_grip: extern "system" fn(*const trainer::ScriptHandle, f32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_grip_mult) as usize) };
-            set_grip(&vh, if is_default { -1.0 } else { clamped });
-        }
+    if !is_default && DRIFT_REQUESTED.load(Ordering::Acquire) {
+        report_trainer_notice("Vehicle Grip", "Turn off Drift before applying custom grip.", false);
+        return;
     }
-    write_vehicle_axle_grip(wc, clamped);
+    VEH_GRIP_MULT_OVERRIDE_BITS.store(if is_default { 0 } else { clamped.to_bits() }, Ordering::Release);
 }
 
 fn apply_vehicle_stunt(base: u64, rvas: &RvaTable, kind: u8) {
@@ -14503,6 +14674,22 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn grip_restore_requires_matching_component_and_axle_slot() {
+        let layout = GripLayout { wheel: 1, engine: 2, array: 3, axles: vec![4, 5] };
+        let mut current = layout.clone();
+        assert!(same_grip_axle(&layout, &current, 0));
+        current.axles[1] = 6;
+        assert!(same_grip_axle(&layout, &current, 0));
+        assert!(!same_grip_axle(&layout, &current, 1));
+        assert!(!same_grip_axle(&layout, &current, 2));
+        current.array = 7;
+        assert!(!same_grip_axle(&layout, &current, 0));
+        current = layout.clone();
+        current.wheel = 8;
+        assert!(!same_grip_axle(&layout, &current, 0));
     }
 
     #[test]
