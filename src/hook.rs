@@ -568,26 +568,7 @@ struct SpoonerState {
     hud: SpoonerHudInfo,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PendingPropSpawn {
-    hash64: u64,
-    token: u32,
-    dynamic: bool,
-    invincible: bool,
-    retries_left: u32,
-}
-
-#[derive(Clone, Debug)]
-struct PendingPropLocate {
-    hash64: u64,
-    spawn_pos: [f32; 3],
-    dynamic: bool,
-    invincible: bool,
-    pre_existing: Vec<u64>,
-    retries_left: u32,
-}
-
-// A scene entry owns its metadata until the corresponding object is located.
+// All object requests share one loader. Saved metadata stays with its own request.
 const MAX_SCENE_ENTITIES: usize = 128;
 const SCENE_LOCATE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -609,6 +590,7 @@ struct SceneLoadState {
     failed: usize,
     skipped: usize,
     total: usize,
+    ordinary: bool,
     uncertain: bool,
 }
 
@@ -982,8 +964,6 @@ static HAS_WAYPOINT_RESULT: AtomicBool = AtomicBool::new(false);
 static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
 static PENDING_WEP_EQUIP: Mutex<Option<PendingWeaponEquip>> = Mutex::new(None);
-static PENDING_PROP_SPAWN: Mutex<Option<PendingPropSpawn>> = Mutex::new(None);
-static PENDING_PROP_LOCATE: Mutex<Option<PendingPropLocate>> = Mutex::new(None);
 static PENDING_PED_SPAWN: Mutex<Option<PendingPedSpawn>> = Mutex::new(None);
 static PED_SPAWN_QUEUE: Mutex<VecDeque<QueuedPedSpawn>> = Mutex::new(VecDeque::new());
 static HAS_PED_SPAWN_QUEUE: AtomicBool = AtomicBool::new(false);
@@ -1029,8 +1009,6 @@ static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_SPAWN: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_VEH_DROP: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_WEP_EQUIP: AtomicBool = AtomicBool::new(false);
-static HAS_PENDING_PROP: AtomicBool = AtomicBool::new(false);
-static HAS_PENDING_PROP_LOCATE: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_PED: AtomicBool = AtomicBool::new(false);
 static HAS_WEAPON_QUEUE: AtomicBool = AtomicBool::new(false);
 static LOOP_MASK: AtomicU64 = AtomicU64::new(0);
@@ -1688,10 +1666,9 @@ pub fn meteors_dropped_count() -> u64 {
 }
 
 pub fn spooner_hud_snapshot() -> SpoonerHudInfo {
-    SPOONER_STATE
-        .try_lock()
-        .map(|s| s.hud)
-        .unwrap_or_default()
+    let mut hud = SPOONER_STATE.try_lock().map(|s| s.hud).unwrap_or_default();
+    hud.pending_spawn = scene_load_busy();
+    hud
 }
 
 /// Queues a batch of `(weapon_hash32, award_hash32, ammo_award_hash32)` triples to be granted smoothly (4 per main-thread tick).
@@ -2389,7 +2366,7 @@ pub fn uninstall() -> Result<(), &'static str> {
         return Err("Model streaming or swap pending; resume gameplay before disabling the hook.");
     }
     if scene_load_busy() {
-        return Err("Spooner scene loading; resume gameplay until the pending request finishes.");
+        return Err("Spooner object request pending; resume gameplay until it finishes.");
     }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2416,8 +2393,6 @@ pub fn uninstall() -> Result<(), &'static str> {
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
     HAS_PENDING_VEH_DROP.store(false, Ordering::Relaxed);
     HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
-    HAS_PENDING_PROP.store(false, Ordering::Relaxed);
-    HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
     HAS_PENDING_PED.store(false, Ordering::Relaxed);
     HAS_WEAPON_QUEUE.store(false, Ordering::Relaxed);
     HAS_TEXT_RESOLVE.store(false, Ordering::Relaxed);
@@ -2428,12 +2403,6 @@ pub fn uninstall() -> Result<(), &'static str> {
         *p = None;
     }
     if let Ok(mut p) = PENDING_WEP_EQUIP.lock() {
-        *p = None;
-    }
-    if let Ok(mut p) = PENDING_PROP_SPAWN.lock() {
-        *p = None;
-    }
-    if let Ok(mut p) = PENDING_PROP_LOCATE.lock() {
         *p = None;
     }
     if let Ok(mut p) = PENDING_PED_SPAWN.lock() {
@@ -2589,8 +2558,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_spawn = HAS_PENDING_SPAWN.load(Ordering::Relaxed);
     let pending_veh_drop = HAS_PENDING_VEH_DROP.load(Ordering::Relaxed);
     let pending_wep_equip = HAS_PENDING_WEP_EQUIP.load(Ordering::Relaxed);
-    let pending_prop = HAS_PENDING_PROP.load(Ordering::Relaxed);
-    let pending_locate = HAS_PENDING_PROP_LOCATE.load(Ordering::Relaxed);
     let pending_ped = HAS_PENDING_PED.load(Ordering::Relaxed);
     let pending_ped_q = HAS_PED_SPAWN_QUEUE.load(Ordering::Relaxed);
     let pending_escort = HAS_PENDING_ESCORT.load(Ordering::Relaxed);
@@ -2678,8 +2645,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_spawn_retry = pending_spawn && (tick % 5 == 0);
     let need_veh_drop = pending_veh_drop;
     let need_wep_equip = pending_wep_equip && (tick % 2 == 0);
-    let need_prop_retry = pending_prop && (tick % 5 == 0);
-    let need_prop_locate = pending_locate && (tick % 4 == 0);
     let need_ped_retry = pending_ped && (tick % 5 == 0);
     let need_ped_queue = pending_ped_q && !pending_ped && (tick % 6 == 0);
     let need_escort = pending_escort && (tick % 4 == 0);
@@ -2694,8 +2659,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_spawn_retry
         && !need_veh_drop
         && !need_wep_equip
-        && !need_prop_retry
-        && !need_prop_locate
         && !need_ped_retry
         && !need_ped_queue
         && !need_escort
@@ -2800,12 +2763,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
     if need_veh_drop {
         step_pending_veh_drop(base, &rvas);
-    }
-    if need_prop_retry {
-        step_pending_prop_spawn(base, &rvas);
-    }
-    if need_prop_locate {
-        step_pending_prop_locate(base, &rvas);
     }
     if need_scene {
         step_scene_load(base, &rvas, native_epoch);
@@ -6545,100 +6502,18 @@ fn start_prop_spawn(
     dynamic: bool,
     invincible: bool,
 ) {
-    if hash64 == 0
-        || rvas.fn_get_model_id_from_hash64 == 0
-        || rvas.fn_request_model_by_id == 0
-        || rvas.fn_has_model_loaded == 0
-        || rvas.fn_object_params_init == 0
-        || rvas.fn_create_object_direct == 0
-    {
-        return;
-    }
-    // Never replace an accepted streaming/locate request with another prop.
-    if scene_load_busy() || HAS_PENDING_PROP.load(Ordering::Acquire)
-        || HAS_PENDING_PROP_LOCATE.load(Ordering::Acquire)
-    {
-        report_trainer_notice("Object Spooner", "A prop or scene request is already pending.", false);
-        return;
-    }
-
-    let model_id = resolve_model_id_any(base, rvas, hash64);
-    DIAG_LAST_PROP_MODEL_ID.store(model_id, Ordering::Relaxed);
-    if (model_id & 0x3F_FFFF) == 0x3F_FFFF {
-        DIAG_LAST_PROP_LOADED.store(0, Ordering::Relaxed);
-        return;
-    }
-
-    // `create_object_direct` handles its own async object model streaming internally (matching
-    // native `CREATE_OBJECT`, which does NOT gate on `request_model_by_id` first!).
-    DIAG_LAST_PROP_LOADED.store(1, Ordering::Relaxed);
-    finish_prop_spawn(base, rvas, hash64, model_id, dynamic, invincible);
-}
-
-fn step_pending_prop_spawn(base: u64, rvas: &RvaTable) {
-    let mut job = match PENDING_PROP_SPAWN.try_lock() {
-        Ok(mut g) => match g.take() {
-            Some(j) => j,
-            None => {
-                HAS_PENDING_PROP.store(false, Ordering::Relaxed);
-                return;
-            }
-        },
-        Err(_) => return,
-    };
-    if rvas.fn_has_model_loaded == 0 || job.retries_left == 0 {
-        release_str_request(base, rvas, &mut job.token);
-        HAS_PENDING_PROP.store(false, Ordering::Relaxed);
-        if let Ok(mut s) = SPOONER_STATE.try_lock() {
-            s.hud.pending_spawn = false;
-        }
-        return;
-    }
-
-    // ONLY poll `has_model_loaded(&job.token)` — NEVER re-call `request_model_by_id` (which zeros token)!
-    let has_loaded: extern "system" fn(*const u32) -> u8 =
-        unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
-    let loaded = has_loaded(&job.token);
-    DIAG_LAST_PROP_LOADED.store(u32::from(loaded), Ordering::Relaxed);
-    if loaded != 0 {
-        HAS_PENDING_PROP.store(false, Ordering::Relaxed);
-        let model_id = resolve_model_id_any(base, rvas, job.hash64);
-        finish_prop_spawn(base, rvas, job.hash64, model_id, job.dynamic, job.invincible);
-        release_str_request(base, rvas, &mut job.token);
-    } else {
-        job.retries_left -= 1;
-        if job.retries_left > 0 {
-            if let Ok(mut g) = PENDING_PROP_SPAWN.try_lock() {
-                *g = Some(job);
-            } else {
-                release_str_request(base, rvas, &mut job.token);
-                HAS_PENDING_PROP.store(false, Ordering::Relaxed);
-            }
-        } else {
-            release_str_request(base, rvas, &mut job.token);
-            HAS_PENDING_PROP.store(false, Ordering::Relaxed);
-            if let Ok(mut s) = SPOONER_STATE.try_lock() {
-                s.hud.pending_spawn = false;
-            }
-        }
-    }
-}
-
-fn finish_prop_spawn(
-    base: u64,
-    rvas: &RvaTable,
-    hash64: u64,
-    model_id: u32,
-    dynamic: bool,
-    invincible: bool,
-) {
-    if rvas.fn_object_params_init == 0 || rvas.fn_create_object_direct == 0 {
+    // No model resolution/creation here. Ordinary spawns and scene props use
+    // the same serialized request, including the unresolved-request barrier.
+    if scene_load_busy() {
+        report_trainer_notice("Object Spooner", "An object request is already pending.", false);
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
+        report_trainer_notice("Object Spooner", "No live player for prop placement.", false);
         return;
     };
     let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        report_trainer_notice("Object Spooner", "Player transform unavailable.", false);
         return;
     };
     let spawn_pos = if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_SPOONER_MODE) != 0
@@ -6650,194 +6525,22 @@ fn finish_prop_spawn(
             (cp[2] + cf[2] * 6.5).max(pos[2] - 0.5),
         ]
     } else {
-        // Prefer camera horizontal look direction so props ALWAYS materialize in front of what you see!
         let (dx, dy) = trainer::read_camera_mat34(base, rvas)
             .map(|(_, cf, _, _)| (cf[0], cf[1]))
             .filter(|&(x, y)| x.hypot(y) > 0.05)
             .unwrap_or((fwd[0], fwd[1]));
         let len = dx.hypot(dy).max(0.001);
-        [
-            pos[0] + (dx / len) * 3.2,
-            pos[1] + (dy / len) * 3.2,
-            pos[2] + 0.35,
-        ]
+        [pos[0] + dx / len * 3.2, pos[1] + dy / len * 3.2, pos[2] + 0.35]
     };
-
-    // Snapshot any pre-existing `CObject*` of the same model within 8.5m BEFORE creating our
-    // new prop so `try_attach_spawned_prop` NEVER hijacks an existing static world prop!
-    let pre_existing =
-        trainer::collect_objects_in_pool_by_hash(base, rvas, spawn_pos, 8.5, hash64);
-
-    // Direct scrThread-free `CObjectCreationParams` + `CObjectPopulation::CreateObject`:
-    // Zero `scrThread` TLS usage, 16-byte-aligned params, valid identity 3x4 basis matrix at
-    // `+0x00..+0x40` (matching native `CREATE_OBJECT`), & zeroed 32-byte callback slots!
-    let mut params = trainer::ObjectCreationParams::default();
-    let init_params: extern "system" fn(*mut trainer::ObjectCreationParams, u64, u32) -> *mut u8 =
-        unsafe { std::mem::transmute((base + rvas.fn_object_params_init) as usize) };
-    let _ = init_params(&mut params, hash64, 5);
-    // Write identity orthonormal basis `[right=(1,0,0,0), fwd=(0,1,0,0), up=(0,0,1,0)]` at `+0x00..+0x30`
-    // and world XYZ at `+0x30..+0x40`, local non-network flag `2` at `+0x40`, and resolved `model_id` at `+0x4c`.
-    let one_b = 1.0f32.to_le_bytes();
-    params.raw[0x00..0x30].fill(0);
-    params.raw[0x00..0x04].copy_from_slice(&one_b);
-    params.raw[0x14..0x18].copy_from_slice(&one_b);
-    params.raw[0x28..0x2c].copy_from_slice(&one_b);
-    params.raw[0x30..0x34].copy_from_slice(&spawn_pos[0].to_le_bytes());
-    params.raw[0x34..0x38].copy_from_slice(&spawn_pos[1].to_le_bytes());
-    params.raw[0x38..0x3c].copy_from_slice(&spawn_pos[2].to_le_bytes());
-    params.raw[0x3c..0x40].copy_from_slice(&0.0f32.to_le_bytes());
-    params.raw[0x40] = 2;
-    if (model_id & 0x3F_FFFF) != 0x3F_FFFF {
-        params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
-    }
-    // Leave owning `scrThreadId` at `+0x6c..+0x70` zeroed (as initialized by `object_params_init`):
-    // non-zero fake IDs make the background object worker look up a bogus `scrThread` and AV!
-    params.raw[0x6c..0x70].fill(0);
-    // Set dynamic/physics flag bits at `+0x91`/`+0x92`.
-    params.raw[0x91] |= 1;
-    let mut b92 = params.raw[0x92] & 0xf6;
-    if dynamic {
-        b92 |= 1;
-    }
-    params.raw[0x92] = b92;
-
-    let z0 = [0u64; 4];
-    let z1 = [0u64; 4];
-    let z2 = [0u64; 4];
-    let z3 = [0u64; 4];
-    let create_direct: extern "system" fn(
-        *mut trainer::ObjectCreationParams,
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
-    ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
-    let req_id = create_direct(&mut params, &z0, &z1, &z2, &z3);
-    DIAG_LAST_PROP_REQ.store(req_id as u32, Ordering::Relaxed);
-
-    if req_id != -1 {
-        // Direct async object creation accepted: locate the newly spawned `CObject*` in `g_ObjectPool`!
-        if !try_attach_spawned_prop(base, rvas, hash64, spawn_pos, dynamic, invincible, &pre_existing)
-            && let Ok(mut p) = PENDING_PROP_LOCATE.try_lock()
-        {
-            *p = Some(PendingPropLocate {
-                hash64,
-                spawn_pos,
-                dynamic,
-                invincible,
-                pre_existing,
-                retries_left: 24,
-            });
-            HAS_PENDING_PROP_LOCATE.store(true, Ordering::Release);
-        }
-    } else if let Ok(mut s) = SPOONER_STATE.try_lock() {
-        s.hud.pending_spawn = false;
-    }
-}
-
-fn try_attach_spawned_prop(
-    base: u64,
-    rvas: &RvaTable,
-    hash64: u64,
-    spawn_pos: [f32; 3],
-    dynamic: bool,
-    invincible: bool,
-    pre_existing: &[u64],
-) -> bool {
-    let Ok(mut s) = SPOONER_STATE.try_lock() else {
-        return false;
+    let saved = trainer::SavedSpoonerEntity {
+        kind: 0, hash64, pos: spawn_pos,
+        right: [1.0, 0.0, 0.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0],
+        frozen: !dynamic, invincible, attach_target: 0, attach_bone: 0,
+        attach_offset: [0.0, 2.2, 0.6], attach_rot: [0.0; 3],
+        alpha: 255, scale: 1.0, collision: true,
     };
-    sync_spooner_hud_locked(&mut s, base, rvas);
-    let mut existing: Vec<u64> = s.entities.iter().map(|e| e.ptr).collect();
-    existing.extend_from_slice(pre_existing);
-    let Some(obj_ptr) = trainer::find_nearest_object_in_pool_by_hash(
-        base,
-        rvas,
-        spawn_pos,
-        6.5,
-        &existing,
-        hash64,
-    ) else {
-        return false;
-    };
-    let Some(identity) = EntityIdentity::capture(base, rvas, obj_ptr).filter(|id| id.kind == 4) else {
-        return false;
-    };
-    if rvas.fn_reset_entity_alpha != 0 {
-        let reset_alpha: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
-        reset_alpha(obj_ptr);
-    }
-    if rvas.entity_draw_handler != 0 {
-        let dh = trainer::safe_read::<u64>((obj_ptr + rvas.entity_draw_handler) as usize).unwrap_or(0);
-        DIAG_LAST_PROP_DRAW_HANDLER.store(dh, Ordering::Relaxed);
-    }
-    if invincible {
-        call_damage_proof(base, rvas, obj_ptr, true);
-    }
-    let frozen = !dynamic;
-    if frozen && rvas.fn_phys_freeze != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
-        f(obj_ptr);
-    }
-    s.entities.push(SpoonerEntity {
-            kind: 0,
-            ptr: obj_ptr,
-            identity: Some(identity),
-            hash64,
-            frozen,
-            invincible,
-            attached: false,
-            attach_target: 0,
-            attach_bone: 0,
-            attach_offset: [0.0, 2.2, 0.6],
-            attach_rot: [0.0; 3],
-            alpha: 255,
-            scale: 1.0,
-            collision: true,
-        });
-        s.selected = s.entities.len() - 1;
-        s.hud.pending_spawn = false;
-    sync_spooner_hud_locked(&mut s, base, rvas);
-    if s.entities.get(s.selected).and_then(|e| e.identity) != Some(identity) {
-        return false;
-    }
-    PROP_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
-    true
-}
-
-fn step_pending_prop_locate(base: u64, rvas: &RvaTable) {
-    let mut job = match PENDING_PROP_LOCATE.try_lock() {
-        Ok(mut g) => match g.take() {
-            Some(j) => j,
-            None => {
-                HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
-                return;
-            }
-        },
-        Err(_) => return,
-    };
-    if try_attach_spawned_prop(
-        base,
-        rvas,
-        job.hash64,
-        job.spawn_pos,
-        job.dynamic,
-        job.invincible,
-        &job.pre_existing,
-    ) {
-        HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
-    } else if job.retries_left > 1 {
-        job.retries_left -= 1;
-        if let Ok(mut g) = PENDING_PROP_LOCATE.try_lock() {
-            *g = Some(job);
-        }
-    } else {
-        HAS_PENDING_PROP_LOCATE.store(false, Ordering::Relaxed);
-        if let Ok(mut s) = SPOONER_STATE.try_lock() {
-            s.hud.pending_spawn = false;
-        }
+    if let Err(reason) = begin_prop_load(base, rvas, vec![saved], true) {
+        report_trainer_notice("Object Spooner", reason, false);
     }
 }
 
@@ -6890,6 +6593,10 @@ fn spooner_select_delta(base: u64, rvas: &RvaTable, delta: i32) {
 }
 
 fn spooner_grab_nearest(base: u64, rvas: &RvaTable) {
+    if scene_load_busy() {
+        report_trainer_notice("Object Spooner", "Wait for the pending object request before grabbing props.", false);
+        return;
+    }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -10141,15 +9848,17 @@ fn apply_photobooth_stage(
     }
 }
 
+/// True for any queued or accepted object request, including ordinary spawns.
 pub fn scene_load_busy() -> bool {
     SCENE_LOAD_ACTIVE.load(Ordering::Acquire)
 }
 
 pub fn scene_load_status() -> String {
     let Ok(s) = SCENE_LOAD.try_lock() else { return "Loading".into(); };
-    if s.total == 0 { return "No scene requested".into(); }
+    if s.total == 0 { return "No object request".into(); }
     let done = s.complete + s.partial + s.failed + s.skipped;
-    format!("{done}/{} | {} placed, {} partial, {} failed, {} skipped{}",
+    let kind = if s.ordinary { "Prop" } else { "Scene" };
+    format!("{kind} {done}/{} | {} placed, {} partial, {} failed, {} skipped{}",
         s.total, s.complete, s.partial, s.failed, s.skipped,
         if s.uncertain { " | unresolved request" } else { "" })
 }
@@ -10187,8 +9896,14 @@ fn valid_scene_prop(saved: &trainer::SavedSpoonerEntity) -> bool {
 fn begin_scene_load(base: u64, rvas: &RvaTable, entities: Vec<trainer::SavedSpoonerEntity>)
     -> Result<(), &'static str>
 {
+    begin_prop_load(base, rvas, entities, false)
+}
+
+fn begin_prop_load(base: u64, rvas: &RvaTable, entities: Vec<trainer::SavedSpoonerEntity>, ordinary: bool)
+    -> Result<(), &'static str>
+{
     if !is_installed() || !trainer::known_waypoint_build(base) {
-        return Err("Scene loader requires the supported title and main-thread hook.");
+        return Err("Object loader requires the supported title and main-thread hook.");
     }
     if entities.is_empty() || entities.len() > MAX_SCENE_ENTITIES {
         return Err("Scene must contain 1..128 saved entities.");
@@ -10200,20 +9915,21 @@ fn begin_scene_load(base: u64, rvas: &RvaTable, entities: Vec<trainer::SavedSpoo
         || [rvas.fn_get_model_id_from_hash64, rvas.fn_object_params_init, rvas.fn_create_object_direct]
             .iter().any(|&rva| crate::native_fitness::checked_internal_rva(base,rva).is_none())
     {
-        return Err("Required scene spawn/pool/transform RVAs unavailable.");
+        return Err("Required object spawn/pool/transform RVAs unavailable.");
     }
     let mut s = SCENE_LOAD.try_lock().map_err(|_| "Scene loader busy.")?;
-    if scene_load_busy() { return Err("A scene load is already pending."); }
+    if !is_installed() { return Err("Main-thread hook unavailable."); }
+    if scene_load_busy() { return Err("An object request is already pending."); }
     if s.uncertain {
-        return Err("Previous object request unresolved; restart game before another scene load.");
+        return Err("Previous object request unresolved; restart game before spawning another object.");
     }
     let total = entities.len();
     let queue: VecDeque<_> = entities.into_iter().filter(valid_scene_prop).collect();
-    if queue.is_empty() { return Err("Scene contains no valid supported props; vehicles/peds are not restored."); }
+    if queue.is_empty() { return Err(if ordinary { "Invalid prop model or placement transform." } else { "Scene contains no valid supported props; vehicles/peds are not restored." }); }
     let skipped = total - queue.len();
     *s = SceneLoadState {
         base, epoch: crate::native_fitness::configuration_epoch(), queue,
-        skipped, total, ..SceneLoadState::default()
+        skipped, total, ordinary, ..SceneLoadState::default()
     };
     SCENE_LOAD_ACTIVE.store(true, Ordering::Release);
     Ok(())
@@ -10266,8 +9982,12 @@ fn issue_scene_prop(base: u64, rvas: &RvaTable, saved: &trainer::SavedSpoonerEnt
     if crate::native_fitness::checked_internal_rva(base,rvas.fn_get_model_id_from_hash64).is_none() {
         return Err("Model resolution RVA unavailable.");
     }
+    DIAG_LAST_PROP_REQ.store(u32::MAX, Ordering::Relaxed);
+    DIAG_LAST_PROP_LOADED.store(0, Ordering::Relaxed);
+    DIAG_LAST_PROP_DRAW_HANDLER.store(0, Ordering::Relaxed);
     let model_id = resolve_model_id_any(base, rvas, saved.hash64);
-    if model_id & 0x3F_FFFF == 0x3F_FFFF { return Err("Saved model unavailable."); }
+    DIAG_LAST_PROP_MODEL_ID.store(model_id, Ordering::Relaxed);
+    if model_id & 0x3F_FFFF == 0x3F_FFFF { return Err("Prop model unavailable."); }
     let mut params = trainer::ObjectCreationParams::default();
     let init: extern "system" fn(*mut trainer::ObjectCreationParams,u64,u32)->*mut u8 =
         unsafe { std::mem::transmute(init_addr) };
@@ -10292,7 +10012,15 @@ fn issue_scene_prop(base: u64, rvas: &RvaTable, saved: &trainer::SavedSpoonerEnt
     if req == -1 { Err("Engine rejected saved prop.") } else { Ok(()) }
 }
 
-fn scene_candidate(base: u64, rvas: &RvaTable, job: &ScenePropPending, tracked: &[SpoonerEntity])
+// Dynamic ordinary props may fall or roll after creation. Saved scenes
+// retain their stricter positional match; neither mode guesses among candidates.
+fn prop_candidate_near(pos: [f32; 3], target: [f32; 3], ordinary: bool) -> bool {
+    if !pos.iter().chain(target.iter()).all(|v| v.is_finite()) { return false; }
+    let radius: f32 = if ordinary { 6.5 } else { 2.0 };
+    pos.iter().zip(target).map(|(a,b)|(*a-b).powi(2)).sum::<f32>() <= radius * radius
+}
+
+fn scene_candidate(base: u64, rvas: &RvaTable, job: &ScenePropPending, tracked: &[SpoonerEntity], ordinary: bool)
     -> Option<EntityIdentity>
 {
     let current = scene_object_snapshot(base,rvas)?;
@@ -10303,9 +10031,7 @@ fn scene_candidate(base: u64, rvas: &RvaTable, job: &ScenePropPending, tracked: 
         let info = trainer::safe_read::<u64>((ptr+0x20) as usize).filter(|&p|p>0x10000)?;
         if trainer::safe_read::<u64>((info+0x60) as usize)? != job.saved.hash64 { return None; }
         let pos = trainer::unpack_sector_pos(trainer::safe_read::<[u32;4]>((ptr+rvas.ped_pos_packed) as usize)?);
-        if !pos.iter().all(|v| v.is_finite()) { return None; }
-        let dist2: f32 = pos.iter().zip(job.saved.pos).map(|(a,b)|(*a-b).powi(2)).sum();
-        if dist2 > 4.0 { return None; }
+        if !prop_candidate_near(pos, job.saved.pos, ordinary) { return None; }
         EntityIdentity::capture(base,rvas,ptr).filter(|id| id.kind == 4)
     });
     let candidate = matches.next()?;
@@ -10314,13 +10040,15 @@ fn scene_candidate(base: u64, rvas: &RvaTable, job: &ScenePropPending, tracked: 
 }
 
 fn restore_scene_prop(base: u64, rvas: &RvaTable, id: EntityIdentity,
-    saved: &trainer::SavedSpoonerEntity) -> Option<(SpoonerEntity,bool)>
+    saved: &trainer::SavedSpoonerEntity, ordinary: bool) -> Option<(SpoonerEntity,bool)>
 {
     if !id.is_live(base,rvas) { return None; }
     let basis = scene_basis(saved)?;
     let sc = saved.scale.clamp(0.35,3.0);
     let mut partial = saved.attach_target != 0 || !saved.collision || sc != saved.scale;
     let mut applied_scale = 1.0;
+    // Do not warp an ordinary dynamic prop back to its initial spawn point.
+    if !ordinary {
     let mat = trainer::Mat34V {
         right: [basis[0][0]*sc,basis[0][1]*sc,basis[0][2]*sc,0.0],
         forward: [basis[1][0]*sc,basis[1][1]*sc,basis[1][2]*sc,0.0],
@@ -10350,6 +10078,11 @@ fn restore_scene_prop(base: u64, rvas: &RvaTable, id: EntityIdentity,
         .map(trainer::unpack_sector_pos).is_some_and(|pos|pos.iter().zip(saved.pos)
             .all(|(a,b)|a.is_finite() && (*a-b).abs()<0.25));
     if !position_ok { partial = true; }
+    } else if let Some(addr) = crate::native_fitness::checked_internal_rva(base, rvas.fn_reset_entity_alpha) {
+        let reset: extern "system" fn(u64) = unsafe { std::mem::transmute(addr) };
+        reset(id.ptr);
+    }
+    if !id.is_live(base,rvas) { return None; }
     let mut frozen = false;
     if saved.frozen {
         if let Some(addr) = crate::native_fitness::checked_internal_rva(base,rvas.fn_phys_freeze) {
@@ -10381,6 +10114,10 @@ fn restore_scene_prop(base: u64, rvas: &RvaTable, id: EntityIdentity,
         } else { partial = true; }
     }
     if !id.is_live(base,rvas) { return None; }
+    if rvas.entity_draw_handler != 0 {
+        let dh = trainer::safe_read::<u64>((id.ptr + rvas.entity_draw_handler) as usize).unwrap_or(0);
+        DIAG_LAST_PROP_DRAW_HANDLER.store(dh, Ordering::Relaxed);
+    }
     Some((SpoonerEntity {
         kind:0, ptr:id.ptr, identity:Some(id), hash64:saved.hash64, frozen, invincible,
         attached:false, attach_target:0, attach_bone:0, attach_offset:[0.0,2.2,0.6],
@@ -10393,11 +10130,16 @@ fn finish_scene_load(s: &SceneLoadState) {
     let clean = s.partial == 0 && s.failed == 0 && s.skipped == 0;
     tracing::info!(placed=s.complete,partial=s.partial,failed=s.failed,skipped=s.skipped,
         uncertain=s.uncertain,"Spooner scene result");
-    report_trainer_notice("Object Spooner", if clean {
-        "Scene props placed; see Scene Load status."
+    let message = if s.uncertain {
+        "Object request unresolved; restart before spawning more props."
+    } else if s.ordinary {
+        if clean { "Prop located and tracked." } else { "Prop request incomplete; see object status." }
+    } else if clean {
+        "Scene props placed; see object status."
     } else {
-        "Scene finished with incomplete entries; see Scene Load status."
-    }, clean);
+        "Scene finished with incomplete entries; see object status."
+    };
+    report_trainer_notice("Object Spooner", message, clean);
 }
 
 fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
@@ -10412,8 +10154,6 @@ fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
         finish_scene_load(&s);
         return;
     }
-    // Do not race an ordinary prop job already accepted by the engine.
-    if HAS_PENDING_PROP.load(Ordering::Acquire) || HAS_PENDING_PROP_LOCATE.load(Ordering::Acquire) { return; }
     if let Some(mut job) = s.pending.take() {
         if job.started.elapsed() >= SCENE_LOCATE_TIMEOUT {
             s.failed += 1;
@@ -10425,16 +10165,24 @@ fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
             return;
         }
         let Ok(mut tracked) = SPOONER_STATE.try_lock() else { s.pending = Some(job); return; };
-        let candidate = scene_candidate(base,rvas,&job,&tracked.entities);
+        let candidate = scene_candidate(base,rvas,&job,&tracked.entities,s.ordinary);
         // Require the same unique pool identity in two consecutive polls.
         if candidate.is_some() && candidate == job.candidate {
             let id = candidate.unwrap();
-            if let Some((entity,partial)) = restore_scene_prop(base,rvas,id,&job.saved) {
+            if let Some((entity,partial)) = restore_scene_prop(base,rvas,id,&job.saved,s.ordinary) {
                 tracked.entities.push(entity);
                 tracked.selected = tracked.entities.len()-1;
                 sync_spooner_hud_locked(&mut tracked,base,rvas);
-                PROP_SPAWN_SUCCESSES.fetch_add(1,Ordering::Relaxed);
-                if partial { s.partial += 1; } else { s.complete += 1; }
+                if tracked.entities.get(tracked.selected).and_then(|e| e.identity) != Some(id) {
+                    s.failed += 1;
+                    s.uncertain = true;
+                    s.skipped += s.queue.len();
+                    s.queue.clear();
+                } else {
+                    DIAG_LAST_PROP_LOADED.store(1, Ordering::Relaxed);
+                    PROP_SPAWN_SUCCESSES.fetch_add(1,Ordering::Relaxed);
+                    if partial { s.partial += 1; } else { s.complete += 1; }
+                }
             } else {
                 s.failed += 1;
                 s.uncertain = true;
@@ -14252,6 +14000,16 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn ordinary_prop_locator_allows_settling_but_rejects_distant_or_invalid_positions() {
+        let target = [10.0,20.0,3.0];
+        assert!(prop_candidate_near([10.0,20.0,0.0], target, true));
+        assert!(!prop_candidate_near([10.0,20.0,0.0], target, false));
+        assert!(prop_candidate_near([11.0,20.0,3.0], target, false));
+        assert!(!prop_candidate_near([17.0,20.0,3.0], target, true));
+        assert!(!prop_candidate_near([f32::NAN,20.0,3.0], target, true));
     }
 
     #[test]
