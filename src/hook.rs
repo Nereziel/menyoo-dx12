@@ -8519,23 +8519,30 @@ fn tracked_squad_count(list: &Mutex<Vec<TrackedActor>>) -> usize {
     list.try_lock().map(|v| v.iter().filter(|a| a.epoch == epoch).count()).unwrap_or(0)
 }
 
+fn squad_actor_live_for_player(base: u64, rvas: &RvaTable, actor: TrackedActor, player: u64) -> bool {
+    actor.identity.kind == 3 && actor.identity.ptr != player && actor.is_live(base, rvas)
+}
+
 fn squad_actor_live(base: u64, rvas: &RvaTable, actor: TrackedActor) -> bool {
-    actor.identity.kind == 3 && actor.is_live(base, rvas)
-        && read_local_ped(base, rvas).is_some_and(|p| p != actor.identity.ptr)
+    read_local_ped(base, rvas).is_some_and(|p| squad_actor_live_for_player(base, rvas, actor, p))
 }
 
 fn live_squad_members(base: u64, rvas: &RvaTable, list: &Mutex<Vec<TrackedActor>>) -> Option<Vec<TrackedActor>> {
     // During loading, defer the whole operation rather than clearing records
     // solely because the player global is temporarily unavailable.
-    read_local_ped(base, rvas)?;
+    let player = read_local_ped(base, rvas)?;
     let mut list = list.try_lock().ok()?;
-    list.retain(|&actor| squad_actor_live(base, rvas, actor));
+    list.retain(|&actor| squad_actor_live_for_player(base, rvas, actor, player));
     Some(list.clone())
 }
 
 fn extend_live_bodyguards(base: u64, rvas: &RvaTable, exclude: &mut Vec<u64>) {
-    if let Some(list) = live_squad_members(base, rvas, &BODYGUARDS) {
-        exclude.extend(list.into_iter().map(|a| a.identity.ptr));
+    // Hot-loop exclusions need only pointers for the current scan. Avoid
+    // cloning the actor list or rereading the player global per member.
+    let Some(player) = read_local_ped(base, rvas) else { return; };
+    if let Ok(mut list) = BODYGUARDS.try_lock() {
+        list.retain(|&actor| squad_actor_live_for_player(base, rvas, actor, player));
+        exclude.extend(list.iter().map(|a| a.identity.ptr));
     }
 }
 
@@ -8548,12 +8555,13 @@ fn insert_squad_member(list: &mut Vec<TrackedActor>, actor: TrackedActor) -> Opt
 }
 
 fn register_squad_member(base: u64, rvas: &RvaTable, actor: TrackedActor, role: u8) -> Option<usize> {
-    if !squad_actor_live(base, rvas, actor) { return None; }
+    let player = read_local_ped(base, rvas)?;
+    if !squad_actor_live_for_player(base, rvas, actor, player) { return None; }
     // Both locks have the same ordering for every role transition.
     let mut defenders = BODYGUARDS.try_lock().ok()?;
     let mut attackers = ATTACKERS.try_lock().ok()?;
-    defenders.retain(|&a| squad_actor_live(base, rvas, a));
-    attackers.retain(|&a| squad_actor_live(base, rvas, a));
+    defenders.retain(|&a| squad_actor_live_for_player(base, rvas, a, player));
+    attackers.retain(|&a| squad_actor_live_for_player(base, rvas, a, player));
     match role {
         1 => {
             let idx = insert_squad_member(&mut defenders, actor)?;
@@ -9698,11 +9706,13 @@ fn step_spooner_attached(base: u64, rvas: &RvaTable) {
 
 fn spooner_select_index(base: u64, rvas: &RvaTable, idx: usize) {
     if let Ok(mut s) = SPOONER_STATE.try_lock() {
+        // Resolve the identity before pruning. An index can shift when
+        // earlier objects despawn; never use the old index in the new list.
+        let requested = s.entities.get(idx).and_then(|e| e.identity);
         sync_spooner_hud_locked(&mut s, base, rvas);
-        if idx < s.entities.len() {
-            s.selected = idx;
-            sync_spooner_hud_locked(&mut s, base, rvas);
-        }
+        s.selected = requested.and_then(|id| s.entities.iter().position(|e| e.identity == Some(id)))
+            .unwrap_or(s.entities.len());
+        sync_spooner_hud_locked(&mut s, base, rvas);
     }
 }
 
@@ -14040,6 +14050,22 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn clearing_old_last_spawn_cannot_remove_a_recycled_identity() {
+        let identity = EntityIdentity { ptr: 0x20000, entity_id: 7, vtable: 0x40000, kind: 2 };
+        let replacement = EntityIdentity { entity_id: 8, ..identity };
+        let actor = TrackedActor { base: 1, epoch: 2, identity: replacement };
+        let slot = Mutex::new(None);
+        let mirror = AtomicU64::new(0);
+        set_last_spawn(&slot, &mirror, Some(actor));
+        clear_last_spawn_if(&slot, &mirror, identity);
+        assert_eq!(*slot.lock().unwrap(), Some(actor));
+        assert_eq!(mirror.load(Ordering::Acquire), replacement.ptr);
+        clear_last_spawn_if(&slot, &mirror, replacement);
+        assert_eq!(*slot.lock().unwrap(), None);
+        assert_eq!(mirror.load(Ordering::Acquire), 0);
     }
 
     #[test]
