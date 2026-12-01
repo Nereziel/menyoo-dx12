@@ -1987,6 +1987,10 @@ impl MenyooState {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.", Duration::from_secs(4), false);
             return;
         }
+        if hook::damage_teardown_pending() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Turn off One-Hit Kill and reset Damage Multiplier to 1x; resume gameplay for restoration.", Duration::from_secs(4), false);
+            return;
+        }
         if hook::visibility_teardown_pending() || hook::local_freeze_teardown_pending() {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable Invisible, First-Person hiding, No-Clip and Vehicle Freeze; resume gameplay for release.", Duration::from_secs(4), false);
             return;
@@ -4714,7 +4718,8 @@ impl MenyooState {
                 items.push(MenuItem::toggle("Infinite Ammo", self.wep_inf_ammo, Action::ToggleInfAmmo, "LIVE native SetWeaponInfiniteAmmo on active & carried weapons!", true));
                 items.push(MenuItem::toggle("No Reload", self.wep_no_reload, Action::ToggleNoReload, "LIVE native SetPedInfiniteAmmoClip + real SetAmmoInClip (clean normal reload when OFF)!", true));
                 items.push(MenuItem::toggle("One-Hit Kill", self.wep_one_hit, Action::ToggleOneHitKill, "LIVE 100.0x player weapon damage multiplier on CPed combat comp!", true));
-                items.push(MenuItem::slider("Damage Multiplier", format!("{:.1}x", self.wep_damage_mult), Action::AdjustWeaponDamage, "LIVE scale player weapon damage output (1.0x - 10.0x)", true));
+                items.push(MenuItem::slider("Damage Multiplier", format!("{:.1}x", self.wep_damage_mult), Action::AdjustWeaponDamage, "1x releases the override and restores captured combat-component values; One-Hit Kill takes priority.", true));
+                items.push(MenuItem::tag("Damage State", hook::damage_status(), "Tracks original damage values and readback errors, not actual combat effectiveness.", true));
                 let scan_w_lbl = if self.live_weapons.is_empty() {
                     "Scan Live Sandbox Engine Weapon Table".into()
                 } else {
@@ -6698,28 +6703,34 @@ impl MenyooState {
                 );
             }
             Action::ToggleOneHitKill => {
+                if !self.wep_one_hit && (!hook::is_installed() || self.rvas.fn_get_ped_damage_comp == 0) {
+                    self.push_toast("Weapon Damage", "Unavailable", "Main-thread hook and damage component getter required.", Duration::from_secs(4), false);
+                    return;
+                }
                 self.wep_one_hit = !self.wep_one_hit;
                 self.sync_hook_loops();
-                let target_mult = if self.wep_one_hit { 100.0 } else { self.wep_damage_mult };
-                let _ = hook::enqueue(MainThreadCmd::SetDamageMult(target_mult));
+                let _ = hook::enqueue(MainThreadCmd::SetDamageMult);
                 self.push_toast(
                     "",
                     "",
                     if self.wep_one_hit {
-                        "One-Hit Kill ON — 100.0x player weapon damage multiplier engaged!"
+                        "100x damage requested; see Damage State."
                     } else {
-                        "One-Hit Kill OFF — Restored normal damage multiplier."
+                        "100x override released; slider request or original values will apply."
                     },
                     Duration::from_secs(3),
                     false,
                 );
             }
             Action::AdjustWeaponDamage => {
-                self.wep_damage_mult = ((self.wep_damage_mult + step_dir as f32 * 0.5) * 2.0).round() / 2.0;
-                self.wep_damage_mult = self.wep_damage_mult.clamp(1.0, 10.0);
+                let next = (((self.wep_damage_mult + step_dir as f32 * 0.5) * 2.0).round() / 2.0).clamp(1.0, 10.0);
+                if next != 1.0 && (!hook::is_installed() || self.rvas.fn_get_ped_damage_comp == 0) {
+                    self.push_toast("Weapon Damage", "Unavailable", "Main-thread hook and damage component getter required.", Duration::from_secs(4), false);
+                    return;
+                }
+                self.wep_damage_mult = next;
                 self.sync_hook_loops();
-                let target_mult = if self.wep_one_hit { 100.0 } else { self.wep_damage_mult };
-                let _ = hook::enqueue(MainThreadCmd::SetDamageMult(target_mult));
+                let _ = hook::enqueue(MainThreadCmd::SetDamageMult);
             }
             Action::ToggleRapidFire => {
                 self.rapid_fire = !self.rapid_fire;
