@@ -2810,7 +2810,7 @@ impl MenyooState {
                     invincible: self.veh_invincible,
                     power_mult: self.veh_power_mult,
                     plate_text: self.veh_plate_text.clone(),
-                    neon_channels: if neon_mask != 0 { neon_mask } else if self.veh_neon_enabled { 0x0F } else { 0 },
+                    neon_channels: if !self.veh_neon_enabled { 0 } else if neon_mask != 0 { neon_mask } else { 0x0F },
                     extras_mask: self.veh_extras_mask,
                     gloss: self.veh_gloss,
                     livery: self.veh_livery,
@@ -6319,6 +6319,12 @@ impl MenyooState {
                     self.push_toast("Saved Vehicles", "Invalid preset", "Invalid model, mask or tuning range.", Duration::from_secs(4), false);
                     return;
                 };
+                if (v.invincible || v.power_mult > 1.05 || v.fuel_rate != 1.0)
+                    && (self.veh_invincible || self.veh_power_mult > 1.05 || self.veh_fuel_rate != 1.0)
+                {
+                    self.push_toast("Saved Vehicles", "Unavailable", "Reset manual Vehicle God Mode, Power and Fuel Burn Rate before loading scoped effects.", Duration::from_secs(5), false);
+                    return;
+                }
                 // Do not change global toggles or slider values at submission.
                 // All fields travel inside the one immutable spawn request.
                 if hook::enqueue(MainThreadCmd::SpawnSavedVehicle {
@@ -6332,6 +6338,10 @@ impl MenyooState {
                 }
             }
             Action::ReleaseSavedVehicleEffects => {
+                if hook::has_pending_spawn() {
+                    self.push_toast("Saved Vehicles", "Deferred", "Finish the pending spawn before releasing scoped effects.", Duration::from_secs(4), false);
+                    return;
+                }
                 if hook::enqueue(MainThreadCmd::ReleaseSavedVehicleEffects) {
                     self.push_toast("Saved Vehicles", "Release queued", "Resume gameplay for original-value restoration.", Duration::from_secs(4), false);
                 } else {
