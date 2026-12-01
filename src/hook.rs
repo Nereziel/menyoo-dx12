@@ -496,6 +496,27 @@ impl EntityIdentity {
     }
 }
 
+// A cached actor is meaningful only in the configuration that captured it.
+// Diagnostic pointer atomics are mirrors for the inspector, not action targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedActor {
+    base: u64,
+    epoch: u64,
+    identity: EntityIdentity,
+}
+
+impl TrackedActor {
+    fn new(base: u64, identity: EntityIdentity) -> Self {
+        Self { base, epoch: crate::native_fitness::configuration_epoch(), identity }
+    }
+
+    fn is_live(self, base: u64, rvas: &RvaTable) -> bool {
+        is_installed() && self.base == base
+            && self.epoch == crate::native_fitness::configuration_epoch()
+            && self.identity.is_live(base, rvas)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysiqueTarget {
     base: u64,
@@ -1085,6 +1106,7 @@ static DIAG_LAST_PROP_MODEL_ID: AtomicU32 = AtomicU32::new(0x3F_FFFF);
 static DIAG_LAST_PROP_LOADED: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_VEH_LOADED: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_VEH_MODEL_ID: AtomicU32 = AtomicU32::new(0x3F_FFFF);
+static LAST_SPAWNED_VEHICLE: Mutex<Option<TrackedActor>> = Mutex::new(None);
 static DIAG_LAST_SPAWNED_VEH: AtomicU64 = AtomicU64::new(0);
 static DIAG_VEH_FX_PTR: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_PROOF_COMP: AtomicU64 = AtomicU64::new(0);
@@ -1104,6 +1126,7 @@ static DIAG_TP_IMM_Z: AtomicU32 = AtomicU32::new(0);
 static DIAG_VEH_DIRT_COMP: AtomicU64 = AtomicU64::new(0);
 static DIAG_VEH_ENGINE_COMP: AtomicU64 = AtomicU64::new(0);
 static DIAG_VEH_VAR_COMP: AtomicU64 = AtomicU64::new(0);
+static LAST_SPAWNED_NPC: Mutex<Option<TrackedActor>> = Mutex::new(None);
 static DIAG_LAST_SPAWNED_PED: AtomicU64 = AtomicU64::new(0);
 static DIAG_WARP_CALLS: AtomicU32 = AtomicU32::new(0);
 static DIAG_REMOVE_WEPS_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -1711,6 +1734,7 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
+    clear_last_spawn_tracking();
     cancel_scene_load();
     clear_physique_state();
     set_lod_scale(1.0);
@@ -2406,6 +2430,7 @@ pub fn uninstall() -> Result<(), &'static str> {
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
     cancel_waypoint_teleport("Main-thread hook was disabled.");
+    clear_last_spawn_tracking();
     clear_physique_state();
     set_lod_scale(1.0);
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
@@ -3064,6 +3089,43 @@ fn read_local_ped(base: u64, rvas: &RvaTable) -> Option<u64> {
     }
     let ped = trainer::safe_read::<u64>((base + rvas.local_player_ped) as usize)?;
     (ped > 0x10000).then_some(ped)
+}
+
+fn set_last_spawn(slot: &Mutex<Option<TrackedActor>>, mirror: &AtomicU64, actor: Option<TrackedActor>) {
+    let mut record = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *record = actor;
+    mirror.store(actor.map_or(0, |a| a.identity.ptr), Ordering::Release);
+}
+
+fn clear_last_spawn_if(slot: &Mutex<Option<TrackedActor>>, mirror: &AtomicU64, id: EntityIdentity) {
+    let mut record = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if record.is_some_and(|a| a.identity == id) {
+        *record = None;
+        mirror.store(0, Ordering::Release);
+    }
+}
+
+fn last_spawn_identity(base: u64, rvas: &RvaTable, kind: u8) -> Option<EntityIdentity> {
+    let (slot, mirror) = match kind {
+        2 => (&LAST_SPAWNED_VEHICLE, &DIAG_LAST_SPAWNED_VEH),
+        3 => (&LAST_SPAWNED_NPC, &DIAG_LAST_SPAWNED_PED),
+        _ => return None,
+    };
+    let mut record = slot.try_lock().ok()?;
+    let actor = (*record)?;
+    if actor.identity.kind == kind && actor.is_live(base, rvas)
+        && (kind != 3 || read_local_ped(base, rvas) != Some(actor.identity.ptr))
+    {
+        return Some(actor.identity);
+    }
+    *record = None;
+    mirror.store(0, Ordering::Release);
+    None
+}
+
+fn clear_last_spawn_tracking() {
+    set_last_spawn(&LAST_SPAWNED_VEHICLE, &DIAG_LAST_SPAWNED_VEH, None);
+    set_last_spawn(&LAST_SPAWNED_NPC, &DIAG_LAST_SPAWNED_PED, None);
 }
 
 fn read_current_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
@@ -4259,7 +4321,7 @@ fn try_complete_veh_drop(base: u64, rvas: &RvaTable, job: &PendingVehDrop) -> bo
         report_trainer_notice("Vehicle Spawner", "Vehicle created, but identity changed during placement.", false);
         return true;
     }
-    DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Release);
+    set_last_spawn(&LAST_SPAWNED_VEHICLE, &DIAG_LAST_SPAWNED_VEH, Some(TrackedActor { base, epoch: job.request.epoch, identity: id }));
     if let Some((ped_hash, weapon)) = job.request.escort {
         // Crew belongs to this exact verified vehicle, not a global last-spawn pointer.
         call_damage_proof(base, rvas, veh, true);
@@ -4399,7 +4461,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
             return;
         }
     };
-    DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Release);
+    set_last_spawn(&LAST_SPAWNED_VEHICLE, &DIAG_LAST_SPAWNED_VEH, None);
     // Transfer the streaming token into the accepted callback job. The model
     // stays pinned until verification or timeout.
     *drop_slot = Some(PendingVehDrop {
@@ -4627,9 +4689,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_teleport_into_nearest_vehicle(base, rvas);
         }
         MainThreadCmd::WarpIntoLastSpawnedVehicle => {
-            let veh = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
-            if veh > 0x10000 {
-                let _ = warp_local_ped_into_vehicle(base, rvas, veh, 0);
+            if let Some(id) = last_spawn_identity(base, rvas, 2) {
+                if !warp_local_ped_into_vehicle(base, rvas, id.ptr, 0) {
+                    report_trainer_notice("Vehicle Spawner", "Seat warp could not be issued.", false);
+                }
+            } else {
+                report_trainer_notice("Vehicle Spawner", "Last spawned vehicle is no longer verified.", false);
             }
         }
         MainThreadCmd::FlipVehicleUpright => apply_flip_vehicle_upright(base, rvas),
@@ -6614,14 +6679,16 @@ fn spooner_grab_nearest(base: u64, rvas: &RvaTable) {
     let Some(obj_ptr) = trainer::find_nearest_object_in_pool(base, rvas, probe, 14.0, &[]) else {
         return;
     };
+    let Some(id) = EntityIdentity::capture(base, rvas, obj_ptr).filter(|id| id.kind == 4) else { return; };
     if let Ok(mut s) = SPOONER_STATE.try_lock() {
-        if let Some(pos_idx) = s.entities.iter().position(|e| e.ptr == obj_ptr) {
+        sync_spooner_hud_locked(&mut s, base, rvas);
+        if let Some(pos_idx) = s.entities.iter().position(|e| e.identity == Some(id)) {
             s.selected = pos_idx;
         } else {
             s.entities.push(SpoonerEntity {
                 kind: 0,
                 ptr: obj_ptr,
-                identity: EntityIdentity::capture(base, rvas, obj_ptr),
+                identity: Some(id),
                 hash64: 0,
                 frozen: false,
                 invincible: false,
@@ -6812,25 +6879,13 @@ fn step_spooner_hotkeys(base: u64, rvas: &RvaTable) {
 // Schema v6 Live Execution Helpers (Waves 1, 2 & 3)
 // ---------------------------------------------------------------------------
 
-/// Shared primary (`+veh_shader_rgb`) & secondary (`+veh_shader_rgb2`) vehicle paint writer.
-/// Operates on the current driven vehicle, or falls back to the last spawned vehicle —
-/// ALWAYS O(1)-validated against `vehicle_pool` liveness flags so a deleted/despawned vehicle
-/// can NEVER be dereferenced or passed into native engine functions!
+/// Resolve the current vehicle or the exact previously recorded spawn identity.
+/// A recycled pool slot must never be treated as the last spawned car.
 fn active_or_last_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
-    if let Some(v) = read_current_vehicle(base, rvas)
-        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v)
-    {
-        return Some(v);
+    if let Some(v) = read_current_vehicle(base, rvas) {
+        return EntityIdentity::capture(base, rvas, v).filter(|id| id.kind == 2).map(|id| id.ptr);
     }
-    let last = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
-    if last > 0x10000 {
-        if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, last) {
-            return Some(last);
-        }
-        // Vehicle was deleted or despawned — clear stale cached pointer immediately!
-        DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
-    }
-    None
+    last_spawn_identity(base, rvas, 2).map(|id| id.ptr)
 }
 
 fn apply_vehicle_rgb_slot_f32(base: u64, rvas: &RvaTable, rgb: [f32; 3], secondary: bool) {
@@ -7442,7 +7497,8 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    // If local ped is seated inside `veh`, step ped out safely 2m to the side first!
+    let Some(id) = EntityIdentity::capture(base, rvas, veh).filter(|id| id.kind == 2) else { return; };
+    // If local ped is seated inside `veh`, step ped out 2m to the side first.
     if read_current_vehicle(base, rvas) == Some(veh)
         && let Some(ped) = read_local_ped(base, rvas)
         && let Some((right, _f, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas)
@@ -7452,10 +7508,12 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
     }
     let destroy: extern "system" fn(u64, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-    destroy(veh, 0);
-    if DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed) == veh {
-        DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
+    if !id.is_live(base, rvas) || read_current_vehicle(base, rvas) == Some(veh) {
+        report_trainer_notice("Vehicle", "Vehicle changed or player is still seated; deletion refused.", false);
+        return;
     }
+    destroy(veh, 0);
+    clear_last_spawn_if(&LAST_SPAWNED_VEHICLE, &DIAG_LAST_SPAWNED_VEH, id);
 }
 
 fn apply_vehicle_dirt_level(base: u64, rvas: &RvaTable, dirt: f32) {
@@ -8923,7 +8981,10 @@ fn finish_ped_spawn_now(
         report_trainer_notice(feature, "NPC or player changed after outfit operations.", false);
         return;
     }
-    DIAG_LAST_SPAWNED_PED.store(new_ped, Ordering::Relaxed);
+    // A replacement player ped must not become the photo-booth NPC target.
+    if role != 5 {
+        set_last_spawn(&LAST_SPAWNED_NPC, &DIAG_LAST_SPAWNED_PED, Some(TrackedActor::new(base, new_id)));
+    }
     PED_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
 
     if role == 5 {
@@ -9758,14 +9819,16 @@ fn spooner_track_last_vehicle(base: u64, rvas: &RvaTable) {
         .filter(|&mi| mi > 0x10000)
         .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
         .unwrap_or(0);
+    let Some(id) = EntityIdentity::capture(base, rvas, veh).filter(|id| id.kind == 2) else { return; };
     if let Ok(mut s) = SPOONER_STATE.try_lock() {
-        if let Some(pos_idx) = s.entities.iter().position(|e| e.ptr == veh) {
+        sync_spooner_hud_locked(&mut s, base, rvas);
+        if let Some(pos_idx) = s.entities.iter().position(|e| e.identity == Some(id)) {
             s.selected = pos_idx;
         } else {
             s.entities.push(SpoonerEntity {
                 kind: 1,
                 ptr: veh,
-                identity: EntityIdentity::capture(base, rvas, veh),
+                identity: Some(id),
                 hash64,
                 frozen: false,
                 invincible: false,
@@ -9797,11 +9860,22 @@ fn apply_photobooth_stage(
     freeze: bool,
 ) {
     if kind == 4 {
-        let veh = DIAG_LAST_SPAWNED_VEH.swap(0, Ordering::Relaxed);
-        if veh > 0x10000 && rvas.fn_destroy_entity != 0 {
-            let destroy: extern "system" fn(u64, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-            destroy(veh, 0);
+        let Some(id) = last_spawn_identity(base, rvas, 2) else {
+            report_trainer_notice("Photo Booth", "No verified last spawned vehicle.", false);
+            return;
+        };
+        if read_current_vehicle(base, rvas) == Some(id.ptr) {
+            report_trainer_notice("Photo Booth", "Exit the vehicle before deleting it.", false);
+            return;
+        }
+        let Some(addr) = crate::native_fitness::checked_internal_rva(base, rvas.fn_destroy_entity) else {
+            report_trainer_notice("Photo Booth", "Destroy entity RVA unavailable.", false);
+            return;
+        };
+        let destroy: extern "system" fn(u64, u8) = unsafe { std::mem::transmute(addr) };
+        if id.is_live(base, rvas) {
+            destroy(id.ptr, 0);
+            clear_last_spawn_if(&LAST_SPAWNED_VEHICLE, &DIAG_LAST_SPAWNED_VEH, id);
         }
         return;
     }
@@ -9825,20 +9899,19 @@ fn apply_photobooth_stage(
     let efwd = [nx * c - ny * s, nx * s + ny * c, 0.0];
     let eright = [efwd[1], -efwd[0], 0.0];
 
-    let target_ent = match kind {
-        0 => DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed),
-        1 => DIAG_LAST_SPAWNED_PED.load(Ordering::Relaxed),
-        2 => SPOONER_STATE
-            .try_lock()
-            .ok()
-            .and_then(|s| s.entities.get(s.selected).filter(|e| e.is_live(base, rvas)).map(|e| e.ptr))
-            .unwrap_or(0),
-        3 => ped,
-        _ => 0,
+    let target_id = match kind {
+        0 => last_spawn_identity(base, rvas, 2),
+        1 => last_spawn_identity(base, rvas, 3),
+        2 => SPOONER_STATE.try_lock().ok()
+            .and_then(|s| s.entities.get(s.selected).filter(|e| e.is_live(base, rvas)).and_then(|e| e.identity)),
+        3 => EntityIdentity::capture(base, rvas, ped).filter(|id| id.kind == 3),
+        _ => None,
     };
-    if target_ent < 0x10000 {
+    let Some(target_id) = target_id else {
+        report_trainer_notice("Photo Booth", "Staging target no longer verified.", false);
         return;
-    }
+    };
+    let target_ent = target_id.ptr;
     let target_pos = if kind == 3 {
         ppos
     } else {
@@ -9856,6 +9929,7 @@ fn apply_photobooth_stage(
         Some((eright, efwd)),
         false,
     );
+    if !target_id.is_live(base, rvas) { return; }
     if freeze {
         if rvas.fn_phys_freeze != 0 {
             let f: extern "system" fn(u64) =
