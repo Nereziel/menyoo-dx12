@@ -1917,6 +1917,10 @@ impl MenyooState {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Turn off Freeze World and resume gameplay before reloading RVAs.", Duration::from_secs(4), false);
             return;
         }
+        if hook::camera_teardown_pending() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Turn off First-Person/Detached Cam and reset FOV, then resume gameplay.", Duration::from_secs(4), false);
+            return;
+        }
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
         hook::refresh_rvas(&self.rvas);
@@ -8904,7 +8908,7 @@ impl MenyooState {
                     if self.first_person_mode {
                         "Live First-Person POV active (on foot & in vehicles)!"
                     } else {
-                        "Restored native third-person camera."
+                        "Camera override disabled; resume gameplay for engine restoration."
                     },
                     Duration::from_secs(3),
                     self.first_person_mode,
@@ -8962,7 +8966,7 @@ impl MenyooState {
                     if self.detached_cam_mode {
                         "Camera detached! Fly freely using your FreeCam Keybinds."
                     } else {
-                        "Re-attached camera to player."
+                        "Camera override disabled; resume gameplay for engine restoration."
                     },
                     Duration::from_secs(3),
                     self.detached_cam_mode,

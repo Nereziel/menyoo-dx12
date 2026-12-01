@@ -519,6 +519,7 @@ struct ActiveHook {
     callsite: usize,
     orig_rel32: i32,
     stub_mem: *mut u8,
+    restore_protection: Option<u32>,
     base: u64,
     rvas: Arc<RvaTable>,
 }
@@ -530,6 +531,7 @@ struct ActiveCamHook {
     callsite: usize,
     orig_rel32: i32,
     stub_mem: *mut u8,
+    restore_protection: Option<u32>,
 }
 
 // SAFETY: `stub_mem` is process-wide executable memory managed solely under `CAM_HOOK_STATE`.
@@ -613,6 +615,8 @@ static FP_FOV_BITS: AtomicU32 = AtomicU32::new(82.0f32.to_bits());
 static FP_HIDE_PED: AtomicBool = AtomicBool::new(true);
 static FP_VEH_MODE: AtomicU32 = AtomicU32::new(0); // 0=Driver Seat, 1=Hood, 2=Bumper
 static FP_PED_HIDDEN: AtomicBool = AtomicBool::new(false);
+static FP_HIDDEN_IDENTITY: Mutex<Option<EntityIdentity>> = Mutex::new(None);
+static CAMERA_OVERRIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DETACHED_CAM_SEEDED: AtomicBool = AtomicBool::new(false);
 static DETACHED_CAM_X_BITS: AtomicU32 = AtomicU32::new(0);
 static DETACHED_CAM_Y_BITS: AtomicU32 = AtomicU32::new(0);
@@ -902,7 +906,7 @@ static VEH_SLAM_Z_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static PLAYER_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static SPOONER_ATTACH_BONE: AtomicU32 = AtomicU32::new(0);
 static SPOONER_TASK_SEQ_MODE: AtomicU32 = AtomicU32::new(0);
-static CARRIED_PED_PTR: AtomicU64 = AtomicU64::new(0);
+static CARRIED_PED: Mutex<Option<EntityIdentity>> = Mutex::new(None);
 static RIDDEN_PED_PTR: AtomicU64 = AtomicU64::new(0);
 static TOWED_VEH_PTR: AtomicU64 = AtomicU64::new(0);
 static ROPE_TETHER_A: AtomicU64 = AtomicU64::new(0);
@@ -1576,6 +1580,8 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     DIAG_CASH_VALID.store(0, Ordering::Release);
     crate::native_fitness::clear();
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
+    *CARRIED_PED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LOOP_MASK_EX.fetch_and(!LOOP_EX_CARRY_PED, Ordering::AcqRel);
     if let Some(cache) = CACHED_BODY_AXES.get() {
         let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
         *cached = (0, trainer::BodyMorphAxes::default());
@@ -1858,6 +1864,9 @@ extern "system" fn menyoo_cam_fov_post_update() {
     let want_fov = (mask & LOOP_EX_CAM_FOV_LOCK) != 0;
     let want_fp = (mask & LOOP_EX_FIRST_PERSON) != 0;
     let want_detached = (mask & LOOP_EX_DETACHED_CAM) != 0;
+    // The stub calls the original camera update first. A frame without an
+    // override acknowledges that the engine owns the camera again.
+    CAMERA_OVERRIDE_ACTIVE.store(want_fov || want_fp || want_detached, Ordering::Release);
     if !want_fov && !want_fp && !want_detached {
         return;
     }
@@ -2091,6 +2100,7 @@ fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
         callsite,
         orig_rel32,
         stub_mem,
+        restore_protection: None,
     });
 }
 
@@ -2138,6 +2148,7 @@ fn install_raw_callsite(
         callsite,
         orig_rel32,
         stub_mem,
+        restore_protection: None,
         base,
         rvas: Arc::new(rvas),
     });
@@ -2145,17 +2156,87 @@ fn install_raw_callsite(
     Ok(())
 }
 
-/// Restores the exact original 4-byte `rel32` displacement cleanly.
+// Refuse to overwrite a callsite changed by a third-party hook. Preserve the
+// saved protection across failed restoration attempts and keep the hook record
+// until both the original bytes and instruction-cache flush are confirmed.
+fn restore_callsite(
+    callsite: usize,
+    orig_rel32: i32,
+    stub_mem: *mut u8,
+    restore_protection: &mut Option<u32>,
+) -> Result<(), &'static str> {
+    let own_rel32 = i32::try_from((stub_mem as isize) - ((callsite + 5) as isize))
+        .map_err(|_| "Saved hook stub is outside rel32 range.")?;
+    if trainer::safe_read::<u8>(callsite) != Some(0xE8) {
+        return Err("Hook callsite opcode changed or is unreadable.");
+    }
+    let current = trainer::safe_read::<i32>(callsite + 1)
+        .ok_or("Hook callsite displacement unreadable.")?;
+    if current != own_rel32 && current != orig_rel32 {
+        return Err("Hook callsite was changed by another patch; refusing to overwrite it.");
+    }
+    unsafe {
+        if current == own_rel32 {
+            let mut old = 0u32;
+            if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err("VirtualProtect failed; hook state retained.");
+            }
+            if restore_protection.is_none() {
+                *restore_protection = Some(old);
+            }
+            std::ptr::write_unaligned((callsite + 1) as *mut i32, orig_rel32);
+        }
+        if let Some(old) = *restore_protection {
+            let mut tmp = 0u32;
+            if VirtualProtect(callsite as *const _, 5, old, &mut tmp) == 0 {
+                return Err("Original page protection could not be restored; retry uninstall.");
+            }
+            *restore_protection = None;
+        }
+        if FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5) == 0 {
+            return Err("Instruction-cache flush failed; retry uninstall.");
+        }
+    }
+    if trainer::safe_read::<i32>(callsite + 1) != Some(orig_rel32) {
+        return Err("Original callsite readback failed; retry uninstall.");
+    }
+    Ok(())
+}
+
+pub fn camera_teardown_pending() -> bool {
+    LOOP_MASK_EX.load(Ordering::Acquire) & (LOOP_EX_FIRST_PERSON | LOOP_EX_DETACHED_CAM | LOOP_EX_CAM_FOV_LOCK) != 0
+        || FP_PED_HIDDEN.load(Ordering::Acquire)
+        || DETACHED_CAM_SEEDED.load(Ordering::Acquire)
+        || CAMERA_OVERRIDE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Restore camera and simulation callsites before discarding state or queued work.
 pub fn uninstall() -> Result<(), &'static str> {
     let mut guard = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() { return Ok(()); }
     if WORLD_FROZEN_ACTIVE.load(Ordering::Acquire)
         || LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_FREEZE_WORLD != 0
     {
         return Err("Turn off Freeze World and resume gameplay before disabling the hook.");
     }
-    let Some(h) = guard.take() else {
-        return Ok(());
-    };
+    if camera_teardown_pending() {
+        return Err("Turn off First-Person/Detached Cam and reset FOV, then resume gameplay.");
+    }
+    // Camera first: a partial failure leaves the main hook available for retry.
+    let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ch) = cam_guard.as_mut() {
+        restore_callsite(ch.callsite, ch.orig_rel32, ch.stub_mem, &mut ch.restore_protection)?;
+        // Stubs remain allocated: an engine thread may still be returning through one.
+        *cam_guard = None;
+        CAM_FOV_ADDR.store(0, Ordering::Release);
+        CAM_MAT_ADDR.store(0, Ordering::Release);
+        CAM_LOCAL_PED_ADDR.store(0, Ordering::Release);
+        CAM_CURR_VEH_ADDR.store(0, Ordering::Release);
+    }
+    if let Some(h) = guard.as_mut() {
+        restore_callsite(h.callsite, h.orig_rel32, h.stub_mem, &mut h.restore_protection)?;
+    }
+    *guard = None;
     HOOK_INSTALLED.store(false, Ordering::Release);
     CMD_QUEUE.clear();
     DIAG_CASH_VALID.store(0, Ordering::Release);
@@ -2204,32 +2285,8 @@ pub fn uninstall() -> Result<(), &'static str> {
     if let Ok(mut t) = TEXT_RESOLVE_REQ.lock() {
         *t = None;
     }
-    let mut old_prot = 0u32;
-    // Restore optional camera-FOV callsite hook cleanly before restoring the main tick hook.
-    if let Ok(mut cam_guard) = CAM_HOOK_STATE.lock()
-        && let Some(ch) = cam_guard.take()
-    {
-        CAM_FOV_ADDR.store(0, Ordering::Release);
-        unsafe {
-            if VirtualProtect(ch.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                std::ptr::write_unaligned((ch.callsite + 1) as *mut i32, ch.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(ch.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), ch.callsite as *const _, 5);
-            }
-            let _ = ch.stub_mem;
-        }
-    }
-    // SAFETY: restoring the exact original 4-byte displacement saved at install time.
-    unsafe {
-        if VirtualProtect(h.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-            std::ptr::write_unaligned((h.callsite + 1) as *mut i32, h.orig_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(h.callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), h.callsite as *const _, 5);
-        }
-        let _ = h.stub_mem;
-    }
+    *CARRIED_PED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LOOP_MASK_EX.fetch_and(!LOOP_EX_CARRY_PED, Ordering::AcqRel);
     Ok(())
 }
 
@@ -2509,10 +2566,14 @@ extern "system" fn menyoo_main_tick_trampoline() {
     };
 
     // 0. Per-tick population density & LOD scale enforcement (engine resets these globals every frame!).
-    if ped_dens_bits != one_bits {
+    if loops_ex & LOOP_EX_DISABLE_NPCS != 0 {
+        let _ = trainer::direct_set_ped_density(base, &rvas, 0.0);
+    } else if ped_dens_bits != one_bits {
         let _ = trainer::direct_set_ped_density(base, &rvas, f32::from_bits(ped_dens_bits));
     }
-    if veh_dens_bits != one_bits {
+    if loops_ex & LOOP_EX_DISABLE_TRAFFIC != 0 {
+        let _ = trainer::direct_set_veh_density(base, &rvas, 0.0);
+    } else if veh_dens_bits != one_bits {
         let _ = trainer::direct_set_veh_density(base, &rvas, f32::from_bits(veh_dens_bits));
     }
     if lod_scale_bits != one_bits && rvas.fn_override_lodscale_this_frame != 0 {
@@ -3548,14 +3609,43 @@ fn step_first_person_and_detached_cam(
     let want_fp = (loops_ex & LOOP_EX_FIRST_PERSON) != 0;
     let want_detached = (loops_ex & LOOP_EX_DETACHED_CAM) != 0;
 
-    // 1. Auto-hide own ped in First-Person (zero head/hair clipping) & restore cleanly when exiting!
-    let should_hide = want_fp && !want_detached && FP_HIDE_PED.load(Ordering::Relaxed);
-    if should_hide {
-        if !FP_PED_HIDDEN.swap(true, Ordering::Relaxed) || tick % 10 == 0 {
-            apply_player_invisible(base, rvas, true);
+    // Track the exact hidden entity. During loading, defer teardown rather
+    // than clearing the flag while no current ped can be resolved.
+    let should_hide = want_fp && !want_detached && FP_HIDE_PED.load(Ordering::Relaxed)
+        && CAM_MAT_ADDR.load(Ordering::Acquire) != 0
+        && rvas.fn_set_entity_alpha != 0 && rvas.fn_reset_entity_alpha != 0;
+    if should_hide || FP_PED_HIDDEN.load(Ordering::Acquire) {
+        let mut hidden = FP_HIDDEN_IDENTITY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = read_local_ped(base, rvas)
+            .and_then(|ptr| EntityIdentity::capture(base, rvas, ptr))
+            .filter(|id| id.kind == 3)
+        {
+            if let Some(previous) = *hidden {
+                if !should_hide || previous != current {
+                    // A separate Invisible toggle still owns the current ped.
+                    if previous == current && loops & LOOP_INVISIBLE != 0 {
+                        *hidden = None;
+                    } else if !previous.is_live(base, rvas) {
+                        // Never reset a recycled pointer.
+                        *hidden = None;
+                    } else if rvas.fn_reset_entity_alpha != 0 {
+                        let reset: extern "system" fn(u64) = unsafe {
+                            std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize)
+                        };
+                        reset(previous.ptr);
+                        *hidden = None;
+                    }
+                }
+            }
+            if should_hide && (hidden.is_none() || (*hidden == Some(current) && tick % 10 == 0)) {
+                let set: extern "system" fn(u64, u32, u8) = unsafe {
+                    std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize)
+                };
+                set(current.ptr, 0, 0);
+                *hidden = Some(current);
+            }
+            FP_PED_HIDDEN.store(hidden.is_some(), Ordering::Release);
         }
-    } else if FP_PED_HIDDEN.swap(false, Ordering::Relaxed) && (loops & LOOP_INVISIBLE) == 0 {
-        apply_player_invisible(base, rvas, false);
     }
 
     // 2. Detached Photo / Drone FreeCam: flies ONLY the camera using customizable FreeCam binds!
@@ -3710,12 +3800,6 @@ fn step_extra_powers_and_photo_freeze(
     step_photo_freeze(base, rvas, (loops_ex & LOOP_EX_FREEZE_WORLD) != 0, tick);
 
     // 2. Mayhem / Aggressive Traffic Loop: floors nearby NPC vehicles forward at high speed!
-    if (loops_ex & LOOP_EX_DISABLE_NPCS) != 0 {
-        let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
-    }
-    if (loops_ex & LOOP_EX_DISABLE_TRAFFIC) != 0 {
-        let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
-    }
     if (loops_ex & LOOP_EX_LOCK_PHYSIQUE) != 0 && tick % 45 == 0 {
         let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
         let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
@@ -4264,12 +4348,14 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetPedDensity(mult) => {
             let v = mult.clamp(0.0, 3.0);
             PED_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
-            let _ = trainer::direct_set_ped_density(base, rvas, v);
+            let effective = if LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_DISABLE_NPCS != 0 { 0.0 } else { v };
+            let _ = trainer::direct_set_ped_density(base, rvas, effective);
         }
         MainThreadCmd::SetVehDensity(mult) => {
             let v = mult.clamp(0.0, 3.0);
             VEH_DENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
-            let _ = trainer::direct_set_veh_density(base, rvas, v);
+            let effective = if LOOP_MASK_EX.load(Ordering::Acquire) & LOOP_EX_DISABLE_TRAFFIC != 0 { 0.0 } else { v };
+            let _ = trainer::direct_set_veh_density(base, rvas, effective);
         }
         MainThreadCmd::WantedUp => {
             if rvas.fn_cheat_wanted_up != 0 {
@@ -12274,32 +12360,23 @@ fn apply_restrain_nearest_ped(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_toggle_carry_nearest_ped(base: u64, rvas: &RvaTable) {
-    let cur = CARRIED_PED_PTR.load(Ordering::Relaxed);
-    if cur > 0x10000 {
-        CARRIED_PED_PTR.store(0, Ordering::Relaxed);
-        let mask = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_CARRY_PED;
-        LOOP_MASK_EX.store(mask, Ordering::Release);
-        if rvas.fn_phys_unfreeze != 0
-            && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, cur)
-        {
-            let u: extern "system" fn(u64) =
-                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
-            u(cur);
-        }
+    let mut carried = CARRIED_PED.lock().unwrap_or_else(|e| e.into_inner());
+    if carried.take().is_some() {
+        LOOP_MASK_EX.fetch_and(!LOOP_EX_CARRY_PED, Ordering::AcqRel);
+        // Carry only teleports the ped; it never owned a physics-freeze state.
         return;
     }
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
-        return;
-    };
-    let nearby =
-        trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 10.0, &[ped], 1);
-    if let Some(&(_, target)) = nearby.first() {
-        CARRIED_PED_PTR.store(target, Ordering::Relaxed);
-        let mask = LOOP_MASK_EX.load(Ordering::Relaxed) | LOOP_EX_CARRY_PED;
-        LOOP_MASK_EX.store(mask, Ordering::Release);
+    let Some(ped) = read_local_ped(base, rvas) else { return; };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else { return; };
+    let nearby = trainer::find_nearby_entities_in_pool(
+        base, rvas, rvas.ped_pool, ppos, 10.0, &[ped], 1,
+    );
+    if let Some(id) = nearby.first()
+        .and_then(|&(_, target)| EntityIdentity::capture(base, rvas, target))
+        .filter(|id| id.kind == 3)
+    {
+        *carried = Some(id);
+        LOOP_MASK_EX.fetch_or(LOOP_EX_CARRY_PED, Ordering::AcqRel);
     }
 }
 
@@ -13376,12 +13453,13 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
 
     // 8. Body Carrying Ped Loop: carries grabbed ped cleanly on player's right shoulder (pool-validated)!
     if (ex & LOOP_EX_CARRY_PED) != 0 {
-        let carried = CARRIED_PED_PTR.load(Ordering::Relaxed);
-        if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, carried) {
-            CARRIED_PED_PTR.store(0, Ordering::Relaxed);
-            let mask = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_CARRY_PED;
-            LOOP_MASK_EX.store(mask, Ordering::Release);
-        } else if let Some(ped) = read_local_ped(base, rvas)
+        let mut slot = CARRIED_PED.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.is_some_and(|id| id.is_live(base, rvas)) {
+            *slot = None;
+            LOOP_MASK_EX.fetch_and(!LOOP_EX_CARRY_PED, Ordering::AcqRel);
+        } else if let Some(carried) = *slot
+            && let Some(ped) = read_local_ped(base, rvas)
+            && ped != carried.ptr
             && let Some((right, fwd, up, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
         {
             let dest = [
@@ -13389,7 +13467,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
                 ppos[1] + right[1] * 0.45 - fwd[1] * 0.25 + up[1] * 0.55,
                 ppos[2] + right[2] * 0.45 - fwd[2] * 0.25 + up[2] * 0.55,
             ];
-            let _ = teleport_entity_native(base, rvas, carried, dest, Some((right, fwd)), true);
+            let _ = teleport_entity_native(base, rvas, carried.ptr, dest, Some((right, fwd)), true);
         }
     }
 
