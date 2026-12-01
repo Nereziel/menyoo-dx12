@@ -2430,6 +2430,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     if grip_teardown_pending() {
         return Err("Reset Grip Multiplier to 1x and disable Drift; resume gameplay for release.");
     }
+    if armory_teardown_pending() {
+        return Err("Turn off Infinite Ammo, No Reload and No Weapon Degradation; resume gameplay for release.");
+    }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ch) = cam_guard.as_mut() {
@@ -2701,6 +2704,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || VEH_RADIO_MUTE_LOCK.load(Ordering::Relaxed);
     let need_two_tick = (loops & TWO_TICK_MASK) != 0 && (tick % 2 == 0);
     let need_four_tick = (loops & FOUR_TICK_MASK) != 0 && (tick % 4 == 0);
+    let need_armory = ARMORY_DIRTY.load(Ordering::Acquire)
+        || (tick % 4 == 0 && (armory_requested(loops) != 0 || ARMORY_TRACKED.load(Ordering::Acquire)));
     let need_damage = DAMAGE_DIRTY.load(Ordering::Acquire)
         || (tick % 15 == 0 && (damage_requested(loops) || DAMAGE_TRACKED.load(Ordering::Acquire)));
     let need_protection = PROTECTION_DIRTY.load(Ordering::Acquire)
@@ -2721,6 +2726,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_periodic
         && !need_protection
         && !need_damage
+        && !need_armory
         && !need_meteor
         && !need_spawn_retry
         && !need_veh_drop
@@ -2922,8 +2928,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
 
     // 4b. Native No-Reload & 4-tick Traffic Chaos loops.
-    if need_four_tick && (loops & LOOP_NO_RELOAD) != 0 {
-        apply_weapon_no_reload(base, &rvas, true);
+    if need_armory || ARMORY_DIRTY.load(Ordering::Acquire) {
+        step_owned_armory(base, &rvas, loops, native_epoch);
     }
     if need_four_tick && (loops & LOOP_ANTI_GRAV_TRAFFIC) != 0 {
         step_anti_grav_traffic(base, &rvas);
@@ -3018,9 +3024,6 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if (loops & LOOP_IGNORED_BY_ALL) != 0 {
             apply_ignored_by_all(base, &rvas, true);
         }
-        if (loops & LOOP_INF_AMMO) != 0 {
-            apply_weapon_inf_ammo(base, &rvas, true);
-        }
         if (loops & LOOP_SPOONER_MODE) != 0 {
             refresh_spooner_hud(base, &rvas);
         }
@@ -3042,13 +3045,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if (loops & LOOP_ONE_SHOT_NPCS) != 0 && tick % 30 == 0 {
             step_one_shot_npcs(base, &rvas);
         }
-        if (loops & LOOP_NO_WEP_DEGRADATION) != 0 {
-            if let Some(ped) = read_local_ped(base, &rvas) {
-                set_ped_config_flag(base, &rvas, ped, 294, true);
-            }
-            if tick % 45 == 0 {
-                apply_clean_active_weapon(base, &rvas);
-            }
+        // Cleaning is an intentionally irreversible operation, not a flag restore.
+        if (loops & LOOP_NO_WEP_DEGRADATION) != 0 && tick % 45 == 0 {
+            apply_clean_active_weapon(base, &rvas);
         }
         if ((loops & LOOP_NEVER_DROWN) != 0 || (loops & LOOP_SUPER_SWIM) != 0)
             && let Some(ped) = read_local_ped(base, &rvas)
@@ -4862,8 +4861,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::GiveLoadout(loadout_hash32) => {
             give_weapon_loadout(base, rvas, loadout_hash32);
         }
-        MainThreadCmd::SetWeaponInfAmmo(on) => apply_weapon_inf_ammo(base, rvas, on),
-        MainThreadCmd::SetWeaponNoReload(on) => apply_weapon_no_reload(base, rvas, on),
+        MainThreadCmd::SetWeaponInfAmmo(_) | MainThreadCmd::SetWeaponNoReload(_) => {
+            ARMORY_DIRTY.store(true, Ordering::Release);
+        }
         MainThreadCmd::SetDamageMult => DAMAGE_DIRTY.store(true, Ordering::Release),
         MainThreadCmd::SpawnExplosionAhead { tag } => {
             if let Some(ped) = read_local_ped(base, rvas)
@@ -5196,9 +5196,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetWeaponFlashlight(on) => {
             apply_weapon_flashlight(base, rvas, on);
         }
-        MainThreadCmd::SetWeaponNeverDegrade(on) => {
-            apply_weapon_never_degrade(base, rvas, on);
-        }
+        MainThreadCmd::SetWeaponNeverDegrade(_) => ARMORY_DIRTY.store(true, Ordering::Release),
         MainThreadCmd::SpoonerSetAttachTarget(target) => {
             spooner_set_attach_target(base, rvas, target);
         }
@@ -5448,11 +5446,16 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
     if damage_teardown_pending() {
         return Err("Disable One-Hit Kill and reset Damage Multiplier to 1x before swapping skin.");
     }
+    if armory_teardown_pending() {
+        return Err("Disable Infinite Ammo, No Reload and No Weapon Degradation before swapping skin.");
+    }
     Ok(())
 }
 
 fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
-    let reason = if damage_teardown_pending() {
+    let reason = if armory_teardown_pending() {
+        Some("Disable Infinite Ammo, No Reload and No Weapon Degradation before swapping skin.")
+    } else if damage_teardown_pending() {
         Some("Disable One-Hit Kill and reset Damage Multiplier to 1x before swapping skin.")
     } else if visibility_teardown_pending() || local_freeze_teardown_pending() {
         Some("Disable Invisible, First-Person hiding, No-Clip and Vehicle Freeze; resume gameplay before changing skin.")
@@ -6804,96 +6807,356 @@ fn read_weapon_clip_counts(cur: u64, rvas: &RvaTable) -> (i32, i32) {
     (cur_clip, max_clip)
 }
 
-fn apply_weapon_inf_ammo(base: u64, rvas: &RvaTable, enable: bool) {
-    // 1. Native ped-wide `SET_PED_INFINITE_AMMO` on `CPedInventory->m_AmmoStorage (+0x190)`.
-    if rvas.fn_set_ped_inf_ammo != 0
-        && let Some((_ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas)
-    {
-        let set_ped_inf: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_ped_inf_ammo) as usize) };
-        set_ped_inf(inv + 0x190, u8::from(enable));
-    }
-    // 2. Per-weapon `CWeapon::SetInfiniteAmmo` (bit 4 on `wep_inf_ammo_byte`).
-    if rvas.fn_set_weapon_infinite_ammo == 0 {
-        return;
-    }
-    let Some((mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
-        return;
-    };
-    let set_inf: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_weapon_infinite_ammo) as usize) };
-    if cur > 0x10000 {
-        let _ = read_weapon_clip_counts(cur, rvas);
-        set_inf(cur, u8::from(enable));
-    }
-    if rvas.fn_resolve_wep_from_slot != 0
-        && let (Some(arr_ptr), Some(cnt)) = (
-            trainer::safe_read::<u64>((mgr + rvas.wep_mgr_array) as usize),
-            trainer::safe_read::<u16>((mgr + rvas.wep_mgr_count) as usize),
-        )
-        && arr_ptr > 0x10000
-    {
-        // SAFETY: verified 1-arg `ResolveWeaponFromSlot(slot_entry*) -> CWeapon*`.
-        // Elements of `[mgr + wep_mgr_array]` are weapon-slot descriptors, NOT raw `CWeapon*`!
-        let resolve_slot: extern "system" fn(u64) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_resolve_wep_from_slot) as usize) };
-        for i in 0..usize::from(cnt.min(32)) {
-            if let Some(slot_entry) = trainer::safe_read::<u64>((arr_ptr + (i as u64) * 8) as usize)
-                && slot_entry > 0x10000
-            {
-                let wep = resolve_slot(slot_entry);
-                if wep > 0x10000 && wep != cur {
-                    set_inf(wep, u8::from(enable));
-                }
-            }
-        }
+const ARMORY_MASK: u64 = LOOP_INF_AMMO | LOOP_NO_RELOAD | LOOP_NO_WEP_DEGRADATION;
+const WEAPON_INF_AMMO_BIT: u8 = 1 << 4;
+const NO_RELOAD_BIT: u32 = 1 << 11;
+const NEVER_DEGRADE_BIT: u16 = 1 << 13;
+
+#[derive(Clone, Copy, Debug)]
+struct PedBitLease {
+    component: u64,
+    offsets: [u64; 2],
+    count: usize,
+    original: [bool; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InventoryAmmoLease {
+    inventory: u64,
+    // These native flags have no verified getters. Only calls actually
+    // issued by this trainer are released; false is a default, not a baseline.
+    ammo: bool,
+    clip: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WeaponAmmoLease {
+    key: WeaponKey,
+    manager: u64,
+    offset: u64,
+    original: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WeaponWearLease {
+    key: DegradationKey,
+    manager: u64,
+    original: bool,
+}
+
+#[derive(Default)]
+struct ArmoryLease {
+    inventory: Option<InventoryAmmoLease>,
+    clip: Option<PedBitLease>,
+    wear_config: Option<PedBitLease>,
+    weapons: Vec<WeaponAmmoLease>,
+    wear: Vec<WeaponWearLease>,
+}
+
+impl ArmoryLease {
+    fn has_records(&self) -> bool {
+        self.inventory.is_some() || self.clip.is_some() || self.wear_config.is_some()
+            || !self.weapons.is_empty() || !self.wear.is_empty()
     }
 }
 
-/// Native `SET_PED_INFINITE_AMMO_CLIP` + ped ammo-comp bit 11 + real `CWeapon::SetAmmoInClip`.
-/// Never alters weapon ammo type, so normal reloading remains 100% intact when turned OFF!
-fn apply_weapon_no_reload(base: u64, rvas: &RvaTable, enable: bool) {
-    if let Some((_ped, ent_id, inv)) = read_local_ped_inventory_alt(base, rvas) {
-        if rvas.fn_set_ped_inf_clip != 0 {
-            let set_inf_clip: extern "system" fn(u64, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_ped_inf_clip) as usize) };
-            set_inf_clip(inv + 0x190, u8::from(enable));
+struct ArmoryState {
+    owner: Option<TrackedActor>,
+    lease: ArmoryLease,
+    error: Option<&'static str>,
+}
+
+static ARMORY_STATE: Mutex<ArmoryState> = Mutex::new(ArmoryState {
+    owner: None,
+    lease: ArmoryLease { inventory: None, clip: None, wear_config: None, weapons: Vec::new(), wear: Vec::new() },
+    error: None,
+});
+static ARMORY_DIRTY: AtomicBool = AtomicBool::new(false);
+static ARMORY_TRACKED: AtomicBool = AtomicBool::new(false);
+
+fn armory_requested(loops: u64) -> u64 { loops & ARMORY_MASK }
+
+pub fn armory_teardown_pending() -> bool {
+    is_installed() && (armory_requested(LOOP_MASK.load(Ordering::Acquire)) != 0
+        || ARMORY_TRACKED.load(Ordering::Acquire) || ARMORY_STATE.try_lock().is_err())
+}
+
+pub fn armory_status() -> String {
+    let Ok(s) = ARMORY_STATE.try_lock() else { return "Busy".into(); };
+    if !s.lease.has_records() && armory_requested(LOOP_MASK.load(Ordering::Acquire)) == 0 { return "Idle".into(); }
+    if let Some(reason) = s.error { return reason.into(); }
+    format!("{} ammo / {} wear records; clip: {}", s.lease.weapons.len(), s.lease.wear.len(),
+        if s.lease.clip.is_some() { "tracked" } else { "-" })
+}
+
+fn ped_component_for_actor(base: u64, rvas: &RvaTable, actor: TrackedActor, getter: u64)
+    -> Result<u64, &'static str>
+{
+    if actor.identity.kind != 3 || !actor.is_live(base, rvas) { return Err("Armory owner changed"); }
+    let addr = crate::native_fitness::checked_internal_rva(base, getter).ok_or("Armory component getter unavailable")?;
+    let get: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(addr) };
+    Ok(get(actor.identity.entity_id))
+}
+
+fn masked_bit(word: u32, bit: u32, enabled: bool) -> u32 {
+    if enabled { word | bit } else { word & !bit }
+}
+
+fn reconcile_ped_bits(base: u64, rvas: &RvaTable, actor: TrackedActor, slot: &mut Option<PedBitLease>,
+    getter: u64, offsets: &[u64], bit: u32, desired: bool) -> Result<(), &'static str>
+{
+    if !desired && slot.is_none() { return Ok(()); }
+    if offsets.is_empty() || offsets.len() > 2 || offsets.iter().any(|o| *o == 0 || *o % 4 != 0)
+        || (offsets.len() == 2 && offsets[0] == offsets[1])
+    { return Err("Invalid armory bit offsets"); }
+    let comp = ped_component_for_actor(base, rvas, actor, getter)?;
+    if slot.as_ref().is_some_and(|s| s.component != comp) { *slot = None; }
+    if !desired && slot.is_none() { return Ok(()); }
+    if comp <= 0x10000 { return Err("Armory component unavailable"); }
+    if slot.is_none() {
+        let mut record = PedBitLease { component: comp, offsets: [0; 2], count: offsets.len(), original: [false; 2] };
+        for (i, &off) in offsets.iter().enumerate() {
+            record.offsets[i] = off;
+            let word = trainer::safe_read::<u32>(comp.checked_add(off).ok_or("Armory address overflow")? as usize)
+                .ok_or("Armory bit baseline unreadable")?;
+            record.original[i] = word & bit != 0;
         }
-        if rvas.fn_get_ped_ammo_comp != 0 {
-            let get_comp: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_ped_ammo_comp) as usize) };
-            let comp = get_comp(ent_id);
-            if comp > 0x10000 {
-                DIAG_AMMO_COMP.store(comp, Ordering::Relaxed);
-                let addr = (comp + 0x15d4) as usize;
-                if let Some(cur_bits) = trainer::safe_read::<u32>(addr) {
-                    let next = if enable {
-                        cur_bits | (1u32 << 11)
-                    } else {
-                        cur_bits & !(1u32 << 11)
-                    };
-                    let _ = trainer::safe_write::<u32>(addr, next);
+        *slot = Some(record);
+    }
+    let record = (*slot).ok_or("Armory baseline unavailable")?;
+    if &record.offsets[..record.count] != offsets { return Err("Armory offsets changed"); }
+    for i in 0..record.count {
+        if ped_component_for_actor(base, rvas, actor, getter)? != record.component {
+            return Err("Armory component changed during write");
+        }
+        let addr = record.component.checked_add(record.offsets[i]).ok_or("Armory address overflow")? as usize;
+        let current = trainer::safe_read::<u32>(addr).ok_or("Armory bit unreadable")?;
+        let want = masked_bit(current, bit, desired || record.original[i]);
+        if current != want && !trainer::safe_write::<u32>(addr, want) { return Err("Armory bit write failed"); }
+        if !trainer::safe_read::<u32>(addr).is_some_and(|v| v & bit == want & bit) {
+            return Err("Armory bit readback mismatch");
+        }
+    }
+    if !desired { *slot = None; }
+    Ok(())
+}
+
+fn inventory_ammo_getter(base: u64, rvas: &RvaTable) -> u64 {
+    if crate::native_fitness::checked_internal_rva(base, rvas.fn_get_ped_inv_alt).is_some() {
+        rvas.fn_get_ped_inv_alt
+    } else { rvas.fn_get_ped_inventory }
+}
+
+fn reconcile_inventory_ammo(base: u64, rvas: &RvaTable, actor: TrackedActor, slot: &mut Option<InventoryAmmoLease>,
+    ammo: bool, clip: bool) -> Result<(), &'static str>
+{
+    if !ammo && !clip && slot.is_none() { return Ok(()); }
+    let check = |rva| crate::native_fitness::checked_internal_rva(base, rva);
+    let getter = inventory_ammo_getter(base, rvas);
+    let ammo_setter = check(rvas.fn_set_ped_inf_ammo);
+    let clip_setter = check(rvas.fn_set_ped_inf_clip);
+    let ammo = ammo && ammo_setter.is_some();
+    let clip = clip && clip_setter.is_some();
+    if slot.is_none() && !ammo && !clip { return Ok(()); }
+    let inv = ped_component_for_actor(base, rvas, actor, getter)?;
+    if slot.as_ref().is_some_and(|s| s.inventory != inv) { *slot = None; }
+    if !ammo && !clip && slot.is_none() { return Ok(()); }
+    if inv <= 0x10000 { return Err("Ammo inventory unavailable"); }
+    let storage = inv.checked_add(0x190).ok_or("Ammo storage address overflow")?;
+    if trainer::safe_read::<u8>(storage as usize).is_none() { return Err("Ammo storage unreadable"); }
+    let record = slot.get_or_insert(InventoryAmmoLease { inventory: inv, ammo: false, clip: false });
+    // The enabled native flags are maintained as in the original trainer.
+    for (enabled, requested, setter) in [(&mut record.ammo, ammo, ammo_setter), (&mut record.clip, clip, clip_setter)] {
+        if !*enabled && !requested { continue; }
+        let addr = setter.ok_or("Ammo release handler unavailable")?;
+        if ped_component_for_actor(base, rvas, actor, getter)? != inv { return Err("Ammo inventory changed"); }
+        let set: extern "system" fn(u64, u8) = unsafe { std::mem::transmute(addr) };
+        set(storage, u8::from(requested));
+        *enabled = requested;
+    }
+    if !record.ammo && !record.clip { *slot = None; }
+    Ok(())
+}
+
+fn issue_weapon_ammo_bit(base: u64, rvas: &RvaTable, actor: TrackedActor, record: WeaponAmmoLease, enabled: bool)
+    -> Result<(), &'static str>
+{
+    if !actor.is_live(base, rvas) || weapon_key(record.key.ptr) != Some(record.key)
+        || record.offset == 0 || record.offset != rvas.wep_inf_ammo_byte
+    { return Err("Weapon ammo identity changed"); }
+    let addr = record.key.ptr.checked_add(record.offset).ok_or("Ammo flag address overflow")? as usize;
+    let current = trainer::safe_read::<u8>(addr).ok_or("Weapon ammo flag unreadable")?;
+    if (current & WEAPON_INF_AMMO_BIT != 0) != enabled {
+        let setter = crate::native_fitness::checked_internal_rva(base, rvas.fn_set_weapon_infinite_ammo)
+            .ok_or("Weapon infinite-ammo setter unavailable")?;
+        let set: extern "system" fn(u64, u8) = unsafe { std::mem::transmute(setter) };
+        set(record.key.ptr, u8::from(enabled));
+    }
+    if weapon_key(record.key.ptr) != Some(record.key)
+        || !trainer::safe_read::<u8>(addr).is_some_and(|v| (v & WEAPON_INF_AMMO_BIT != 0) == enabled)
+    { return Err("Weapon ammo flag readback mismatch"); }
+    Ok(())
+}
+
+fn reconcile_weapon_ammo(base: u64, rvas: &RvaTable, actor: TrackedActor, set: &WeaponSet,
+    records: &mut Vec<WeaponAmmoLease>, desired: bool) -> Result<(), &'static str>
+{
+    let mut error = None;
+    records.retain(|&rec| {
+        if rec.manager != set.manager || !set.weapons.contains(&rec.key) { return false; }
+        if desired { return true; }
+        match issue_weapon_ammo_bit(base, rvas, actor, rec, rec.original) {
+            Ok(()) => false,
+            Err(reason) => { error = Some(reason); true }
+        }
+    });
+    if let Some(reason) = error { return Err(reason); }
+    if !desired { return Ok(()); }
+    if crate::native_fitness::checked_internal_rva(base, rvas.fn_set_weapon_infinite_ammo).is_none() {
+        return Err("Weapon infinite-ammo setter unavailable");
+    }
+    if rvas.wep_inf_ammo_byte == 0 { return Err("Weapon ammo flag offset unavailable"); }
+    for &key in &set.weapons {
+        if !actor.is_live(base, rvas) || weapon_key(key.ptr) != Some(key) { continue; }
+        let index = if let Some(i) = records.iter().position(|r| r.key == key) { i } else {
+            let addr = key.ptr.checked_add(rvas.wep_inf_ammo_byte).ok_or("Ammo flag address overflow")? as usize;
+            let original = trainer::safe_read::<u8>(addr).ok_or("Weapon ammo baseline unreadable")? & WEAPON_INF_AMMO_BIT != 0;
+            records.push(WeaponAmmoLease { key, manager: set.manager, offset: rvas.wep_inf_ammo_byte, original });
+            records.len() - 1
+        };
+        issue_weapon_ammo_bit(base, rvas, actor, records[index], true)?;
+    }
+    Ok(())
+}
+
+fn issue_weapon_wear_bit(base: u64, rvas: &RvaTable, actor: TrackedActor, key: DegradationKey, enabled: bool)
+    -> Result<(), &'static str>
+{
+    if !actor.is_live(base, rvas) || degradation_key(base, rvas, key.weapon) != Some(key) {
+        return Err("Weapon wear identity changed");
+    }
+    let addr = (key.component + 0x28) as usize;
+    let current = trainer::safe_read::<u16>(addr).ok_or("Weapon wear flag unreadable")?;
+    let want = if enabled { current | NEVER_DEGRADE_BIT } else { current & !NEVER_DEGRADE_BIT };
+    if current != want && !trainer::safe_write::<u16>(addr, want) { return Err("Weapon wear flag write failed"); }
+    if !trainer::safe_read::<u16>(addr).is_some_and(|v| v & NEVER_DEGRADE_BIT == want & NEVER_DEGRADE_BIT) {
+        return Err("Weapon wear flag readback mismatch");
+    }
+    Ok(())
+}
+
+fn reconcile_weapon_wear(base: u64, rvas: &RvaTable, actor: TrackedActor, set: &WeaponSet,
+    records: &mut Vec<WeaponWearLease>, desired: bool) -> Result<(), &'static str>
+{
+    let mut error = None;
+    records.retain(|&rec| {
+        if rec.manager != set.manager || !set.weapons.contains(&rec.key.weapon)
+            || degradation_key(base, rvas, rec.key.weapon) != Some(rec.key) { return false; }
+        if desired { return true; }
+        match issue_weapon_wear_bit(base, rvas, actor, rec.key, rec.original) {
+            Ok(()) => false,
+            Err(reason) => { error = Some(reason); true }
+        }
+    });
+    if let Some(reason) = error { return Err(reason); }
+    if !desired { return Ok(()); }
+    for &weapon in &set.weapons {
+        let Some(key) = degradation_key(base, rvas, weapon) else { continue; };
+        let i = if let Some(i) = records.iter().position(|r| r.key == key) { i } else {
+            let original = trainer::safe_read::<u16>((key.component + 0x28) as usize)
+                .ok_or("Weapon wear baseline unreadable")? & NEVER_DEGRADE_BIT != 0;
+            records.push(WeaponWearLease { key, manager: set.manager, original });
+            records.len() - 1
+        };
+        issue_weapon_wear_bit(base, rvas, actor, records[i].key, true)?;
+    }
+    Ok(())
+}
+
+fn refill_owned_clip(base: u64, rvas: &RvaTable, actor: TrackedActor, active: Option<WeaponKey>) {
+    let Some(key) = active else { return; };
+    if !actor.is_live(base, rvas) || weapon_key(key.ptr) != Some(key) || rvas.wep_max_clip == 0 { return; }
+    if !trainer::safe_read::<u8>((key.ptr + 0x11cb) as usize).is_some_and(|v| v & 2 != 0) { return; }
+    let (cur, max) = read_weapon_clip_counts(key.ptr, rvas);
+    if cur >= 0 && max > 0 && cur < max
+        && let Some(addr) = crate::native_fitness::checked_internal_rva(base, rvas.fn_set_ammo_in_clip)
+        && weapon_key(key.ptr) == Some(key)
+    {
+        let set: extern "system" fn(u64, i32, i32) = unsafe { std::mem::transmute(addr) };
+        set(key.ptr, max, -1);
+        let _ = read_weapon_clip_counts(key.ptr, rvas);
+    }
+}
+
+fn reconcile_armory(base: u64, rvas: &RvaTable, actor: TrackedActor, lease: &mut ArmoryLease, desired: u64)
+    -> Result<(), &'static str>
+{
+    let ammo = desired & LOOP_INF_AMMO != 0;
+    let clip = desired & LOOP_NO_RELOAD != 0;
+    let wear = desired & LOOP_NO_WEP_DEGRADATION != 0;
+    // Capture bit 11 before the clip native can change it; restore it only
+    // after that native releases its own request.
+    let mut error = None;
+    if clip && let Err(reason) = reconcile_ped_bits(base, rvas, actor, &mut lease.clip,
+        rvas.fn_get_ped_ammo_comp, &[0x15d4], NO_RELOAD_BIT, true)
+    { error = Some(reason); }
+    let inv_result = reconcile_inventory_ammo(base, rvas, actor, &mut lease.inventory, ammo, clip);
+    if let Err(reason) = inv_result { error = error.or(Some(reason)); }
+    if (clip || inv_result.is_ok()) && let Err(reason) = reconcile_ped_bits(base, rvas, actor, &mut lease.clip,
+        rvas.fn_get_ped_ammo_comp, &[0x15d4], NO_RELOAD_BIT, clip)
+    { error = error.or(Some(reason)); }
+    let word = u64::from(294u32 >> 5) * 4;
+    if wear || lease.wear_config.is_some() {
+        if rvas.ped_config_flags_base == 0 || rvas.ped_config_flags_override == 0 {
+            error = error.or(Some("Weapon wear config offsets unavailable"));
+        } else if let Err(reason) = reconcile_ped_bits(base, rvas, actor, &mut lease.wear_config,
+            rvas.fn_get_ped_config_flags_comp, &[rvas.ped_config_flags_base + word, rvas.ped_config_flags_override + word],
+            1u32 << (294 & 31), wear)
+        { error = error.or(Some(reason)); }
+    }
+    if ammo || clip || wear || !lease.weapons.is_empty() || !lease.wear.is_empty() {
+        match weapon_set_for_actor(base, rvas, actor) {
+            Ok(set) => {
+                if let Err(reason) = reconcile_weapon_ammo(base, rvas, actor, &set, &mut lease.weapons, ammo) {
+                    error = error.or(Some(reason));
                 }
+                if let Err(reason) = reconcile_weapon_wear(base, rvas, actor, &set, &mut lease.wear, wear) {
+                    error = error.or(Some(reason));
+                }
+                if clip { refill_owned_clip(base, rvas, actor, set.active); }
             }
+            Err(reason) => { error = error.or(Some(reason)); }
         }
     }
-    if !enable {
-        return;
+    error.map_or(Ok(()), Err)
+}
+
+fn step_owned_armory(base: u64, rvas: &RvaTable, loops: u64, epoch: u64) {
+    if !is_installed() || epoch != crate::native_fitness::configuration_epoch() { return; }
+    let Ok(mut state) = ARMORY_STATE.try_lock() else { return; };
+    ARMORY_TRACKED.store(true, Ordering::Release);
+    ARMORY_DIRTY.store(false, Ordering::Release);
+    let desired = armory_requested(loops);
+    let target = if desired != 0 { spawn_owner(base, rvas).map(|identity| TrackedActor { base, epoch, identity }) } else { None };
+    let mut error = None;
+    if let Some(old) = state.owner {
+        if !old.is_live(base, rvas) {
+            state.lease = ArmoryLease::default();
+            state.owner = None;
+        } else if target != Some(old) {
+            error = reconcile_armory(base, rvas, old, &mut state.lease, 0).err();
+            if !state.lease.has_records() { state.owner = None; }
+        }
     }
-    let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas) else {
-        return;
-    };
-    if cur < 0x10000 {
-        return;
+    if state.owner.is_none() && error.is_none() { state.owner = target; }
+    if let Some(owner) = state.owner.filter(|a| Some(*a) == target) {
+        error = reconcile_armory(base, rvas, owner, &mut state.lease, desired).err();
     }
-    let (cur_clip, max_clip) = read_weapon_clip_counts(cur, rvas);
-    if max_clip > 0 && cur_clip < max_clip && rvas.fn_set_ammo_in_clip != 0 {
-        // SAFETY: verified 3-arg `CWeapon::SetAmmoInClip(CWeapon*, i32 count, i32 slot_idx=-1)`.
-        let set_clip: extern "system" fn(u64, i32, i32) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_ammo_in_clip) as usize) };
-        set_clip(cur, max_clip, -1);
-        let _ = read_weapon_clip_counts(cur, rvas);
+    if error != state.error {
+        if let Some(reason) = error { report_trainer_notice("Armory", reason, false); }
+        state.error = error;
     }
+    ARMORY_TRACKED.store(state.lease.has_records(), Ordering::Release);
 }
 
 // The combat component is player-owned, not weapon-owned. Capture both
@@ -12497,42 +12760,6 @@ fn apply_weapon_flashlight(base: u64, rvas: &RvaTable, enable: bool) {
     }
 }
 
-/// Locks weapon degradation OFF via native `wep_set_never_degrade_native` (ped + all equipped weapon objects)
-/// + `PCF 294` + direct component bit 13!
-fn apply_weapon_never_degrade(base: u64, rvas: &RvaTable, never_degrade: bool) {
-    if let Some(ped) = read_local_ped(base, rvas) {
-        set_ped_config_flag(base, rvas, ped, 294, never_degrade);
-        if rvas.fn_wep_set_never_degrade_native != 0 {
-            let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_wep_set_never_degrade_native) as usize) };
-            if let Some(ph) = get_entity_script_handle(base, rvas, ped) {
-                f(&ph, u8::from(never_degrade));
-            }
-            for obj in collect_equipped_weapon_objects(base, rvas) {
-                if let Some(oh) = get_entity_script_handle(base, rvas, obj) {
-                    f(&oh, u8::from(never_degrade));
-                }
-            }
-        }
-    }
-    for comp in collect_degradation_components(base, rvas) {
-        if never_degrade {
-            let _ = trainer::safe_write::<f32>((comp + 0x94) as usize, 0.0);
-            let _ = trainer::safe_write::<f32>((comp + 0x98) as usize, 0.0);
-            let _ = trainer::safe_write::<f32>((comp + 0x9c) as usize, 0.0);
-        }
-        if let Some(w28) = trainer::safe_read::<u16>((comp + 0x28) as usize) {
-            // Verified from `wep_set_never_degrade_native`: bit 13 (`0x2000`) = 1 when never_degrade == true!
-            let next = if never_degrade {
-                w28 | 0x2000
-            } else {
-                w28 & !0x2000
-            };
-            let _ = trainer::safe_write::<u16>((comp + 0x28) as usize, next);
-        }
-    }
-}
-
 /// Classic Menyoo Drive On Water / Invisible Sky Highway: clamps vehicle Z >= `WATER_PLANE_Z`
 /// so you glide smoothly over ocean, rivers, and canals without sinking!
 fn step_veh_drive_on_water(base: u64, rvas: &RvaTable) {
@@ -14591,6 +14818,14 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn armory_bits_preserve_unowned_flags() {
+        assert_eq!(masked_bit(0x1234, NO_RELOAD_BIT, true), 0x1a34);
+        assert_eq!(masked_bit(0x1a34, NO_RELOAD_BIT, false), 0x1234);
+        assert_eq!(masked_bit(0x1a34, NO_RELOAD_BIT, true), 0x1a34);
+        assert_eq!(armory_requested(LOOP_NO_RELOAD | LOOP_VEH_FLY), LOOP_NO_RELOAD);
     }
 
     #[test]
