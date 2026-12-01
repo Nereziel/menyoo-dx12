@@ -739,14 +739,24 @@ fn push_bounded<T>(q: &mut VecDeque<T>, value: T, capacity: usize) -> bool {
     true
 }
 
-// One waypoint operation at a time. Unlike the lossy general-purpose command queue,
-// this mailbox stays pending until the simulation thread verifies the result or fails.
+// Forward and waypoint share one verified-teleport mailbox so neither can
+// replace the other's in-flight target. No extra work on idle ticks.
 type WaypointTeleportResult = Result<([f32; 3], bool), &'static str>;
+type ForwardTeleportResult = Result<[f32; 3], &'static str>;
 
 #[derive(Clone, Copy)]
 enum WaypointTeleportState {
     Idle,
     Queued { id: u64 },
+    ForwardQueued { id: u64 },
+    ForwardVerifying {
+        id: u64,
+        mover: EntityIdentity,
+        origin: [f32; 3],
+        target: [f32; 3],
+        started: Instant,
+        near_since: Option<Instant>,
+    },
     Verifying {
         id: u64,
         entity: u64,
@@ -756,12 +766,14 @@ enum WaypointTeleportState {
         near_since: Option<Instant>,
     },
     Complete(WaypointTeleportResult),
+    ForwardComplete(ForwardTeleportResult),
 }
 
 impl WaypointTeleportState {
     fn active_id(self) -> Option<u64> {
         match self {
-            Self::Queued { id } | Self::Verifying { id, .. } => Some(id),
+            Self::Queued { id } | Self::Verifying { id, .. }
+            | Self::ForwardQueued { id } | Self::ForwardVerifying { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -1503,15 +1515,25 @@ pub fn refresh_rvas(rvas: &RvaTable) {
 
 /// Queue a waypoint job without a raw-memory fallback when the hook is off or busy.
 pub fn request_waypoint_teleport() -> Result<(), &'static str> {
-    let mut state = WAYPOINT_TELEPORT.try_lock().map_err(|_| "Waypoint teleport busy.")?;
+    request_verified_teleport(false)
+}
+
+/// Resolve the actual mover and its heading on the simulation thread.
+pub fn request_forward_teleport() -> Result<(), &'static str> {
+    request_verified_teleport(true)
+}
+
+fn request_verified_teleport(forward: bool) -> Result<(), &'static str> {
+    let mut state = WAYPOINT_TELEPORT.try_lock().map_err(|_| "Teleport busy.")?;
     if !is_installed() {
         return Err("Enable Main-Thread Cheat Hook in RVA Inspector first.");
     }
     if !matches!(*state, WaypointTeleportState::Idle) {
-        return Err("A waypoint teleport is already pending.");
+        return Err("A forward or waypoint teleport is already pending.");
     }
     let id = WAYPOINT_SEQUENCE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    *state = WaypointTeleportState::Queued { id };
+    *state = if forward { WaypointTeleportState::ForwardQueued { id } }
+        else { WaypointTeleportState::Queued { id } };
     HAS_PENDING_WAYPOINT.store(true, Ordering::Release);
     Ok(())
 }
@@ -1530,10 +1552,24 @@ pub fn take_waypoint_teleport_result() -> Option<WaypointTeleportResult> {
     }
 }
 
+pub fn take_forward_teleport_result() -> Option<ForwardTeleportResult> {
+    if !HAS_WAYPOINT_RESULT.load(Ordering::Acquire) { return None; }
+    let mut state = WAYPOINT_TELEPORT.try_lock().ok()?;
+    if let WaypointTeleportState::ForwardComplete(result) = *state {
+        *state = WaypointTeleportState::Idle;
+        HAS_WAYPOINT_RESULT.store(false, Ordering::Release);
+        Some(result)
+    } else { None }
+}
+
 fn cancel_waypoint_teleport(reason: &'static str) {
     let mut state = WAYPOINT_TELEPORT.lock().unwrap_or_else(|e| e.into_inner());
     if state.active_id().is_some() {
-        *state = WaypointTeleportState::Complete(Err(reason));
+        *state = match *state {
+            WaypointTeleportState::ForwardQueued { .. } | WaypointTeleportState::ForwardVerifying { .. } =>
+                WaypointTeleportState::ForwardComplete(Err(reason)),
+            _ => WaypointTeleportState::Complete(Err(reason)),
+        };
         HAS_PENDING_WAYPOINT.store(false, Ordering::Release);
         HAS_WAYPOINT_RESULT.store(true, Ordering::Release);
     }
@@ -2958,7 +2994,7 @@ fn teleport_entity_native(
     basis_override: Option<([f32; 3], [f32; 3])>,
     reset_vel: bool,
 ) -> bool {
-    teleport_entity_native_impl(base, rvas, ent, pos, basis_override, reset_vel, true)
+    teleport_entity_native_impl(base, rvas, ent, pos, basis_override, reset_vel, true, false)
 }
 
 fn teleport_entity_native_impl(
@@ -2969,6 +3005,7 @@ fn teleport_entity_native_impl(
     basis_override: Option<([f32; 3], [f32; 3])>,
     reset_vel: bool,
     allow_raw_fallback: bool,
+    force_vehicle_warp: bool,
 ) -> bool {
     if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
         return false;
@@ -3046,9 +3083,9 @@ fn teleport_entity_native_impl(
             && set_mat_addr > 0x10000
         {
             // SAFETY: verified virtual `CEntity::SetMatrix(ent, &Mat34V, bUpdatePhys=1, bWarp, bClearTasks)`.
-            // Only request a full portal-tracker warp rescan (`bWarp=1`) on cross-area moves (>12m) so
-            // per-tick flight/tow nudges never overflow the engine's 64-slot `CPortalTracker` ring buffer!
-            let warp = u8::from(is_far_warp);
+            // Keep the distance heuristic for per-tick flight/tow. An explicit,
+            // bounded Forward job must request a real vehicle warp even at 5m.
+            let warp = u8::from(is_far_warp || (force_vehicle_warp && ent_type == 2));
             let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
                 unsafe { std::mem::transmute(set_mat_addr as usize) };
             set_mat(ent, &mat, 1, warp, warp);
@@ -3124,7 +3161,7 @@ fn begin_waypoint_teleport(
         return Err("Player or vehicle entity type did not match.");
     }
     // Use the existing engine teleport path, not a position-only write on the render thread.
-    if !teleport_entity_native_impl(base, rvas, entity, target, None, true, false) {
+    if !teleport_entity_native_impl(base, rvas, entity, target, None, true, false, false) {
         return Err("Engine teleport unavailable; no raw position write attempted.");
     }
     if in_vehicle && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_FREECAM_NOCLIP) == 0 {
@@ -3146,12 +3183,111 @@ fn waypoint_near_target(pos: [f32; 3], target: [f32; 3]) -> bool {
         && (pos[2] - target[2]).abs() <= 5.0
 }
 
+const FORWARD_DISTANCE: f32 = 5.0;
+
+fn forward_target(origin: [f32; 3], heading: [f32; 3], in_vehicle: bool) -> Option<[f32; 3]> {
+    if !origin.iter().all(|v| v.is_finite() && v.abs() < 100_000.0)
+        || !heading.iter().all(|v| v.is_finite() && v.abs() <= 2.0)
+    {
+        return None;
+    }
+    let length = heading[0].hypot(heading[1]);
+    if !(0.05..2.0).contains(&length) { return None; }
+    let target = [
+        origin[0] + heading[0] / length * FORWARD_DISTANCE,
+        origin[1] + heading[1] / length * FORWARD_DISTANCE,
+        // Vehicles, including boats, retain their own origin height. Never
+        // use the seated ped's Z or the map/ground height for a local nudge.
+        origin[2] + if in_vehicle { 0.0 } else { 0.35 },
+    ];
+    target.iter().all(|v| v.is_finite() && v.abs() < 100_000.0).then_some(target)
+}
+
+fn forward_near_target(pos: [f32; 3], target: [f32; 3]) -> bool {
+    // The waypoint's 5m radius would accept the unchanged origin of a 5m
+    // Forward warp. Use a much tighter horizontal tolerance.
+    (pos[0] - target[0]).hypot(pos[1] - target[1]) <= 1.5
+        && (pos[2] - target[2]).abs() <= 2.0
+}
+
+fn current_forward_mover(base: u64, rvas: &RvaTable) -> Option<EntityIdentity> {
+    let (ptr, in_vehicle) = waypoint_mover(base, rvas)?;
+    if rvas.ped_entity_id == 0 || rvas.entity_type == 0 { return None; }
+    let kind = if in_vehicle { 2 } else { 3 };
+    if trainer::safe_read::<u8>((ptr + rvas.entity_type) as usize)? != kind { return None; }
+    let vtable = trainer::safe_read::<u64>(ptr as usize)?;
+    if vtable <= 0x10000 { return None; }
+    // Read only the current player/vehicle globals and identity; no per-tick
+    // entity-pool scan. Never use a last vehicle or fall back from an invalid
+    // occupied vehicle pointer to the ped.
+    Some(EntityIdentity {
+        ptr, kind, vtable,
+        entity_id: trainer::safe_read::<u32>((ptr + rvas.ped_entity_id) as usize)?,
+    })
+}
+
+fn begin_forward_teleport(base: u64, rvas: &RvaTable, id: u64) -> Result<WaypointTeleportState, &'static str> {
+    if [rvas.ped_pos_packed, rvas.ped_right_vec, rvas.ped_forward_vec, rvas.ped_up_vec].contains(&0) {
+        return Err("Missing entity transform offsets.");
+    }
+    let mover = current_forward_mover(base, rvas).ok_or("Current player or vehicle unavailable.")?;
+    let (right, heading, up, origin) = trainer::read_entity_basis_and_pos(mover.ptr, rvas)
+        .ok_or("Live mover transform unavailable.")?;
+    if !right.into_iter().chain(up).all(|v| v.is_finite() && v.abs() <= 2.0) {
+        return Err("Invalid mover orientation.");
+    }
+    let target = forward_target(origin, heading, mover.kind == 2)
+        .ok_or("Invalid live heading; no fallback direction used.")?;
+    if current_forward_mover(base, rvas) != Some(mover) {
+        return Err("Player or vehicle changed before Forward.");
+    }
+    tracing::info!(?mover, ?origin, ?heading, ?target, "Forward warp requested");
+    // This is one explicit warp, not a per-tick motion update. Keep the
+    // vehicle's Z, reset velocity once, and do not unfreeze it or apply the
+    // generic coordinate-teleport downward velocity (-0.8 m/s).
+    if !teleport_entity_native_impl(base, rvas, mover.ptr, target, None, true, false, true) {
+        return Err("Engine Forward warp unavailable; no raw position write.");
+    }
+    let immediate = trainer::read_entity_basis_and_pos(mover.ptr, rvas).map(|(_, _, _, pos)| pos);
+    tracing::info!(?mover, ?origin, ?target, ?immediate, "Forward warp issued; verifying subsequent ticks");
+    Ok(WaypointTeleportState::ForwardVerifying {
+        id, mover, origin, target, started: Instant::now(), near_since: None,
+    })
+}
+
 /// Observe subsequent simulation ticks. Position verification is not a guarantee of
 /// collision readiness, but avoids reporting a queued call or immediate snap-back as success.
 fn step_waypoint_teleport(base: u64, rvas: &RvaTable) {
     let state = *WAYPOINT_TELEPORT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(id) = state.active_id() else { return };
     let next = match state {
+        WaypointTeleportState::ForwardQueued { .. } => {
+            if !is_installed() {
+                WaypointTeleportState::ForwardComplete(Err("Main-thread hook disabled."))
+            } else {
+                begin_forward_teleport(base, rvas, id)
+                    .unwrap_or_else(|reason| WaypointTeleportState::ForwardComplete(Err(reason)))
+            }
+        }
+        WaypointTeleportState::ForwardVerifying { mover, origin, target, started, near_since, .. } => {
+            let now = Instant::now();
+            if current_forward_mover(base, rvas) != Some(mover) {
+                WaypointTeleportState::ForwardComplete(Err("Player or vehicle changed during Forward."))
+            } else {
+                let actual = trainer::read_entity_basis_and_pos(mover.ptr, rvas).map(|(_, _, _, pos)| pos);
+                let near = actual.is_some_and(|pos| forward_near_target(pos, target));
+                let near_since = if near { Some(near_since.unwrap_or(now)) } else { None };
+                if near_since.is_some_and(|since| now.duration_since(since) >= Duration::from_millis(250)) {
+                    tracing::info!(?mover, ?origin, ?target, ?actual, "Forward warp verified");
+                    WaypointTeleportState::ForwardComplete(Ok(actual.unwrap_or(target)))
+                } else if now.duration_since(started) >= Duration::from_secs(2) {
+                    tracing::warn!(?mover, ?origin, ?target, ?actual, "Forward warp failed position verification");
+                    WaypointTeleportState::ForwardComplete(Err("Forward position not stable; see log for mover and actual XYZ."))
+                } else {
+                    WaypointTeleportState::ForwardVerifying { id, mover, origin, target, started, near_since }
+                }
+            }
+        }
         WaypointTeleportState::Queued { .. } => {
             if !is_installed() {
                 WaypointTeleportState::Complete(Err("Main-thread hook disabled."))
@@ -3186,11 +3322,13 @@ fn step_waypoint_teleport(base: u64, rvas: &RvaTable) {
         return;
     }
     *state = next;
-    if let WaypointTeleportState::Complete(result) = next {
-        tracing::info!(?result, "Waypoint teleport finished");
-        HAS_PENDING_WAYPOINT.store(false, Ordering::Release);
-        HAS_WAYPOINT_RESULT.store(true, Ordering::Release);
+    match next {
+        WaypointTeleportState::Complete(result) => tracing::info!(?result, "Waypoint teleport finished"),
+        WaypointTeleportState::ForwardComplete(result) => tracing::info!(?result, "Forward teleport finished"),
+        _ => return,
     }
+    HAS_PENDING_WAYPOINT.store(false, Ordering::Release);
+    HAS_WAYPOINT_RESULT.store(true, Ordering::Release);
 }
 
 fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) {
@@ -3201,7 +3339,7 @@ fn write_entity_pos(base: u64, rvas: &RvaTable, pos: [f32; 3], reset_vel: bool) 
     let expected = if in_vehicle { 2 } else { 3 };
     if rvas.entity_type == 0 || rvas.ped_pos_packed == 0
         || trainer::safe_read::<u8>((ent + rvas.entity_type) as usize) != Some(expected)
-        || !teleport_entity_native_impl(base, rvas, ent, pos, None, reset_vel, false)
+        || !teleport_entity_native_impl(base, rvas, ent, pos, None, reset_vel, false, false)
     {
         report_trainer_notice("Menyoo Teleport", "Engine warp unavailable; no raw position write attempted.", false);
         return;
@@ -13176,6 +13314,28 @@ mod tests {
         assert!(!waypoint_near_target([1000.0, -2000.0, 10.0], target));
         assert!(!waypoint_near_target([1100.0, -2000.0, 31.0], target));
         assert!(!waypoint_near_target([f32::NAN, -2000.0, 31.0], target));
+    }
+
+    #[test]
+    fn forward_target_uses_mover_heading_and_preserves_vehicle_height() {
+        let origin = [100.0, -50.0, 0.75];
+        assert_eq!(forward_target(origin, [0.0, 0.5, 0.866], true), Some([100.0, -45.0, 0.75]));
+        assert_eq!(forward_target(origin, [-1.0, 0.0, 0.0], true), Some([95.0, -50.0, 0.75]));
+        let ped = forward_target(origin, [0.0, 1.0, 0.0], false).unwrap();
+        assert!((ped[2] - 1.10).abs() < 0.001);
+        assert!(forward_target(origin, [0.0, 0.0, 1.0], true).is_none());
+        assert!(forward_target(origin, [f32::NAN, 1.0, 0.0], true).is_none());
+        assert!(forward_target([99_999.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).is_none());
+    }
+
+    #[test]
+    fn forward_verification_never_accepts_unchanged_origin() {
+        let origin = [100.0, -50.0, 0.75];
+        let target = forward_target(origin, [0.0, 1.0, 0.0], true).unwrap();
+        assert!(!forward_near_target(origin, target));
+        assert!(forward_near_target([100.4, -45.3, 0.6], target));
+        assert!(!forward_near_target([100.0, -45.0, 5.0], target));
+        assert!(!forward_near_target([f32::NAN, -45.0, 0.75], target));
     }
 
     static ORIG_HITS: AtomicU32 = AtomicU32::new(0);

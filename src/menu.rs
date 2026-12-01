@@ -2940,6 +2940,25 @@ impl MenyooState {
             }
         }
 
+        if let Some(result) = hook::take_forward_teleport_result() {
+            match result {
+                Ok(actual) => {
+                    if self.geofence_alert_mode {
+                        sound::play(MenuSound::Error);
+                        self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence alert! (Forward position verified.)", Duration::from_secs(4), false);
+                    } else {
+                        self.push_toast("Menyoo Teleport", "Forward Verified",
+                            &format!("Position verified at {:.1}, {:.1}, {:.1}.", actual[0], actual[1], actual[2]),
+                            Duration::from_secs(3), true);
+                    }
+                }
+                Err(reason) => {
+                    sound::play(MenuSound::Error);
+                    self.push_toast("Menyoo Teleport", "Forward Failed", reason, Duration::from_secs(5), false);
+                }
+            }
+        }
+
         // Poll read-only live world telemetry (~8 Hz when speedo/compass/xyzh active, ~4 Hz otherwise).
         let need_world = self.is_open
             || self.cfg.display_telemetry
@@ -4182,7 +4201,7 @@ impl MenyooState {
             }
 
             SubmenuId::TeleportOptions => {
-                items.push(MenuItem::option("Forward", Action::TeleportForward, "Warp 5 metres ahead along your live 3D heading (+ vehicle!)", true));
+                items.push(MenuItem::option("Forward", Action::TeleportForward, "Verified 5m warp along the current ped/vehicle's horizontal heading; preserves vehicle height", true));
                 let wp_desc = match self.world.waypoint_xyz {
                     Some([x, y, _]) => format!("Teleport to active waypoint ({x:.0}, {y:.0}) with simulation-thread position verification"),
                     None => "LIVE Teleport to active Metro map waypoint (or GPS objective)".into(),
@@ -5966,27 +5985,9 @@ impl MenyooState {
 
             // --- Teleport (Real Main-Thread `CEntity::SetMatrix` + `UpdateWorldPosition` — Zero Snap-Back!) ---
             Action::TeleportForward => {
-                if let Some([x, y, z]) = self.world.player_xyz {
-                    let [fx, fy] = self.world.forward_xy.unwrap_or([1.0, 0.0]);
-                    let target = [x + fx * 5.0, y + fy * 5.0, z + 0.35];
-                    let res = if hook::enqueue(MainThreadCmd::Teleport(target)) {
-                        Ok(())
-                    } else {
-                        Err("Main-thread hook unavailable or command queue full.")
-                    };
-                    match res {
-                        Ok(()) => {
-                            if self.geofence_alert_mode {
-                                sound::play(MenuSound::Error);
-                                self.push_toast("Metro DOC", "BEEP BEEP", "Geo-fence boundary alert! (Forward warp requested.)", Duration::from_secs(4), false);
-                            } else {
-                                self.push_toast("", "", "Queued +5.0m forward warp.", Duration::from_secs(3), false);
-                            }
-                        }
-                        Err(e) => self.push_toast("Menyoo Teleport", "Status", e, Duration::from_secs(3), false),
-                    }
-                } else {
-                    self.push_toast("Menyoo Teleport", "Preview", "Waiting for live player ped pointer.", Duration::from_secs(3), false);
+                match hook::request_forward_teleport() {
+                    Ok(()) => self.push_toast("Menyoo Teleport", "Forward Pending", "Resolving live player or vehicle and verifying +5m warp.", Duration::from_secs(3), false),
+                    Err(reason) => self.push_toast("Menyoo Teleport", "Forward Failed", reason, Duration::from_secs(4), false),
                 }
             }
             Action::TeleportWaypoint => {
