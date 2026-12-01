@@ -992,8 +992,9 @@ static PENDING_WEP_EQUIP: Mutex<Option<PendingWeaponEquip>> = Mutex::new(None);
 static PENDING_PED_SPAWN: Mutex<Option<PendingPedSpawn>> = Mutex::new(None);
 static PED_SPAWN_QUEUE: Mutex<VecDeque<QueuedPedSpawn>> = Mutex::new(VecDeque::new());
 static HAS_PED_SPAWN_QUEUE: AtomicBool = AtomicBool::new(false);
-static BODYGUARDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-static ATTACKERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static BODYGUARDS: Mutex<Vec<TrackedActor>> = Mutex::new(Vec::new());
+static ATTACKERS: Mutex<Vec<TrackedActor>> = Mutex::new(Vec::new());
+const MAX_SQUAD_MEMBERS: usize = 16;
 static DEFAULT_PED_WEAPON_HASH: AtomicU32 = AtomicU32::new(0);
 static DEFAULT_PED_MODEL_HASH: AtomicU64 = AtomicU64::new(0);
 static SPOONER_ATTACH_X_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -1607,7 +1608,7 @@ pub fn set_default_ped_model(hash64: u64) {
 }
 
 pub fn attacker_count() -> usize {
-    ATTACKERS.try_lock().map(|v| v.len()).unwrap_or(0)
+    tracked_squad_count(&ATTACKERS)
 }
 
 pub fn spooner_attach_offset() -> [f32; 3] {
@@ -1646,7 +1647,7 @@ pub fn clear_area_deleted_count() -> u64 {
 }
 
 pub fn bodyguard_count() -> usize {
-    BODYGUARDS.try_lock().map(|v| v.len()).unwrap_or(0)
+    tracked_squad_count(&BODYGUARDS)
 }
 
 /// Captures all currently tracked Spooner entities into a saveable `SavedSpoonerScene`.
@@ -1735,6 +1736,7 @@ pub fn refresh_rvas(rvas: &RvaTable) {
     crate::native_fitness::clear();
     cancel_waypoint_teleport("RVA configuration changed during teleport.");
     clear_last_spawn_tracking();
+    clear_squad_tracking();
     cancel_scene_load();
     clear_physique_state();
     set_lod_scale(1.0);
@@ -2431,6 +2433,7 @@ pub fn uninstall() -> Result<(), &'static str> {
     crate::native_fitness::clear();
     cancel_waypoint_teleport("Main-thread hook was disabled.");
     clear_last_spawn_tracking();
+    clear_squad_tracking();
     clear_physique_state();
     set_lod_scale(1.0);
     HAS_PENDING_SPAWN.store(false, Ordering::Relaxed);
@@ -3980,7 +3983,7 @@ fn step_photo_freeze(base: u64, rvas: &RvaTable, want: bool, tick: u64) {
     let Some((_, _, _, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else { return };
     let mut exclude = vec![ped];
     if let Some(veh) = read_current_vehicle(base, rvas) { exclude.push(veh); }
-    if let Ok(bgs) = BODYGUARDS.try_lock() { exclude.extend(bgs.iter().copied()); }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     if let Ok(s) = SPOONER_STATE.try_lock() { exclude.extend(s.entities.iter().map(|e| e.ptr)); }
     let freeze: extern "system" fn(u64) =
         unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
@@ -7390,9 +7393,7 @@ fn apply_clear_area(
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     let destroy: extern "system" fn(u64, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
     let mut deleted = 0u64;
@@ -7414,12 +7415,8 @@ fn apply_clear_area(
     }
     CLEAR_AREA_DELETED.fetch_add(deleted, Ordering::Relaxed);
     if peds {
-        if let Ok(mut atks) = ATTACKERS.try_lock() {
-            atks.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-        }
-        if let Ok(mut bgs) = BODYGUARDS.try_lock() {
-            bgs.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-        }
+        let _ = live_squad_members(base, rvas, &ATTACKERS);
+        let _ = live_squad_members(base, rvas, &BODYGUARDS);
     }
 }
 
@@ -7451,9 +7448,7 @@ fn apply_launch_nearby_peds(base: u64, rvas: &RvaTable, radius: f32) {
         return;
     };
     let mut exclude = vec![ped];
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     let peds =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, radius, &exclude, 12);
     for (_d, p) in peds {
@@ -8519,20 +8514,89 @@ fn issue_task_hands_up(base: u64, rvas: &RvaTable, ped: u64, facing: u64, durati
 
 /// Configures real GTA Ped AI, Relationship Group, Player Group membership, Config Flags,
 /// Weapons, and initial Combat/Follow Task for a spawned or selected NPC (`role`: 0=Neutral, 1=Defender, 2=Attacker).
+fn tracked_squad_count(list: &Mutex<Vec<TrackedActor>>) -> usize {
+    let epoch = crate::native_fitness::configuration_epoch();
+    list.try_lock().map(|v| v.iter().filter(|a| a.epoch == epoch).count()).unwrap_or(0)
+}
+
+fn squad_actor_live(base: u64, rvas: &RvaTable, actor: TrackedActor) -> bool {
+    actor.identity.kind == 3 && actor.is_live(base, rvas)
+        && read_local_ped(base, rvas).is_some_and(|p| p != actor.identity.ptr)
+}
+
+fn live_squad_members(base: u64, rvas: &RvaTable, list: &Mutex<Vec<TrackedActor>>) -> Option<Vec<TrackedActor>> {
+    // During loading, defer the whole operation rather than clearing records
+    // solely because the player global is temporarily unavailable.
+    read_local_ped(base, rvas)?;
+    let mut list = list.try_lock().ok()?;
+    list.retain(|&actor| squad_actor_live(base, rvas, actor));
+    Some(list.clone())
+}
+
+fn extend_live_bodyguards(base: u64, rvas: &RvaTable, exclude: &mut Vec<u64>) {
+    if let Some(list) = live_squad_members(base, rvas, &BODYGUARDS) {
+        exclude.extend(list.into_iter().map(|a| a.identity.ptr));
+    }
+}
+
+// Insert once, never replace an unrelated live member at the capacity limit.
+fn insert_squad_member(list: &mut Vec<TrackedActor>, actor: TrackedActor) -> Option<usize> {
+    if let Some(index) = list.iter().position(|a| *a == actor) { return Some(index); }
+    if list.len() >= MAX_SQUAD_MEMBERS { return None; }
+    list.push(actor);
+    Some(list.len() - 1)
+}
+
+fn register_squad_member(base: u64, rvas: &RvaTable, actor: TrackedActor, role: u8) -> Option<usize> {
+    if !squad_actor_live(base, rvas, actor) { return None; }
+    // Both locks have the same ordering for every role transition.
+    let mut defenders = BODYGUARDS.try_lock().ok()?;
+    let mut attackers = ATTACKERS.try_lock().ok()?;
+    defenders.retain(|&a| squad_actor_live(base, rvas, a));
+    attackers.retain(|&a| squad_actor_live(base, rvas, a));
+    match role {
+        1 => {
+            let idx = insert_squad_member(&mut defenders, actor)?;
+            attackers.retain(|a| *a != actor);
+            Some(idx)
+        }
+        2 => {
+            let idx = insert_squad_member(&mut attackers, actor)?;
+            defenders.retain(|a| *a != actor);
+            Some(idx)
+        }
+        _ => None,
+    }
+}
+
+fn clear_squad_tracking() {
+    BODYGUARDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ATTACKERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    DIAG_LAST_DEFENDER_PTR.store(0, Ordering::Release);
+    DIAG_LAST_ATTACKER_PTR.store(0, Ordering::Release);
+    LOOP_MASK.fetch_and(!(LOOP_PED_SQUAD_AI | LOOP_BODYGUARD_FOLLOW), Ordering::AcqRel);
+}
+
 fn configure_ped_role(
     base: u64,
     rvas: &RvaTable,
-    npc: u64,
+    npc_id: EntityIdentity,
     role: u8,
     weapon_hash32: u32,
     invincible: bool,
 ) {
-    let Some(player) = read_local_ped(base, rvas) else {
-        return;
+    let Some(player_id) = spawn_owner(base, rvas) else { return; };
+    let player = player_id.ptr;
+    let npc = npc_id.ptr;
+    let actor = TrackedActor::new(base, npc_id);
+    if !squad_actor_live(base, rvas, actor) { return; }
+    let bg_idx = if role == 0 { 0 } else {
+        let Some(idx) = register_squad_member(base, rvas, actor, role) else {
+            report_trainer_notice("Squad AI", "Role assignment refused: target invalid, role unsupported or squad full.", false);
+            return;
+        };
+        idx
     };
-    if npc < 0x10000 || npc == player {
-        return;
-    }
     if let Some(ent_id) = trainer::safe_read::<u32>((npc + rvas.ped_entity_id) as usize)
         && rvas.fn_get_ped_task_comp != 0
     {
@@ -8594,27 +8658,10 @@ fn configure_ped_role(
                 unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_player_group) as usize) };
             add_grp(player, npc, 1, 0);
         }
-        if let Ok(mut atks) = ATTACKERS.try_lock() {
-            atks.retain(|&p| p != npc);
-        }
-        let bg_idx = if let Ok(mut bgs) = BODYGUARDS.try_lock() {
-            if !bgs.contains(&npc) && bgs.len() < 16 {
-                bgs.push(npc);
-            }
-            bgs.len().saturating_sub(1)
-        } else {
-            0
-        };
         DIAG_LAST_DEFENDER_PTR.store(npc, Ordering::Relaxed);
-        let first_atk = ATTACKERS
-            .try_lock()
-            .ok()
-            .and_then(|mut v| {
-                v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-                v.first().copied()
-            });
-        if let Some(atk) = first_atk {
-            let _ = issue_task_combat_ped(base, rvas, npc, atk);
+        let first_atk = live_squad_members(base, rvas, &ATTACKERS).and_then(|v| v.first().copied());
+        if let Some(atk) = first_atk.filter(|&a| squad_actor_live(base, rvas, a)) {
+            let _ = issue_task_combat_ped(base, rvas, npc, atk.identity.ptr);
         } else if rvas.fn_task_guard_pos != 0
             && let Some(h) = npc_h
         {
@@ -8650,34 +8697,19 @@ fn configure_ped_role(
                 set_def(&h, rvas.rel_group_hates_player);
             }
         }
-        if let Ok(mut bgs) = BODYGUARDS.try_lock() {
-            bgs.retain(|&p| p != npc);
-        }
-        if let Ok(mut atks) = ATTACKERS.try_lock()
-            && !atks.contains(&npc)
-            && atks.len() < 16
-        {
-            atks.push(npc);
-        }
         DIAG_LAST_ATTACKER_PTR.store(npc, Ordering::Relaxed);
         let _ = issue_task_combat_ped(base, rvas, npc, player);
         // Alert any active live Defending Bodyguards to immediately engage this new threat!
-        let defenders: Vec<u64> = BODYGUARDS
-            .try_lock()
-            .map(|mut v| {
-                v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-                v.clone()
-            })
-            .unwrap_or_default();
-        for bg in defenders {
-            let _ = issue_task_combat_ped(base, rvas, bg, npc);
+        if let Some(defenders) = live_squad_members(base, rvas, &BODYGUARDS) {
+            for bg in defenders {
+                if squad_actor_live(base, rvas, bg) && squad_actor_live(base, rvas, actor) {
+                    let _ = issue_task_combat_ped(base, rvas, bg.identity.ptr, npc);
+                }
+            }
         }
     }
     // Keep continuous Squad AI loop engaged whenever any Defenders or Attackers exist!
-    let cur = LOOP_MASK.load(Ordering::Relaxed);
-    if (cur & LOOP_PED_SQUAD_AI) == 0 {
-        LOOP_MASK.store(cur | LOOP_PED_SQUAD_AI, Ordering::Release);
-    }
+    LOOP_MASK.fetch_or(LOOP_PED_SQUAD_AI, Ordering::AcqRel);
 }
 
 fn start_ped_spawn_ex(
@@ -9058,7 +9090,7 @@ fn finish_ped_spawn_now(
         return;
     }
 
-    configure_ped_role(base, rvas, new_ped, role, weapon_hash32, invincible);
+    configure_ped_role(base, rvas, new_id, role, weapon_hash32, invincible);
 
     if let Some((escort_veh, seat_idx)) = escort_seat
         && escort_veh.is_live(base, rvas) && new_id.is_live(base, rvas)
@@ -9098,18 +9130,12 @@ fn finish_ped_spawn_now(
 }
 
 fn step_bodyguards_follow(base: u64, rvas: &RvaTable) {
-    let Some(ped) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some((right, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
-        return;
-    };
-    let Ok(mut bgs) = BODYGUARDS.try_lock() else {
-        return;
-    };
-    bgs.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-    for (idx, &bg) in bgs.iter().enumerate() {
-        if let Some((_r, _f, _u, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
+    let Some(player) = spawn_owner(base, rvas) else { return; };
+    let Some((right, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(player.ptr, rvas) else { return; };
+    let Some(bgs) = live_squad_members(base, rvas, &BODYGUARDS) else { return; };
+    for (idx, bg) in bgs.into_iter().enumerate() {
+        if !squad_actor_live(base, rvas, bg) || spawn_owner(base, rvas) != Some(player) { continue; }
+        if let Some((_r, _f, _u, bpos)) = trainer::read_entity_basis_and_pos(bg.identity.ptr, rvas) {
             let d = (bpos[0] - pos[0]).hypot(bpos[1] - pos[1]);
             if d > 35.0 {
                 let side = if idx % 2 == 0 { 1.0 } else { -1.0 } * (2.0 + (idx / 2) as f32 * 1.5);
@@ -9118,74 +9144,70 @@ fn step_bodyguards_follow(base: u64, rvas: &RvaTable) {
                     pos[1] - fwd[1] * 2.5 + right[1] * side,
                     pos[2] + 0.15,
                 ];
-                let _ = teleport_entity_native(base, rvas, bg, target, None, true);
+                if squad_actor_live(base, rvas, bg) {
+                    let _ = teleport_entity_native(base, rvas, bg.identity.ptr, target, None, true);
+                }
             }
         }
     }
 }
 
-/// Periodic (~1.5s) Squad AI director: keeps Defenders fighting active threats or jogging in formation,
-/// and keeps Attackers aggressively hunting the player & defending squad!
+/// Periodic Squad AI: retain exact tracked identities for all task targets.
 fn step_ped_squad_ai(base: u64, rvas: &RvaTable, follow_player: bool) {
-    let Some(player) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
-        return;
-    };
-    let bgs: Vec<u64> = if let Ok(mut v) = BODYGUARDS.try_lock() {
-        v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-        v.clone()
-    } else {
-        Vec::new()
-    };
-    let atks: Vec<u64> = if let Ok(mut v) = ATTACKERS.try_lock() {
-        v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-        v.clone()
-    } else {
-        Vec::new()
-    };
+    let Some(player) = spawn_owner(base, rvas) else { return; };
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player.ptr, rvas) else { return; };
+    let Some(bgs) = live_squad_members(base, rvas, &BODYGUARDS) else { return; };
+    let Some(atks) = live_squad_members(base, rvas, &ATTACKERS) else { return; };
+    // Lock contention is not evidence that the squad is empty.
     if bgs.is_empty() && atks.is_empty() {
-        let cur = LOOP_MASK.load(Ordering::Relaxed);
-        LOOP_MASK.store(cur & !LOOP_PED_SQUAD_AI, Ordering::Release);
+        LOOP_MASK.fetch_and(!(LOOP_PED_SQUAD_AI | LOOP_BODYGUARD_FOLLOW), Ordering::AcqRel);
         return;
     }
-    // 1. Keep Attackers actively engaging Player (or closest Defender within 45m).
     for &atk in &atks {
+        if !squad_actor_live(base, rvas, atk) { continue; }
         let mut target = player;
-        if let Some((_, _, _, apos)) = trainer::read_entity_basis_and_pos(atk, rvas) {
+        if let Some((_, _, _, apos)) = trainer::read_entity_basis_and_pos(atk.identity.ptr, rvas) {
             let mut best_d = (apos[0] - ppos[0]).hypot(apos[1] - ppos[1]);
             for &bg in &bgs {
-                if let Some((_, _, _, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
+                if !squad_actor_live(base, rvas, bg) { continue; }
+                if let Some((_, _, _, bpos)) = trainer::read_entity_basis_and_pos(bg.identity.ptr, rvas) {
                     let d = (apos[0] - bpos[0]).hypot(apos[1] - bpos[1]);
                     if d < best_d && d < 45.0 {
                         best_d = d;
-                        target = bg;
+                        target = bg.identity;
                     }
                 }
             }
         }
-        let _ = issue_task_combat_ped(base, rvas, atk, target);
+        if squad_actor_live(base, rvas, atk) && target.is_live(base, rvas)
+            && spawn_owner(base, rvas) == Some(player)
+        {
+            let _ = issue_task_combat_ped(base, rvas, atk.identity.ptr, target.ptr);
+        }
     }
-    // 2. Keep Defenders engaging active Attackers, or jogging cleanly alongside Player!
     for (idx, &bg) in bgs.iter().enumerate() {
-        if let Some((_, _, _, bpos)) = trainer::read_entity_basis_and_pos(bg, rvas) {
-            let mut nearest_atk: Option<(f32, u64)> = None;
+        if !squad_actor_live(base, rvas, bg) { continue; }
+        if let Some((_, _, _, bpos)) = trainer::read_entity_basis_and_pos(bg.identity.ptr, rvas) {
+            let mut nearest_atk: Option<(f32, TrackedActor)> = None;
             for &atk in &atks {
-                if let Some((_, _, _, apos)) = trainer::read_entity_basis_and_pos(atk, rvas) {
+                if !squad_actor_live(base, rvas, atk) { continue; }
+                if let Some((_, _, _, apos)) = trainer::read_entity_basis_and_pos(atk.identity.ptr, rvas) {
                     let d = (apos[0] - bpos[0]).hypot(apos[1] - bpos[1]);
                     if d < 75.0 && nearest_atk.is_none_or(|(bd, _)| d < bd) {
                         nearest_atk = Some((d, atk));
                     }
                 }
             }
+            if !squad_actor_live(base, rvas, bg) || spawn_owner(base, rvas) != Some(player) { continue; }
             if let Some((_, atk)) = nearest_atk {
-                let _ = issue_task_combat_ped(base, rvas, bg, atk);
+                if squad_actor_live(base, rvas, atk) {
+                    let _ = issue_task_combat_ped(base, rvas, bg.identity.ptr, atk.identity.ptr);
+                }
             } else if follow_player {
                 let dp = (bpos[0] - ppos[0]).hypot(bpos[1] - ppos[1]);
                 if dp > 6.5 && dp <= 35.0 {
                     let side = if idx % 2 == 0 { 1.8 } else { -1.8 } * (1.0 + (idx / 2) as f32 * 0.6);
-                    let _ = issue_task_follow_offset(base, rvas, bg, player, [side, -2.2, 0.0]);
+                    let _ = issue_task_follow_offset(base, rvas, bg.identity.ptr, player.ptr, [side, -2.2, 0.0]);
                 }
             }
         }
@@ -9201,9 +9223,7 @@ fn step_ped_riot(base: u64, rvas: &RvaTable) {
         return;
     };
     let mut exclude = vec![player];
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     let nearby =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 65.0, &exclude, 12);
     if nearby.len() < 2 {
@@ -9316,50 +9336,34 @@ fn apply_spawn_gang_war_squad(
 }
 
 fn apply_command_defenders(base: u64, rvas: &RvaTable, mode: u8) {
-    let Some(player) = read_local_ped(base, rvas) else {
-        return;
-    };
-    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
-        return;
-    };
-    let bgs: Vec<u64> = BODYGUARDS
-        .try_lock()
-        .map(|mut v| {
-            v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-            v.clone()
-        })
-        .unwrap_or_default();
-    if bgs.is_empty() {
-        return;
-    }
-    // Find nearest threat (preferring live tracked Attackers, else nearest world NPC).
-    let threat = ATTACKERS
-        .try_lock()
-        .ok()
-        .and_then(|mut v| {
-            v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-            v.first().copied()
-        })
+    let Some(player_id) = spawn_owner(base, rvas) else { return; };
+    let player = player_id.ptr;
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else { return; };
+    let Some(bgs) = live_squad_members(base, rvas, &BODYGUARDS) else { return; };
+    if bgs.is_empty() { return; }
+    // Retain the identity of the selected target, not merely its pool address.
+    let threat = live_squad_members(base, rvas, &ATTACKERS)
+        .and_then(|v| v.first().copied()).map(|a| a.identity)
         .or_else(|| {
             let mut excl = vec![player];
-            excl.extend(bgs.iter().copied());
+            excl.extend(bgs.iter().map(|a| a.identity.ptr));
             trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, 75.0, &excl, 1)
-                .first()
-                .map(|&(_, p)| p)
+                .first().and_then(|&(_, p)| EntityIdentity::capture(base, rvas, p))
+                .filter(|id| id.kind == 3)
         });
-    for (idx, bg) in bgs.into_iter().enumerate() {
-        if bg < 0x10000 || trainer::safe_read::<u64>(bg as usize).is_none_or(|vt| vt < 0x10000) {
-            continue;
-        }
+    for (idx, actor) in bgs.into_iter().enumerate() {
+        if !squad_actor_live(base, rvas, actor) || spawn_owner(base, rvas) != Some(player_id) { continue; }
+        let bg = actor.identity.ptr;
         if rvas.fn_clear_ped_tasks != 0 {
             let clr: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
             clr(bg);
         }
+        if !squad_actor_live(base, rvas, actor) { continue; }
         match mode {
             0 => {
-                if let Some(t) = threat {
-                    let _ = issue_task_combat_ped(base, rvas, bg, t);
+                if let Some(t) = threat.filter(|id| id.is_live(base, rvas)) {
+                    let _ = issue_task_combat_ped(base, rvas, bg, t.ptr);
                 }
             }
             1 => {
@@ -9384,50 +9388,41 @@ fn apply_command_defenders(base: u64, rvas: &RvaTable, mode: u8) {
 }
 
 fn apply_arm_all_bodyguards(base: u64, rvas: &RvaTable, weapon_hash32: u32) {
-    let bgs: Vec<u64> = BODYGUARDS
-        .try_lock()
-        .map(|mut v| {
-            v.retain(|&p| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p));
-            v.clone()
-        })
-        .unwrap_or_default();
+    let Some(bgs) = live_squad_members(base, rvas, &BODYGUARDS) else { return; };
     for bg in bgs {
-        let _ = arm_ped_with_weapon(base, rvas, bg, weapon_hash32);
+        if squad_actor_live(base, rvas, bg) {
+            let _ = arm_ped_with_weapon(base, rvas, bg.identity.ptr, weapon_hash32);
+        }
     }
+}
+
+fn clear_tracked_squad(base: u64, rvas: &RvaTable, list: &Mutex<Vec<TrackedActor>>) {
+    let Some(player) = spawn_owner(base, rvas) else {
+        report_trainer_notice("Squad AI", "No verified player; squad cleanup refused.", false);
+        return;
+    };
+    let Some(addr) = crate::native_fitness::checked_internal_rva(base, rvas.fn_destroy_entity) else {
+        report_trainer_notice("Squad AI", "Destroy entity RVA unavailable; squad records retained.", false);
+        return;
+    };
+    let destroy: extern "system" fn(u64, u8) = unsafe { std::mem::transmute(addr) };
+    let Ok(mut records) = list.try_lock() else { return; };
+    // Never delete a replacement occupant of an old ped slot.
+    records.retain(|&actor| {
+        if !squad_actor_live(base, rvas, actor) { return false; }
+        if spawn_owner(base, rvas) != Some(player) { return true; }
+        destroy(actor.identity.ptr, 0);
+        clear_last_spawn_if(&LAST_SPAWNED_NPC, &DIAG_LAST_SPAWNED_PED, actor.identity);
+        false
+    });
 }
 
 fn apply_clear_bodyguards(base: u64, rvas: &RvaTable) {
-    let Ok(mut bgs) = BODYGUARDS.try_lock() else {
-        return;
-    };
-    if rvas.fn_destroy_entity != 0 {
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        for bg in bgs.drain(..) {
-            if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, bg) {
-                destroy(bg, 0);
-            }
-        }
-    } else {
-        bgs.clear();
-    }
+    clear_tracked_squad(base, rvas, &BODYGUARDS);
 }
 
 fn apply_clear_attackers(base: u64, rvas: &RvaTable) {
-    let Ok(mut atks) = ATTACKERS.try_lock() else {
-        return;
-    };
-    if rvas.fn_destroy_entity != 0 {
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        for atk in atks.drain(..) {
-            if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, atk) {
-                destroy(atk, 0);
-            }
-        }
-    } else {
-        atks.clear();
-    }
+    clear_tracked_squad(base, rvas, &ATTACKERS);
 }
 
 fn apply_force_player_ragdoll(base: u64, rvas: &RvaTable) {
@@ -9762,7 +9757,11 @@ fn spooner_task_selected_ped(base: u64, rvas: &RvaTable, role: u8, weapon_hash32
         return;
     }
     match role {
-        1 | 2 => configure_ped_role(base, rvas, ent.ptr, role, weapon_hash32, role == 1),
+        1 | 2 => {
+            if let Some(id) = ent.identity {
+                configure_ped_role(base, rvas, id, role, weapon_hash32, role == 1);
+            }
+        }
         3 => {
             if let Some(player) = read_local_ped(base, rvas) {
                 let _ = issue_task_hands_up(base, rvas, ent.ptr, player, 15_000);
@@ -10530,9 +10529,7 @@ fn step_one_shot_npcs(base: u64, rvas: &RvaTable) {
         return;
     };
     let mut exclude = vec![ped];
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     let nearby =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 95.0, &exclude, 24);
     for (_d, npc) in nearby {
@@ -11407,9 +11404,7 @@ fn apply_force_push_shockwave(base: u64, rvas: &RvaTable, radius: f32, strength:
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     let s = strength.clamp(8.0, 60.0);
     for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
         let ents =
@@ -11443,9 +11438,7 @@ fn step_black_hole_vortex(base: u64, rvas: &RvaTable, tick: u64) {
     if let Some(cur_v) = read_current_vehicle(base, rvas) {
         exclude.push(cur_v);
     }
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     let spin = ((tick as f32) * 0.15).sin();
     for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
         let ents =
@@ -11509,9 +11502,7 @@ fn apply_freeze_nearby_peds(base: u64, rvas: &RvaTable, radius: f32, freeze: boo
         return;
     };
     let mut exclude = vec![ped];
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + fn_rva) as usize) };
     let peds =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, radius, &exclude, 24);
@@ -11546,9 +11537,7 @@ fn apply_make_nearby_peds_surrender(base: u64, rvas: &RvaTable, radius: f32) {
         return;
     };
     let mut exclude = vec![ped];
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     let peds =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, ppos, radius, &exclude, 16);
     for (_d, npc) in peds {
@@ -12112,9 +12101,7 @@ fn step_soft_aimbot(base: u64, rvas: &RvaTable) {
         return;
     };
     let mut exclude = vec![ped];
-    if let Ok(bgs) = BODYGUARDS.try_lock() {
-        exclude.extend(bgs.iter().copied());
-    }
+    extend_live_bodyguards(base, rvas, &mut exclude);
     if let Some((_, target_ped)) = trainer::find_entity_along_ray(
         base,
         rvas,
@@ -13733,9 +13720,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         if let Some(cv) = read_current_vehicle(base, rvas) {
             ex_list.push(cv);
         }
-        if let Ok(bgs) = BODYGUARDS.try_lock() {
-            ex_list.extend(bgs.iter().copied());
-        }
+        extend_live_bodyguards(base, rvas, &mut ex_list);
         for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
             for (_, ent) in trainer::find_nearby_entities_in_pool(base, rvas, pool_rva, ppos, 11.0, &ex_list, 8) {
                 if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
@@ -13888,9 +13873,7 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         && let Some((_, ray_dir, _, ray_origin)) = trainer::read_camera_mat34(base, rvas)
     {
         let mut ex_list = vec![ped];
-        if let Ok(bgs) = BODYGUARDS.try_lock() {
-            ex_list.extend(bgs.iter().copied());
-        }
+        extend_live_bodyguards(base, rvas, &mut ex_list);
         if let Some((_, target)) = trainer::find_entity_along_ray(
             base, rvas, rvas.ped_pool, ray_origin, ray_dir, 85.0, 1.4, &ex_list,
         ) && let Some((_, _, _, tpos)) = trainer::read_entity_basis_and_pos(target, rvas)
@@ -14057,6 +14040,28 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn squad_records_distinguish_recycled_pool_slots_and_configuration_epochs() {
+        let identity = EntityIdentity { ptr: 0x20000, entity_id: 7, vtable: 0x40000, kind: 3 };
+        let a = TrackedActor { base: 1, epoch: 2, identity };
+        let recycled = TrackedActor { identity: EntityIdentity { entity_id: 8, ..identity }, ..a };
+        let reloaded = TrackedActor { epoch: 3, ..a };
+        assert_ne!(a, recycled);
+        assert_ne!(a, reloaded);
+        let mut list = Vec::new();
+        assert_eq!(insert_squad_member(&mut list, a), Some(0));
+        assert_eq!(insert_squad_member(&mut list, a), Some(0));
+        assert_eq!(list.len(), 1);
+        assert_eq!(insert_squad_member(&mut list, recycled), Some(1));
+        for n in 2..MAX_SQUAD_MEMBERS {
+            assert_eq!(insert_squad_member(&mut list, TrackedActor {
+                identity: EntityIdentity { entity_id: 100 + n as u32, ..identity }, ..a
+            }), Some(n));
+        }
+        assert_eq!(insert_squad_member(&mut list, reloaded), None);
+        assert_eq!(list.len(), MAX_SQUAD_MEMBERS);
     }
 
     #[test]
