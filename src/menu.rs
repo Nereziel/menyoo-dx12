@@ -401,6 +401,7 @@ pub enum Action {
     AdjustVehModKit,
     MaxUpgradeVehicle,
     LoadSavedVehicle(usize),
+    ReleaseSavedVehicleEffects,
     // Teleport
     TeleportForward,
     TeleportWaypoint,
@@ -1983,6 +1984,10 @@ impl MenyooState {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Vehicle/NPC streaming or queue pending; resume gameplay.", Duration::from_secs(4), false);
             return;
         }
+        if hook::saved_vehicle_effects_active() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Release Saved Vehicle Effects in Saved Vehicles; resume gameplay for restoration.", Duration::from_secs(4), false);
+            return;
+        }
         if hook::protection_teardown_pending() {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Disable God Mode, individual proofs, No Ragdoll and Seatbelt; resume gameplay for restoration.", Duration::from_secs(4), false);
             return;
@@ -2786,18 +2791,10 @@ impl MenyooState {
                 }
             }
             TextPromptKind::SaveCustomVehicle => {
-                let cur_veh = self.world.current_veh_ptr;
-                let live_hash = if cur_veh > 0x10000
-                    && let Some(mi) = trainer::safe_read::<u64>((cur_veh + 0x20) as usize)
-                    && mi > 0x10000
-                {
-                    trainer::safe_read::<u64>((mi + 0x60) as usize).unwrap_or(0)
-                } else {
-                    self.live_vehicles
-                        .first()
-                        .map(|v| v.hash64)
-                        .or_else(|| self.rvas.builtin_vehicles.first().map(|v| v.hash64))
-                        .unwrap_or(0)
+                let Some(live_hash) = hook::current_vehicle_model_for_save() else {
+                    self.push_toast("Saved Vehicles", "Save refused", "Enter a verified live vehicle first; no catalog fallback.", Duration::from_secs(4), false);
+                    sound::play(MenuSound::Error);
+                    return;
                 };
                 let neon_mask = u8::from(self.veh_neon_channels[0])
                     | (u8::from(self.veh_neon_channels[1]) << 1)
@@ -2825,7 +2822,10 @@ impl MenyooState {
                         sound::play(MenuSound::Select);
                         self.push_toast("Apex Customs", "Saved Vehicle", val, Duration::from_secs(4), true);
                     }
-                    Err(_) => sound::play(MenuSound::Error),
+                    Err(_) => {
+                        sound::play(MenuSound::Error);
+                        self.push_toast("Saved Vehicles", "Save failed", "Invalid preset fields or file could not be written.", Duration::from_secs(4), false);
+                    }
                 }
             }
             TextPromptKind::SaveSpoonerScene => {
@@ -4597,7 +4597,9 @@ impl MenyooState {
             }
 
             SubmenuId::SavedVehicles => {
-                items.push(MenuItem::option("Save Current Vehicle Build...", Action::OpenTextPrompt(TextPromptKind::SaveCustomVehicle), "Saves hash64, Primary/Secondary RGB, Mod Kit, Dirt & Power to menyooStuff/Vehicles/", true));
+                items.push(MenuItem::option("Save Current Vehicle Build...", Action::OpenTextPrompt(TextPromptKind::SaveCustomVehicle), "Saves the verified current vehicle model and current menu settings; not a full live customization snapshot.", true));
+                items.push(MenuItem::tag("Saved Build State", hook::saved_vehicle_status(), "Verified spawn and per-field results: verified readback, issued native calls, skipped/failed operations.", true));
+                items.push(MenuItem::option("Release Saved Vehicle Effects", Action::ReleaseSavedVehicleEffects, "Releases scoped God Mode, Power and Fuel Burn Rate; restores tracked baselines during gameplay.", true));
                 items.push(MenuItem::sep(&format!("---Saved Rides ({})---", self.saved_vehicles.len())));
                 if self.saved_vehicles.is_empty() {
                     items.push(MenuItem::tag("No Saved Rides Yet", "Empty".into(), "Use 'Save Current Vehicle Build...' above to persist your ride!", true));
@@ -4607,7 +4609,7 @@ impl MenyooState {
                         items.push(MenuItem::option(
                             name,
                             Action::LoadSavedVehicle(idx),
-                            "Loads & spawns saved custom vehicle with paint, mods & tuning!",
+                            "Spawns the model first, then applies saved fields only to its verified identity. Runtime effects remain scoped to that vehicle.",
                             true,
                         ).with_preview_spec(PreviewSpec {
                             kind: PreviewKind::Vehicle,
@@ -6304,51 +6306,36 @@ impl MenyooState {
                 self.push_toast("Apex Customs", "Upgrade requested", "See Grip State and Protection State for tracked overrides.", Duration::from_secs(4), false);
             }
             Action::LoadSavedVehicle(idx) => {
-                if let Some(name) = self.saved_vehicles.get(idx).cloned()
-                    && let Some(v) = trainer::load_custom_vehicle(&self.stuff_dir, &name)
-                {
-                    self.veh_custom_rgb = v.primary_rgb;
-                    self.veh_sec_rgb = v.secondary_rgb;
-                    self.veh_mod_kit = v.mod_kit;
-                    self.veh_dirt_level = v.dirt_level;
-                    self.veh_invincible = v.invincible;
-                    self.veh_power_mult = v.power_mult;
-                    self.veh_plate_text = v.plate_text.clone();
-                    self.veh_neon_channels = [
-                        (v.neon_channels & 1) != 0,
-                        (v.neon_channels & 2) != 0,
-                        (v.neon_channels & 4) != 0,
-                        (v.neon_channels & 8) != 0,
-                    ];
-                    self.veh_neon_enabled = v.neon_channels != 0;
-                    self.veh_extras_mask = v.extras_mask;
-                    self.veh_gloss = v.gloss;
-                    self.veh_livery = v.livery;
-                    self.veh_fuel_rate = v.fuel_rate;
-                    self.veh_rainbow = false;
-                    self.sync_hook_loops();
-                    if v.hash64 != 0 {
-                        let _ = hook::enqueue(MainThreadCmd::SpawnVehicleHash64 {
-                            hash64: v.hash64,
-                            keep_prev: self.cfg.keep_spawned_vehicles,
-                            warp_inside: self.cfg.spawn_inside_vehicle,
-                        });
-                    }
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleCustomRgb(v.primary_rgb));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleSecondaryRgb(v.secondary_rgb));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleModKit(v.mod_kit));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleDirtLevel(v.dirt_level));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleGodMode(v.invincible));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleNeonChannels(self.veh_neon_channels));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleGloss(v.gloss));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleLivery(v.livery));
-                    let _ = hook::enqueue(MainThreadCmd::SetVehicleFuelRate(v.fuel_rate));
-                    for extra_id in 1..=13u32 {
-                        if (v.extras_mask & (1u32 << extra_id)) != 0 {
-                            let _ = hook::enqueue(MainThreadCmd::SetVehicleExtra { extra_id, enable: true });
-                        }
-                    }
-                    self.push_toast("Apex Customs", "Loaded Ride", &format!("Loaded custom build: {} [{}]", v.name, v.plate_text), Duration::from_secs(4), true);
+                if hook::has_pending_spawn() || hook::vehicle_spawn_uncertain() || hook::saved_vehicle_effects_active() {
+                    self.push_toast("Saved Vehicles", "Unavailable", "Finish the vehicle request or release previous saved effects first. Unresolved callbacks require a restart.", Duration::from_secs(5), false);
+                    return;
+                }
+                let Some(name) = self.saved_vehicles.get(idx).cloned() else { return; };
+                let Some(v) = trainer::load_custom_vehicle(&self.stuff_dir, &name) else {
+                    self.push_toast("Saved Vehicles", "Invalid preset", "Could not read the file or validate its fields.", Duration::from_secs(4), false);
+                    return;
+                };
+                let Some(build) = hook::SavedVehicleBuild::from_preset(&v) else {
+                    self.push_toast("Saved Vehicles", "Invalid preset", "Invalid model, mask or tuning range.", Duration::from_secs(4), false);
+                    return;
+                };
+                // Do not change global toggles or slider values at submission.
+                // All fields travel inside the one immutable spawn request.
+                if hook::enqueue(MainThreadCmd::SpawnSavedVehicle {
+                    build,
+                    keep_prev: self.cfg.keep_spawned_vehicles,
+                    warp_inside: self.cfg.spawn_inside_vehicle,
+                }) {
+                    self.push_toast("Saved Vehicles", "Queued", &format!("{} [{}]; see Saved Build State.", v.name, v.plate_text), Duration::from_secs(4), false);
+                } else {
+                    self.push_toast("Saved Vehicles", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
+                }
+            }
+            Action::ReleaseSavedVehicleEffects => {
+                if hook::enqueue(MainThreadCmd::ReleaseSavedVehicleEffects) {
+                    self.push_toast("Saved Vehicles", "Release queued", "Resume gameplay for original-value restoration.", Duration::from_secs(4), false);
+                } else {
+                    self.push_toast("Saved Vehicles", "Unavailable", "Main-thread hook unavailable or command queue full.", Duration::from_secs(4), false);
                 }
             }
             Action::ToggleVehInvincible => {
