@@ -33,8 +33,23 @@ pub enum FitnessAction {
     RestoreStaminaModifiers,
     RefillHealth,
     SetArmor,
+    SetSkinModel(SkinTarget),
     GrantCash(i64),
 }
+// Captured on the simulation thread; checked again against the script player
+// before requesting or applying a model. Never reinterpret an engine pointer
+// as a script GUID.
+#[derive(Clone, Copy, Debug)]
+pub struct SkinTarget {
+    model: u64,
+    restore: bool,
+    expected_ptr: u64,
+    expected_model: u64,
+    local_ped_rva: u64,
+    vehicle_rva: u64,
+    entity_type_offset: u64,
+}
+
 pub const NAMES: [&str; 4] = ["Health Capacity", "Stamina Capacity", "Melee Stamina Capacity", "Focus Capacity"];
 pub const LEVEL_NAMES: [&str; 3] = ["Strength", "Cardio", "Focus"];
 pub const LEVEL_MAX: [i32; 3] = [4, 3, 3];
@@ -63,6 +78,18 @@ const EXISTS: Native = (0x03C0_7510, 0xD1F0_E988_2BD4_2914);
 // Scarlett handler map (GTAVI Master c274e4d0), names/float arguments
 // cross-checked against RAGEngineer/GTAVI-Native-Database natives.txt.
 // These are script handlers, never raw internal population-global addresses.
+// Experimental script-native model streaming sequence. Handler RVAs are
+// from GTAVI Master c274e4d0; signatures cross-checked against RAGEngineer
+// natives.txt and modpapi/scripthook-vi trainer.hpp (the setter is a guess).
+// Hash verification is necessary, but does not prove the engine ABI.
+const SKIN_MODEL_GET: Native = (0x03C0_A460, 0x6DEF_2C9A_2589_560C);
+const SKIN_MODEL_VALID: Native = (0x0445_F9B0, 0xF848_F103_C6D3_7271);
+const SKIN_MODEL_IS_PED: Native = (0x0446_04E0, 0x292E_8225_3C0F_6216);
+const SKIN_MODEL_REQUEST: Native = (0x0446_1060, 0x9DB9_03CF_05D7_01C5);
+const SKIN_MODEL_LOADED: Native = (0x0446_95E0, 0x622A_2E49_ED7C_4747);
+const SKIN_MODEL_RELEASE: Native = (0x0446_0770, 0xD742_B065_B526_9106);
+const SKIN_MODEL_SET: Native = (0x044F_CDC0, 0x895C_EAF9_12BF_C7FF);
+
 const POP_PED: [Native; 2] = [
     (0x04BD_B5E0, 0x5E3F_C767_85AA_9EBC), // scenario peds
     (0x04BD_BD40, 0x1DF5_91DA_54F2_AAC0), // ambient peds
@@ -241,6 +268,8 @@ pub fn snapshot() -> Option<FitnessSnapshot> {
 pub fn enabled(r: &RvaTable) -> bool { r.experimental_fitness_native == 1 }
 
 pub fn population_enabled(r: &RvaTable) -> bool { r.experimental_population_native == 1 }
+
+pub fn skin_enabled(r: &RvaTable) -> bool { r.experimental_skin_native == 1 }
 pub fn character_name(id: u32) -> &'static str {
     match id {
         0x2FE5_AF54 => "Lucia",
@@ -360,7 +389,42 @@ struct Request {
     epoch: u64,
     queued: Instant,
     cash: Option<CashTransaction>,
+    skin: Option<SkinProgress>,
 }
+
+#[derive(Clone, Copy)]
+struct SkinProgress {
+    index: u32,
+    character: u32,
+    ped: [u64; 2],
+    issued: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SkinOriginal {
+    base: u64,
+    index: u32,
+    character: u32,
+    model: u64,
+    last_target: u64,
+}
+static SKIN_ORIGINAL: Mutex<Option<SkinOriginal>> = Mutex::new(None);
+// A stream reference can outlive a timed-out/cancelled mailbox job. Only the
+// script detour releases it; no native calls from the UI or simulation thread.
+static SKIN_STREAM: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static SKIN_STREAM_PENDING: AtomicBool = AtomicBool::new(false);
+static SKIN_JOB_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn skin_busy() -> bool {
+    SKIN_JOB_ACTIVE.load(Ordering::Acquire) || SKIN_STREAM_PENDING.load(Ordering::Acquire)
+}
+
+pub(crate) fn native_original_skin() -> u64 {
+    SKIN_ORIGINAL.lock().unwrap_or_else(|e| e.into_inner()).map_or(0, |s| s.model)
+}
+
+fn finish_skin_job() { SKIN_JOB_ACTIVE.store(false, Ordering::Release); }
+
 static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
 // Published while holding REQUEST. The permanent detour can skip the mutex
 // when idle, without bypassing the epoch check or a queued cash transaction.
@@ -510,6 +574,9 @@ fn notify(action: FitnessAction, message: &'static str, success: bool) {
         cash_status(message);
         tracing::info!(success, result = message, "Cash transaction result");
         "Cash Transaction"
+    } else if matches!(action, FitnessAction::SetSkinModel(_)) {
+        tracing::info!(success, result = message, "Native skin swap result");
+        "Skin Changer"
     } else { "Fitness / Buffs" };
     crate::hook::report_trainer_notice(feature, message, success);
 }
@@ -573,7 +640,9 @@ pub fn clear() {
     PERIODIC_EPOCH.store(0, Ordering::Release);
     POPULATION_EPOCH.store(0, Ordering::Release);
     if let Ok(mut q) = REQUEST.try_lock() {
-        *q = None;
+        if q.take().is_some_and(|job| matches!(job.action, FitnessAction::SetSkinModel(_))) {
+            finish_skin_job();
+        }
         REQUEST_PENDING.store(false, Ordering::Release);
     }
     if CASH_ACTIVE.load(Ordering::Acquire) {
@@ -588,8 +657,15 @@ pub fn clear() {
 }
 
 pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'static str> {
-    if !enabled(r) { return Err("Experimental native backend disabled in rvas.json."); }
+    let skin = matches!(action, FitnessAction::SetSkinModel(_));
+    if skin {
+        if !skin_enabled(r) { return Err("Enable experimental_skin_native for the experimental model path."); }
+    } else if !enabled(r) { return Err("Experimental native backend disabled in rvas.json."); }
     let automatic = matches!(action, FitnessAction::AutoProbe { .. });
+    if skin_busy() {
+        if automatic { return Ok(()); }
+        return Err("Model swap or streaming cleanup is still pending.");
+    }
     if automatic && AUTO_INSTALL_FAILED.load(Ordering::Acquire) { return Ok(()); }
     if let FitnessAction::GrantCash(amount) = action {
         if !(1..=10_000_000).contains(&amount) { return Err("Cash grant must be between 1 and 10,000,000."); }
@@ -601,6 +677,10 @@ pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'st
         Err(_) if automatic => return Ok(()),
         Err(_) => return Err("Script native dispatcher busy."),
     };
+    if skin_busy() {
+        if automatic { return Ok(()); }
+        return Err("Model swap or streaming cleanup is still pending.");
+    }
     if let Some(p) = pending.as_ref().filter(|p| p.epoch == epoch) {
         if automatic { return Ok(()); }
         if !matches!(p.action, FitnessAction::AutoProbe { .. }) {
@@ -619,7 +699,8 @@ pub fn submit(base: u64, r: &RvaTable, action: FitnessAction) -> Result<(), &'st
         CASH_ACTIVE.store(true, Ordering::Release);
         *CASH_DIAG.lock().unwrap_or_else(|e| e.into_inner()) = CashDiagnostics::new("Queued for script tick");
     }
-    *pending = Some(Request { base, action, epoch, queued: Instant::now(), cash: None });
+    if skin { SKIN_JOB_ACTIVE.store(true, Ordering::Release); }
+    *pending = Some(Request { base, action, epoch, queued: Instant::now(), cash: None, skin: None });
     if !automatic { STATUS.store(2, Ordering::Release); }
     REQUEST_PENDING.store(true, Ordering::Release);
     Ok(())
@@ -641,6 +722,9 @@ pub fn poll_timeout() {
             finish_cash(job.cash.as_ref().is_some_and(|s| s.attempted));
             notify(job.action,"Cash request timed out; no batch retried. Inspect actual balance.",false);
             let _ = crate::hook::enqueue(crate::hook::MainThreadCmd::RefreshCashBalancesQuiet);
+        } else if matches!(job.action, FitnessAction::SetSkinModel(_)) {
+            finish_skin_job();
+            notify(job.action, "Model swap timed out; inspect active skin. No setter retried.", false);
         } else {
             notify(job.action,"No script UpdateAll tick within 10 seconds; request cancelled.",false);
         }
@@ -655,6 +739,9 @@ extern "system" fn update_detour(collection: *mut c_void) {
     let original: extern "system" fn(*mut c_void) = unsafe { std::mem::transmute(addr) };
     original(collection);
     if !REQUEST_PENDING.load(Ordering::Acquire) {
+        if SKIN_STREAM_PENDING.load(Ordering::Acquire) {
+            service_skin_stream_cleanup();
+        }
         if STAMINA_MONITOR.load(Ordering::Acquire) {
             service_stamina_override();
         }
@@ -677,8 +764,10 @@ extern "system" fn update_detour(collection: *mut c_void) {
     let Some(mut job) = pending.take() else { return; };
     REQUEST_PENDING.store(false, Ordering::Release);
     let cash = matches!(job.action, FitnessAction::GrantCash(_));
+    let skin = matches!(job.action, FitnessAction::SetSkinModel(_));
     if job.epoch != EPOCH.load(Ordering::Acquire) {
         if cash { finish_cash(job.cash.as_ref().is_some_and(|s| s.attempted)); }
+        if skin { finish_skin_job(); }
         return;
     }
     if let FitnessAction::AutoProbe { attributes } = job.action {
@@ -704,19 +793,25 @@ extern "system" fn update_detour(collection: *mut c_void) {
     if job.cash.is_none() && job.queued.elapsed() >= Duration::from_secs(10) {
         STATUS.store(6, Ordering::Release);
         if cash { finish_cash(false); }
-        notify(job.action,"Script request timed out; no pending batch retried.",false);
+        if skin { finish_skin_job(); }
+        notify(job.action, if skin {
+            "Model swap timed out; inspect active skin. No setter retried."
+        } else { "Script request timed out; no pending batch retried." }, false);
         return;
     }
     STATUS.store(3, Ordering::Release);
     let result = Session::open(job.base).and_then(|s| {
         if let FitnessAction::GrantCash(amount) = job.action {
             tick_cash(&s,&mut job,amount)
+        } else if let FitnessAction::SetSkinModel(target) = job.action {
+            tick_skin(&s, &mut job, target)
         } else {
             run_action(&s,job.action,job.epoch).map(Step::Complete)
         }
     });
     if EPOCH.load(Ordering::Acquire) != job.epoch {
         if cash { finish_cash(job.cash.as_ref().is_some_and(|s| s.attempted)); }
+        if skin { finish_skin_job(); }
         clear_observed_character();
         STATUS.store(8, Ordering::Release);
         return;
@@ -728,6 +823,7 @@ extern "system" fn update_detour(collection: *mut c_void) {
             REQUEST_PENDING.store(true, Ordering::Release);
         }
         Ok(Step::Complete(message)) => {
+            if skin { finish_skin_job(); }
             if cash {
                 finish_cash(false);
                 // Balance UI remains on the existing main-thread read path.
@@ -737,6 +833,7 @@ extern "system" fn update_detour(collection: *mut c_void) {
             notify(job.action,message,true);
         }
         Err(reason) => {
+            if skin { finish_skin_job(); }
             if cash {
                 finish_cash(job.cash.as_ref().is_some_and(|s| s.attempted));
                 let _ = crate::hook::enqueue(crate::hook::MainThreadCmd::RefreshCashBalancesQuiet);
@@ -818,13 +915,17 @@ impl Session {
     fn character(&self) -> Result<u32, &'static str> {
         self.active_player().map(|(_, id)| id)
     }
-    fn ped(&self) -> Result<[u64;2], &'static str> {
-        let (index, character) = self.active_player()?;
+    fn ped_for_index(&self, index: u32) -> Result<[u64;2], &'static str> {
         let ret = self.call(PED_ID, &[u64::from(index)], 2)?;
         let ped = [ret[0],ret[1]];
         if ped == [0,0] || ped.contains(&u64::MAX) || !self.flag(EXISTS,&ped)? {
             return Err("Local player GUID is unavailable.");
         }
+        Ok(ped)
+    }
+    fn ped(&self) -> Result<[u64;2], &'static str> {
+        let (index, character) = self.active_player()?;
+        let ped = self.ped_for_index(index)?;
         observe_character(character);
         Ok(ped)
     }
@@ -1432,6 +1533,186 @@ fn service_periodic_refills() {
     state.status = status;
 }
 
+fn raw_skin_model(base: u64, local_ped_rva: u64, entity_type_offset: u64)
+    -> Result<(u64, u64), &'static str>
+{
+    if local_ped_rva == 0 || entity_type_offset == 0 {
+        return Err("Local player/model RVAs unavailable.");
+    }
+    let ped = safe_read::<u64>((base + local_ped_rva) as usize)
+        .filter(|&p| p > 0x10000).ok_or("Local ped unavailable.")?;
+    if safe_read::<u8>((ped + entity_type_offset) as usize) != Some(3) {
+        return Err("Local entity is not a ped.");
+    }
+    // Same live model-info layout used by the existing RVA skin path.
+    let model_info = safe_read::<u64>((ped + 0x20) as usize)
+        .filter(|&p| p > 0x10000).ok_or("Local model info unavailable.")?;
+    let model = safe_read::<u64>((model_info + 0x60) as usize)
+        .filter(|&m| m != 0 && m != u64::MAX).ok_or("Local model hash unavailable.")?;
+    Ok((ped, model))
+}
+
+fn skin_preconditions(base: u64, vehicle_rva: u64) -> Result<(), &'static str> {
+    crate::hook::native_skin_runtime_guard()?;
+    if cash_busy() { return Err("Wait for the cash transaction and cooldown."); }
+    if STAMINA_STATE.try_lock().map(|s| s.saved.is_some()).unwrap_or(true) {
+        return Err("Restore original stamina modifiers before changing skin.");
+    }
+    if vehicle_rva == 0 { return Err("Current vehicle RVA required for skin swap."); }
+    let vehicle = safe_read::<u64>((base + vehicle_rva) as usize)
+        .ok_or("Current vehicle state unavailable.")?;
+    if vehicle > 0x10000 { return Err("Exit the vehicle before changing skin."); }
+    Ok(())
+}
+
+pub(crate) fn submit_skin(base: u64, r: &RvaTable, model: u64, restore: bool) -> Result<(), &'static str> {
+    if !skin_enabled(r) { return Err("Experimental skin native backend disabled in rvas.json."); }
+    if !trainer::known_waypoint_build(base) { return Err("Unsupported Scarlett executable."); }
+    if model == 0 || model == u64::MAX { return Err("Invalid target model hash."); }
+    skin_preconditions(base, r.current_vehicle)?;
+    let (expected_ptr, expected_model) = raw_skin_model(base, r.local_player_ped, r.entity_type)?;
+    submit(base, r, FitnessAction::SetSkinModel(SkinTarget {
+        model, restore, expected_ptr, expected_model,
+        local_ped_rva: r.local_player_ped, vehicle_rva: r.current_vehicle,
+        entity_type_offset: r.entity_type,
+    }))
+}
+
+fn skin_story_context(session: &Session) -> Result<(u32, u32), &'static str> {
+    let index = session.scalar(PLAYER_INDEX, &[])?;
+    let character = session.scalar(CURRENT_CHAR, &[])?;
+    if !CHARACTERS.contains(&character) { return Err("Story protagonist unavailable."); }
+    Ok((index, character))
+}
+
+fn skin_model_readback(session: &Session, index: u32, target: SkinTarget)
+    -> Result<([u64; 2], u64, u64), &'static str>
+{
+    let ped = session.ped_for_index(index)?;
+    let (ptr, raw_model) = raw_skin_model(session.base, target.local_ped_rva, target.entity_type_offset)?;
+    let script_model = session.call(SKIN_MODEL_GET, &ped, 1)?[0];
+    // Never truncate the live catalog's 64-bit model key to a 32-bit hash.
+    if script_model != raw_model { return Err("Script and live model hashes disagree."); }
+    Ok((ped, ptr, raw_model))
+}
+
+fn confirm_skin_swap(target: SkinTarget) {
+    let mut original = SKIN_ORIGINAL.lock().unwrap_or_else(|e| e.into_inner());
+    if original.is_some_and(|s| s.model == target.model) { *original = None; }
+    drop(original);
+    clear_observed_character();
+    crate::hook::complete_native_skin_swap(target.model);
+}
+
+fn tick_skin(session: &Session, job: &mut Request, target: SkinTarget) -> Result<Step, &'static str> {
+    if job.epoch != configuration_epoch() || !crate::hook::is_installed() {
+        return Err("Model swap cancelled.");
+    }
+    if let Some(progress) = job.skin {
+        if progress.issued {
+            // The setter was already called. Never retry it, even if the
+            // engine defers creating the new ped or the result is uncertain.
+            let Ok((index, character)) = skin_story_context(session) else { return Ok(Step::Pending); };
+            if (index, character) != (progress.index, progress.character) {
+                return Err("Story protagonist changed during model swap; original retained.");
+            }
+            if skin_model_readback(session, index, target).is_ok_and(|(_, _, model)| model == target.model) {
+                confirm_skin_swap(target);
+                return Ok(Step::Complete("Player model readback verified; wardrobe refresh requested."));
+            }
+            return Ok(Step::Pending);
+        }
+        skin_preconditions(session.base, target.vehicle_rva)?;
+        if skin_story_context(session)? != (progress.index, progress.character) {
+            return Err("Story protagonist changed during streaming; no swap issued.");
+        }
+        let (ped, ptr, model) = skin_model_readback(session, progress.index, target)?;
+        if ped != progress.ped || ptr != target.expected_ptr || model != target.expected_model {
+            return Err("Player model changed during streaming; no swap issued.");
+        }
+        if !session.flag(SKIN_MODEL_LOADED, &[target.model])? { return Ok(Step::Pending); }
+        if job.epoch != configuration_epoch() || !crate::hook::is_installed() {
+            return Err("Model swap cancelled before setter.");
+        }
+        // Capture the original before issuing the setter; keep it if the
+        // engine accepts the call but verification times out.
+        {
+            let mut original = SKIN_ORIGINAL.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = original.get_or_insert(SkinOriginal {
+                base: session.base, index: progress.index, character: progress.character,
+                model: target.expected_model, last_target: target.model,
+            });
+            if (saved.base, saved.index, saved.character) != (session.base, progress.index, progress.character) {
+                return Err("Original model belongs to another protagonist.");
+            }
+            saved.last_target = target.model;
+        }
+        job.skin = Some(SkinProgress { issued: true, ..progress });
+        session.call(SKIN_MODEL_SET, &[u64::from(progress.index), target.model, 0], 0)?;
+        clear_observed_character();
+        return Ok(Step::Pending);
+    }
+
+    skin_preconditions(session.base, target.vehicle_rva)?;
+    session.preflight(&[PLAYER_INDEX, PLAYER_CHARACTER, CURRENT_CHAR, PED_ID, EXISTS,
+        SKIN_MODEL_GET, SKIN_MODEL_VALID, SKIN_MODEL_IS_PED, SKIN_MODEL_REQUEST,
+        SKIN_MODEL_LOADED, SKIN_MODEL_RELEASE, SKIN_MODEL_SET])?;
+    let saved = *SKIN_ORIGINAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (index, character) = if saved.is_none() {
+        // First swap requires both independent protagonist checks.
+        session.active_player()?
+    } else {
+        skin_story_context(session)?
+    };
+    let (ped, ptr, model) = skin_model_readback(session, index, target)?;
+    if ptr != target.expected_ptr || model != target.expected_model {
+        return Err("Player changed before model request.");
+    }
+    if let Some(saved) = saved {
+        if (saved.base, saved.index, saved.character) != (session.base, index, character)
+            || (model != saved.model && model != saved.last_target)
+        {
+            return Err("Original model belongs to another character or current skin changed externally.");
+        }
+        if target.restore && target.model != saved.model {
+            return Err("Restore target does not match the saved original model.");
+        }
+    } else if target.restore {
+        return Err("No original native model recorded.");
+    }
+    if model == target.model {
+        confirm_skin_swap(target);
+        return Ok(Step::Complete("Requested model already active and verified."));
+    }
+    if !session.flag(SKIN_MODEL_VALID, &[target.model])?
+        || !session.flag(SKIN_MODEL_IS_PED, &[target.model])?
+    {
+        return Err("Target is not a valid ped model.");
+    }
+    let mut stream = SKIN_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+    if stream.is_some() { return Err("Previous model stream cleanup is pending."); }
+    if job.epoch != configuration_epoch() { return Err("Model request cancelled."); }
+    session.call(SKIN_MODEL_REQUEST, &[target.model, 0], 0)?;
+    *stream = Some((session.base, target.model));
+    SKIN_STREAM_PENDING.store(true, Ordering::Release);
+    job.skin = Some(SkinProgress { index, character, ped, issued: false });
+    Ok(Step::Pending)
+}
+
+fn service_skin_stream_cleanup() {
+    let Ok(queue) = REQUEST.try_lock() else { return; };
+    if queue.is_some() || SKIN_JOB_ACTIVE.load(Ordering::Acquire) { return; }
+    let Ok(mut stream) = SKIN_STREAM.try_lock() else { return; };
+    if let Some((base, model)) = stream.take() {
+        // Attempt exactly one release on the validated script path, including
+        // after timeout/cancellation. Do not retry unknown or changed handlers.
+        if let Err(reason) = Session::open(base).and_then(|s| s.call(SKIN_MODEL_RELEASE, &[model], 0)) {
+            tracing::warn!(model, reason, "Skin stream release not confirmed");
+        }
+    }
+    SKIN_STREAM_PENDING.store(false, Ordering::Release);
+}
+
 fn run_action(session: &Session, action: FitnessAction, epoch: u64) -> Result<&'static str,&'static str> {
     // Restore can target the previous validated GUID, even while the new
     // protagonist is loading. All other actions resolve the current ped.
@@ -1498,6 +1779,7 @@ fn run_action(session: &Session, action: FitnessAction, epoch: u64) -> Result<&'
         FitnessAction::RestoreStaminaModifiers => restore_stamina(session),
         FitnessAction::RefillHealth => refill_health(session, ped),
         FitnessAction::SetArmor => refill_armor(session,ped),
+        FitnessAction::SetSkinModel(_) => Err("Skin request must use the streaming dispatcher."),
         FitnessAction::GrantCash(_) => Err("Cash request must use the transaction dispatcher."),
     }
 }

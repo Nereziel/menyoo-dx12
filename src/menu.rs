@@ -1921,6 +1921,10 @@ impl MenyooState {
             self.push_toast("Menyoo Hot-Reload", "Deferred", "Turn off First-Person/Detached Cam and reset FOV, then resume gameplay.", Duration::from_secs(4), false);
             return;
         }
+        if crate::native_fitness::skin_busy() {
+            self.push_toast("Menyoo Hot-Reload", "Deferred", "Model streaming or swap pending; resume gameplay.", Duration::from_secs(4), false);
+            return;
+        }
         self.cfg = MenyooConfig::load(&self.stuff_dir);
         self.rvas = RvaTable::load(&self.stuff_dir);
         hook::refresh_rvas(&self.rvas);
@@ -2848,14 +2852,13 @@ impl MenyooState {
                     && hash64 != 0
                 {
                     if hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(hash64)) {
-                        self.active_skin_label = label.clone();
                         sound::play(MenuSound::Select);
                         self.push_toast(
                             "Skin Changer",
                             "Swapping Skin...",
-                            &format!("Streaming & becoming {label}!"),
+                            &format!("Model request queued: {label}."),
                             Duration::from_secs(4),
-                            true,
+                            false,
                         );
                     } else {
                         sound::play(MenuSound::Error);
@@ -3190,6 +3193,13 @@ impl MenyooState {
                 let swap_seq = hook::player_skin_swap_seq();
                 if swap_seq != self.seen_skin_swap_seq && w.ped_ptr != 0 && hook_ready {
                     self.seen_skin_swap_seq = swap_seq;
+                    let model = hook::last_confirmed_skin_hash64();
+                    self.active_skin_label = if hook::orig_player_skin_hash64() == 0 {
+                        "Original Story Character".into()
+                    } else {
+                        self.live_peds.iter().find(|p| p.hash64 == model)
+                            .map(|p| p.name.clone()).unwrap_or_else(|| format!("0x{model:016X}"))
+                    };
                     self.active_outfit_idx = 0;
                     self.live_outfits_scanned = false;
                 }
@@ -3869,13 +3879,19 @@ impl MenyooState {
                 ];
                 let filter_lbl = SKIN_FILTERS[self.skin_filter_idx % SKIN_FILTERS.len()];
                 items.push(MenuItem::sep("---Active Player Skin---"));
-                items.push(MenuItem::tag("Active Skin", self.active_skin_label.clone(), "Currently active playable ped model", true));
+                items.push(MenuItem::tag("Active Skin", self.active_skin_label.clone(), "Last confirmed playable ped model", true));
+                let skin_ready = hook::skin_backend_available(&self.rvas);
+                items.push(MenuItem::tag("Skin Backend", hook::skin_backend_label(&self.rvas).into(),
+                    "Mapped RVA preferred. Experimental native path uses async streaming and model readback.", true));
+                if crate::native_fitness::skin_busy() {
+                    items.push(MenuItem::tag("Swap Status", "Pending / cleanup".into(), "Resume gameplay; do not switch characters.", true));
+                }
                 if hook::orig_player_skin_hash64() != 0 {
                     items.push(MenuItem::option(
                         "Restore Original Character",
                         Action::RestoreOriginalSkin,
-                        "Swaps back cleanly to your original Story Mode protagonist!",
-                        true,
+                        "Restore the saved model for the same Story Mode protagonist.",
+                        skin_ready,
                     ));
                 }
                 items.push(MenuItem::submenu(
@@ -3904,8 +3920,8 @@ impl MenyooState {
                 items.push(MenuItem::option(
                     "Become Skin by Hash / Name...",
                     Action::OpenTextPrompt(TextPromptKind::CustomSkinHash),
-                    "Enter a 64-bit hex model hash (0x...) or ped name to swap directly!",
-                    true,
+                    "Enter a 64-bit hex model hash or scanned ped name; avoid scripted scenes.",
+                    skin_ready,
                 ));
                 if !self.live_peds.is_empty() {
                     let needle = self.skin_search.to_ascii_lowercase();
@@ -3935,8 +3951,8 @@ impl MenyooState {
                         items.push(MenuItem::option(
                             &format!("Become: {}", p.name),
                             Action::BecomePlayerSkin(idx),
-                            &format!("LIVE ChangePlayerPed swap into {} (0x{:016X}) with full camera & wardrobe support!", p.name, p.hash64),
-                            true,
+                            &format!("Request model {} (0x{:016X}); verify the result in gameplay.", p.name, p.hash64),
+                            skin_ready,
                         ));
                     }
                     if shown == 0 {
@@ -8453,26 +8469,24 @@ impl MenyooState {
             Action::BecomePlayerSkin(idx) => {
                 if let Some(p) = self.live_peds.get(idx).cloned() {
                     if hook::enqueue(MainThreadCmd::SetPlayerSkinHash64(p.hash64)) {
-                        self.active_skin_label = p.name.clone();
                         self.push_toast(
                             "Skin Changer",
                             "Swapping Player Skin",
-                            &format!("Becoming {} (0x{:016X}) — outfits auto-refresh after swap!", p.name, p.hash64),
+                            &format!("Requested {} (0x{:016X}); outfits refresh after confirmed swap.", p.name, p.hash64),
                             Duration::from_secs(4),
-                            true,
+                            false,
                         );
                     }
                 }
             }
             Action::RestoreOriginalSkin => {
                 if hook::enqueue(MainThreadCmd::RestoreOriginalPlayerSkin) {
-                    self.active_skin_label = "Original Story Character".into();
                     self.push_toast(
                         "Skin Changer",
                         "Restoring Original Skin",
-                        "Swapping back to your original Story Mode character!",
+                        "Original model restore requested.",
                         Duration::from_secs(3),
-                        true,
+                        false,
                     );
                 }
             }

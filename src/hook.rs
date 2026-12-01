@@ -673,7 +673,41 @@ pub fn player_skin_swap_seq() -> u64 {
 
 /// Returns the saved original player model hash64 (non-zero once swapped at least once).
 pub fn orig_player_skin_hash64() -> u64 {
-    ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed)
+    let native = crate::native_fitness::native_original_skin();
+    if native != 0 { native } else { ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) }
+}
+
+pub fn last_confirmed_skin_hash64() -> u64 {
+    LAST_CONFIRMED_SKIN_HASH64.load(Ordering::Acquire)
+}
+
+pub(crate) fn complete_native_skin_swap(hash: u64) {
+    LAST_CONFIRMED_SKIN_HASH64.store(hash, Ordering::Release);
+    DIAG_CASH_VALID.store(0, Ordering::Release);
+    PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
+}
+
+fn use_native_skin(r: &RvaTable) -> bool {
+    crate::native_fitness::native_original_skin() != 0
+        || (ORIG_PLAYER_SKIN_HASH64.load(Ordering::Acquire) == 0
+            && r.fn_change_player_ped == 0 && crate::native_fitness::skin_enabled(r))
+}
+
+pub fn skin_backend_label(r: &RvaTable) -> &'static str {
+    if use_native_skin(r) {
+        if crate::native_fitness::skin_enabled(r) { "Script native (experimental)" }
+        else { "Native restore requires opt-in" }
+    } else if r.fn_change_player_ped != 0 {
+        "Mapped RVA"
+    } else {
+        "Unavailable; enable experimental_skin_native"
+    }
+}
+
+pub fn skin_backend_available(r: &RvaTable) -> bool {
+    is_installed() && !crate::native_fitness::skin_busy()
+        && if use_native_skin(r) { crate::native_fitness::skin_enabled(r) }
+        else { r.fn_change_player_ped != 0 }
 }
 
 /// Returns the last read/applied MetaPed outfit handle hash (`0` if unknown).
@@ -952,6 +986,7 @@ static VEH_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LOD_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ORIG_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
 static PLAYER_SKIN_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_CONFIRMED_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
 static DIAG_PED_EXPR_MAP: AtomicU64 = AtomicU64::new(0);
 static BODY_FAT_BITS: AtomicU32 = AtomicU32::new(0);
 static BODY_MUSCLE_BITS: AtomicU32 = AtomicU32::new(0);
@@ -2249,6 +2284,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     }
     if camera_teardown_pending() {
         return Err("Turn off First-Person/Detached Cam and reset FOV, then resume gameplay.");
+    }
+    if crate::native_fitness::skin_busy() {
+        return Err("Model streaming or swap pending; resume gameplay before disabling the hook.");
     }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4992,6 +5030,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::SetPlayerSkinHash64(hash64) => {
+            if use_native_skin(rvas) {
+                if let Err(reason) = crate::native_fitness::submit_skin(base, rvas, hash64, false) {
+                    report_trainer_notice("Skin Changer", reason, false);
+                }
+                return;
+            }
             if !skin_swap_available(base, rvas) { return; }
             if hash64 != 0 {
                 // Capture original Story Mode player model hash once before first swap!
@@ -5012,6 +5056,13 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::RestoreOriginalPlayerSkin => {
+            let native = crate::native_fitness::native_original_skin();
+            if native != 0 {
+                if let Err(reason) = crate::native_fitness::submit_skin(base, rvas, native, true) {
+                    report_trainer_notice("Skin Changer", reason, false);
+                }
+                return;
+            }
             if !skin_swap_available(base, rvas) { return; }
             let orig_h = ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
             if orig_h != 0 {
@@ -5041,8 +5092,24 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
     }
 }
 
+pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
+    if !is_installed() { return Err("Main-thread hook unavailable."); }
+    if camera_teardown_pending() || photo_freeze_active()
+        || LOOP_MASK_EX.load(Ordering::Acquire) & (LOOP_EX_LOCK_PHYSIQUE | LOOP_EX_FREEZE_WORLD) != 0
+        || LOOP_MASK.load(Ordering::Acquire) & (LOOP_FREECAM_NOCLIP | LOOP_INVISIBLE) != 0
+    {
+        return Err("Disable camera, freeze, noclip, invisibility and physique lock before swapping skin.");
+    }
+    if HAS_PENDING_PED.load(Ordering::Acquire) || HAS_PED_SPAWN_QUEUE.load(Ordering::Acquire) {
+        return Err("Another ped spawn is pending.");
+    }
+    Ok(())
+}
+
 fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
-    let reason = if rvas.fn_change_player_ped == 0 || !trainer::known_waypoint_build(base) {
+    let reason = if crate::native_fitness::skin_busy() || crate::native_fitness::native_original_skin() != 0 {
+        Some("Finish the native skin swap and restore the original model first.")
+    } else if rvas.fn_change_player_ped == 0 || !trainer::known_waypoint_build(base) {
         Some("Skin swap RVA unavailable or title build unverified.")
     } else if crate::native_fitness::cash_busy() {
         Some("Wait until the cash transaction and cooldown finish.")
@@ -8997,6 +9064,7 @@ fn finish_ped_spawn_now(
                     if hash64 == ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) {
                         ORIG_PLAYER_SKIN_HASH64.store(0, Ordering::Relaxed);
                     }
+                    LAST_CONFIRMED_SKIN_HASH64.store(hash64, Ordering::Release);
                     PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
                 } else {
                     report_trainer_notice("Skin Changer", "Player swap could not be confirmed.", false);
