@@ -27,6 +27,9 @@ pub enum FitnessAction {
     AllBuffs { on: bool },
     RefillFocus,
     RefillStamina,
+    ReadStaminaModifiers,
+    ApplyStaminaModifiers { depletion: f32, recharge: f32 },
+    RestoreStaminaModifiers,
     RefillHealth,
     SetArmor,
     GrantCash(i64),
@@ -66,6 +69,16 @@ const ARMOR_SET: Native = (0x04BD_79E0, 0xC335_7AF4_A6E5_DEC9);
 const STAMINA_GET: Native = (0x04BC_D8D0, 0x76C5_574A_88A5_E358);
 const STAMINA_MAX: Native = (0x04BC_D340, 0x49EC_11AA_34BD_501D);
 const STAMINA_SET: Native = (0x04BD_54C0, 0x7640_5DE0_98A9_7F2F);
+// GTAVI Master game_features.cpp, pinned MIT upstream; Xbox handler RVAs
+// are independently catalogued by rage.tools (see docs/NATIVE_RESEARCH.md).
+const STAMINA_MOD_GET: [Native; 2] = [
+    (0x04BC_E950, 0xA65F_76A4_7DA0_922A),
+    (0x04BC_E9C0, 0x09CB_540F_1897_814D),
+];
+const STAMINA_MOD_SET: [Native; 2] = [
+    (0x04BD_B850, 0x7A27_6DB4_10A5_C2DD),
+    (0x04BD_B8B0, 0xC575_4B5B_CBA3_6066),
+];
 const HEALTH_GET: Native = (0x03C0_9F50, 0x158C_3F08_7DC9_7878);
 const HEALTH_MAX: Native = (0x04BC_D2C0, 0x17CD_B10C_B8FF_5BE9);
 const HEALTH_SET: Native = (0x03C1_3BE0, 0x7420_54EA_53D8_9812);
@@ -146,6 +159,52 @@ fn clear_observed_character() {
 }
 static STATUS: AtomicU8 = AtomicU8::new(0);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
+
+// A modifier override is tied to the exact original player GUID and epoch.
+// Keep the original values even if a partial setter or restore fails.
+#[derive(Clone, Copy)]
+struct StaminaOverride {
+    base: u64,
+    epoch: u64,
+    ped: [u64; 2],
+    character: u32,
+    original: [f32; 2],
+    target: [f32; 2],
+    last_check: Instant,
+}
+struct StaminaState {
+    saved: Option<StaminaOverride>,
+    character: Option<u32>,
+    observed: Option<[f32; 2]>,
+    status: &'static str,
+}
+static STAMINA_STATE: Mutex<StaminaState> = Mutex::new(StaminaState {
+    saved: None, character: None, observed: None, status: "Not read",
+});
+// Only true while an override needs idle script-tick monitoring. After a
+// failed restoration, retain its record but do not hammer native writes.
+static STAMINA_MONITOR: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+pub struct StaminaDiagnostics {
+    pub character: Option<u32>,
+    pub original: Option<[f32; 2]>,
+    pub target: Option<[f32; 2]>,
+    pub observed: Option<[f32; 2]>,
+    pub status: &'static str,
+}
+pub fn stamina_diagnostics() -> StaminaDiagnostics {
+    let Ok(s) = STAMINA_STATE.try_lock() else {
+        return StaminaDiagnostics { character: None, original: None, target: None, observed: None, status: "Updating" };
+    };
+    StaminaDiagnostics {
+        character: s.character,
+        original: s.saved.map(|r| r.original),
+        target: s.saved.map(|r| r.target),
+        observed: s.observed,
+        status: s.status,
+    }
+}
 
 pub fn context_status() -> &'static str {
     match STATUS.load(Ordering::Acquire) {
@@ -482,7 +541,12 @@ extern "system" fn update_detour(collection: *mut c_void) {
     if addr == 0 { return; }
     let original: extern "system" fn(*mut c_void) = unsafe { std::mem::transmute(addr) };
     original(collection);
-    if !REQUEST_PENDING.load(Ordering::Acquire) { return; }
+    if !REQUEST_PENDING.load(Ordering::Acquire) {
+        if STAMINA_MONITOR.load(Ordering::Acquire) {
+            service_stamina_override();
+        }
+        return;
+    }
 
     // Reentrant/parallel UpdateAll calls do not drain the same job. No main-hook
     // lock is held, and the engine's original update is always called first.
@@ -525,7 +589,7 @@ extern "system" fn update_detour(collection: *mut c_void) {
         if let FitnessAction::GrantCash(amount) = job.action {
             tick_cash(&s,&mut job,amount)
         } else {
-            run_action(&s,job.action).map(Step::Complete)
+            run_action(&s,job.action,job.epoch).map(Step::Complete)
         }
     });
     if EPOCH.load(Ordering::Acquire) != job.epoch {
@@ -865,8 +929,224 @@ fn set_buffs(session: &Session, ped: [u64; 2], natives: &[Native], on: bool)
     Ok(())
 }
 
-fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&'static str> {
-    // Resolve the current Story Mode ped again at execution, not from UI state.
+fn requested_stamina_pair(values: [f32; 2]) -> bool {
+    values.into_iter().all(|v| (0.0..=5.0).contains(&v))
+}
+
+fn readable_stamina_pair(values: [f32; 2]) -> bool {
+    // Refuse nonsensical or extreme originals rather than restore a guessed 1.0.
+    values.into_iter().all(|v| (0.0..=100.0).contains(&v))
+}
+
+fn same_stamina_pair(a: [f32; 2], b: [f32; 2]) -> bool {
+    a.into_iter().zip(b).all(|(x, y)| (x - y).abs() <= 0.001)
+}
+
+fn read_stamina_modifiers(session: &Session, ped: [u64; 2]) -> Result<[f32; 2], &'static str> {
+    session.preflight(&STAMINA_MOD_GET)?;
+    let values = [session.float(STAMINA_MOD_GET[0], &ped)?, session.float(STAMINA_MOD_GET[1], &ped)?];
+    if !readable_stamina_pair(values) { return Err("Stamina multiplier values outside supported range."); }
+    Ok(values)
+}
+
+fn write_stamina_modifiers(session: &Session, ped: [u64; 2], values: [f32; 2]) -> Result<[f32; 2], &'static str> {
+    if !readable_stamina_pair(values) { return Err("Invalid stamina multiplier values."); }
+    session.preflight(&[EXISTS])?;
+    session.preflight(&STAMINA_MOD_GET)?;
+    session.preflight(&STAMINA_MOD_SET)?;
+    if !session.flag(EXISTS, &ped)? { return Err("Original stamina target no longer exists."); }
+    let [lo, hi] = ped;
+    for (native, value) in STAMINA_MOD_SET.into_iter().zip(values) {
+        session.call(native, &[lo, hi, value.to_bits() as u64], 0)?;
+    }
+    let actual = read_stamina_modifiers(session, ped)?;
+    tracing::info!(?values, ?actual, "Stamina multiplier readback");
+    if !same_stamina_pair(actual, values) { return Err("Stamina multiplier readback mismatch."); }
+    Ok(actual)
+}
+
+fn forget_stamina_override(state: &mut StaminaState) {
+    state.saved = None;
+    STAMINA_MONITOR.store(false, Ordering::Release);
+}
+
+fn restore_stamina_locked(session: &Session, state: &mut StaminaState) -> Result<&'static str, &'static str> {
+    let Some(record) = state.saved else {
+        return Ok("No recorded stamina override to restore.");
+    };
+    // Never use an old GUID in a new title image, and never restore to the
+    // newly selected protagonist instead of the original target.
+    if session.base != record.base {
+        state.status = "Title changed; original restoration unavailable.";
+        STAMINA_MONITOR.store(false, Ordering::Release);
+        return Err(state.status);
+    }
+    match session.flag(EXISTS, &record.ped) {
+        Ok(false) => {
+            state.status = "Original ped gone; no restoration write issued.";
+            state.observed = None;
+            forget_stamina_override(state);
+            return Err(state.status);
+        }
+        Ok(true) => {}
+        Err(reason) => {
+            state.status = "Original target check failed; restore manually.";
+            STAMINA_MONITOR.store(false, Ordering::Release);
+            tracing::warn!(reason, "Stamina restoration target validation failed");
+            return Err(state.status);
+        }
+    }
+    match write_stamina_modifiers(session, record.ped, record.original) {
+        Ok(actual) => {
+            state.observed = Some(actual);
+            state.status = "Original multipliers restored and verified.";
+            forget_stamina_override(state);
+            Ok(state.status)
+        }
+        Err(reason) => {
+            state.observed = read_stamina_modifiers(session, record.ped).ok();
+            state.status = "Restore failed; original values retained for manual retry.";
+            STAMINA_MONITOR.store(false, Ordering::Release);
+            tracing::warn!(reason, "Stamina restoration failed");
+            Err(state.status)
+        }
+    }
+}
+
+fn restore_stamina(session: &Session) -> Result<&'static str, &'static str> {
+    let mut state = STAMINA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    restore_stamina_locked(session, &mut state)
+}
+
+fn inspect_stamina(session: &Session, ped: [u64; 2]) -> Result<&'static str, &'static str> {
+    let character = session.character()?;
+    let actual = read_stamina_modifiers(session, ped)?;
+    if session.ped()? != ped || session.character()? != character {
+        return Err("Active character changed during stamina read.");
+    }
+    let mut state = STAMINA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.saved.is_some_and(|r| r.ped != ped || r.character != character || r.base != session.base) {
+        return Err("Previous stamina target awaits restoration.");
+    }
+    state.character = Some(character);
+    state.observed = Some(actual);
+    if state.saved.is_none() {
+        state.status = "Current multipliers read.";
+    } else if STAMINA_MONITOR.load(Ordering::Acquire) {
+        state.status = if state.saved.is_some_and(|r| same_stamina_pair(actual, r.target)) {
+            "Override readback verified."
+        } else { "Game changed multipliers; not forced again." };
+    }
+    Ok("Current stamina multipliers read.")
+}
+
+fn apply_stamina_modifiers(session: &Session, ped: [u64; 2], target: [f32; 2], epoch: u64)
+    -> Result<&'static str, &'static str>
+{
+    if !requested_stamina_pair(target) { return Err("Choose multipliers from 0 to 5."); }
+    session.preflight(&STAMINA_MOD_GET)?;
+    session.preflight(&STAMINA_MOD_SET)?;
+    let character = session.character()?;
+    let current = read_stamina_modifiers(session, ped)?;
+    if session.ped()? != ped || session.character()? != character || EPOCH.load(Ordering::Acquire) != epoch {
+        return Err("Player or configuration changed before stamina apply.");
+    }
+    let mut state = STAMINA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let original = if let Some(record) = state.saved {
+        if record.base != session.base || record.ped != ped || record.character != character
+            || record.epoch != epoch || !STAMINA_MONITOR.load(Ordering::Acquire)
+        {
+            return Err("Restore the previous stamina target first.");
+        }
+        // Repeated Apply clicks must never replace the captured originals.
+        record.original
+    } else { current };
+    state.character = Some(character);
+    state.observed = Some(current);
+    if same_stamina_pair(current, target) && state.saved.is_none() {
+        state.status = "Already at requested multipliers; no override needed.";
+        return Ok(state.status);
+    }
+    state.saved = Some(StaminaOverride {
+        base: session.base, epoch, ped, character, original, target, last_check: Instant::now(),
+    });
+    STAMINA_MONITOR.store(true, Ordering::Release);
+    state.status = "Applying stamina multipliers";
+    match write_stamina_modifiers(session, ped, target) {
+        Ok(actual) => {
+            state.observed = Some(actual);
+            if same_stamina_pair(actual, original) {
+                state.status = "Original multipliers verified.";
+                forget_stamina_override(&mut state);
+            } else {
+                state.status = "Override readback verified.";
+            }
+            Ok(state.status)
+        }
+        Err(reason) => {
+            tracing::warn!(reason, "Stamina apply failed; attempting original-value rollback");
+            if restore_stamina_locked(session, &mut state).is_ok() {
+                state.status = "Apply failed; original multipliers restored.";
+            }
+            Err(state.status)
+        }
+    }
+}
+
+// The permanent UpdateAll detour can restore after the main hook is disabled
+// or RVAs are reloaded. Idle-only service avoids changing cash job scheduling.
+// No periodic setter calls while a target is unchanged; do not fight scripts.
+fn service_stamina_override() {
+    let Ok(queue) = REQUEST.try_lock() else { return; };
+    if queue.is_some() { return; }
+    let Ok(mut state) = STAMINA_STATE.try_lock() else { return; };
+    let Some(mut record) = state.saved else {
+        STAMINA_MONITOR.store(false, Ordering::Release);
+        return;
+    };
+    if record.last_check.elapsed() < Duration::from_millis(750) { return; }
+    record.last_check = Instant::now();
+    state.saved = Some(record);
+    let Ok(session) = Session::open(record.base) else {
+        state.status = "Title validation failed; restore manually after reload.";
+        STAMINA_MONITOR.store(false, Ordering::Release);
+        return;
+    };
+    let stale_epoch = record.epoch != EPOCH.load(Ordering::Acquire);
+    let switched = match session.ped() {
+        Ok(ped) => ped != record.ped || session.character().is_ok_and(|id| id != record.character),
+        Err(_) => {
+            // Loading/switching may temporarily hide the current ped. Never
+            // guess a replacement or restore to a guessed target.
+            matches!(session.flag(EXISTS, &record.ped), Ok(false))
+        }
+    };
+    if stale_epoch || switched {
+        let result = restore_stamina_locked(&session, &mut state);
+        drop(state);
+        crate::hook::report_trainer_notice("Stamina Modifiers", match result { Ok(message) | Err(message) => message }, result.is_ok());
+        return;
+    }
+    match read_stamina_modifiers(&session, record.ped) {
+        Ok(actual) => {
+            state.observed = Some(actual);
+            state.status = if same_stamina_pair(actual, record.target) {
+                "Override readback verified."
+            } else { "Game changed multipliers; not forced again." };
+        }
+        Err(_) => {
+            state.observed = None;
+            state.status = "Current multiplier readback unavailable.";
+        }
+    }
+}
+
+fn run_action(session: &Session, action: FitnessAction, epoch: u64) -> Result<&'static str,&'static str> {
+    // Restore can target the previous validated GUID, even while the new
+    // protagonist is loading. All other actions resolve the current ped.
+    if matches!(action, FitnessAction::RestoreStaminaModifiers) {
+        return restore_stamina(session);
+    }
     let ped = session.ped()?;
     let [lo,hi] = ped;
     match action {
@@ -914,6 +1194,10 @@ fn run_action(session: &Session, action: FitnessAction) -> Result<&'static str,&
             if session.float(STAMINA_GET,&ped)? < max * 0.98 { return Err("Stamina readback did not reach full."); }
             Ok("Stamina refill verified.")
         }
+        FitnessAction::ReadStaminaModifiers => inspect_stamina(session, ped),
+        FitnessAction::ApplyStaminaModifiers { depletion, recharge } =>
+            apply_stamina_modifiers(session, ped, [depletion, recharge], epoch),
+        FitnessAction::RestoreStaminaModifiers => restore_stamina(session),
         FitnessAction::RefillHealth => {
             session.preflight(&[HEALTH_GET,HEALTH_MAX,HEALTH_SET])?;
             let max = session.scalar(HEALTH_MAX,&ped)? as i32;
@@ -1174,6 +1458,19 @@ mod tests {
         assert!(!normalized_focus(100.0));
         assert!(!normalized_focus(f32::NAN));
         assert!(!focus_full(f32::INFINITY));
+    }
+
+    #[test]
+    fn stamina_multiplier_inputs_and_readbacks_are_bounded() {
+        assert!(requested_stamina_pair([0.0, 5.0]));
+        assert!(requested_stamina_pair([0.25, 2.0]));
+        assert!(!requested_stamina_pair([-0.01, 1.0]));
+        assert!(!requested_stamina_pair([1.0, 5.25]));
+        assert!(!requested_stamina_pair([f32::NAN, 1.0]));
+        assert!(!readable_stamina_pair([1.0, f32::INFINITY]));
+        assert!(readable_stamina_pair([0.5, 6.0]));
+        assert!(same_stamina_pair([0.0, 2.0], [0.0, 2.0001]));
+        assert!(!same_stamina_pair([0.0, 2.0], [1.0, 2.0]));
     }
 
     #[test]

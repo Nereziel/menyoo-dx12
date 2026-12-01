@@ -176,6 +176,7 @@ pub enum SubmenuId {
     PlayerOptions,
     SurvivalCores,
     FitnessStats,
+    StaminaModifiers,
     CashEditor,
     WardrobeOutfits,
     PlayerAnimations,
@@ -334,6 +335,7 @@ pub enum Action {
     ToggleBuiltInCheatFlag(usize),
     TogglePlayerProof(u32),
     ToggleInfStamina,
+    AdjustStaminaMultiplier { recharge: bool },
     ForcePlayerSkyfall,
     RandomizeWardrobe,
     CycleCashAmount,
@@ -1372,6 +1374,7 @@ pub struct MenyooState {
     pub last_world_poll: Instant,
     last_fitness_poll: Instant,
     cash_amount_index: usize,
+    stamina_multiplier_steps: [u8; 2],
 
     // Search, custom themes, saved vehicles/scenes & in-menu keyboard text prompt
     pub vehicle_search: String,
@@ -1657,6 +1660,7 @@ impl MenyooState {
             last_world_poll: Instant::now() - Duration::from_secs(1),
             last_fitness_poll: Instant::now() - Duration::from_secs(2),
             cash_amount_index: 0,
+            stamina_multiplier_steps: [4, 4],
             vehicle_search: String::new(),
             weapon_search: String::new(),
             prop_search: String::new(),
@@ -2885,7 +2889,7 @@ impl MenyooState {
         crate::native_fitness::poll_timeout();
         // Read-only, low-priority protagonist tracking; no work when these menus are closed.
         if self.is_open
-            && matches!(self.current_sub, SubmenuId::SurvivalCores | SubmenuId::FitnessStats | SubmenuId::CashEditor)
+            && matches!(self.current_sub, SubmenuId::SurvivalCores | SubmenuId::FitnessStats | SubmenuId::StaminaModifiers | SubmenuId::CashEditor)
             && hook::is_installed()
             && now.saturating_duration_since(self.last_fitness_poll) >= Duration::from_secs(2)
         {
@@ -3215,7 +3219,7 @@ impl MenyooState {
         }
         self.current_sub = next;
         self.current_op = 0;
-        if matches!(next, SubmenuId::SurvivalCores | SubmenuId::FitnessStats | SubmenuId::CashEditor) {
+        if matches!(next, SubmenuId::SurvivalCores | SubmenuId::FitnessStats | SubmenuId::StaminaModifiers | SubmenuId::CashEditor) {
             self.last_fitness_poll = Instant::now() - Duration::from_secs(2);
         }
         self.clamp_selection(true);
@@ -3254,6 +3258,7 @@ impl MenyooState {
             SubmenuId::PlayerOptions => "Player Options".into(),
             SubmenuId::SurvivalCores => "Survival & Cores".into(),
             SubmenuId::FitnessStats => "Fitness & Attributes".into(),
+            SubmenuId::StaminaModifiers => "Stamina Modifiers".into(),
             SubmenuId::CashEditor => "Cash & Bank".into(),
             SubmenuId::WardrobeOutfits => "Wardrobe & Outfits".into(),
             SubmenuId::PlayerAnimations => "Animations & Stances".into(),
@@ -3442,7 +3447,8 @@ impl MenyooState {
                 }
                 items.push(MenuItem::sep("---Infinite Resources (Engine)---"));
                 items.push(MenuItem::toggle("Infinite Body Armor", self.player_inf_armor, Action::ToggleInfArmor, "Repeat armor refill without enabling God Mode", available & hook::REFILL_ARMOR != 0));
-                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Continuously replenish stamina only", available & hook::REFILL_STAMINA != 0));
+                items.push(MenuItem::toggle("Infinite Stamina", self.player_inf_stamina, Action::ToggleInfStamina, "Legacy refill loop; turn it off when testing native multipliers", available & hook::REFILL_STAMINA != 0));
+                items.push(MenuItem::submenu("Stamina Modifiers (Native)", SubmenuId::StaminaModifiers, "Adjust depletion/recharge without constantly refilling stamina", true));
                 items.push(MenuItem::toggle("Infinite Focus / Eagle Eye", self.player_eagle_eye, Action::ToggleEagleEye, "Periodic legacy engine Focus refill; separate from native one-shot refill", available & hook::REFILL_FOCUS != 0));
                 items.push(MenuItem::toggle("Infinite Cores & Special", self.player_inf_cores_special, Action::ToggleInfCoresSpecial, "Periodically request all configured engine refills", true));
                 items.push(MenuItem::sep("---Temporary Buffs---"));
@@ -3511,6 +3517,29 @@ impl MenyooState {
                     items.push(MenuItem::tag("Rank / Paired Rank", value, "Current and paired capacity ranks (0-100); not the Fitness app level", true));
                     items.push(MenuItem::option(&format!("{name} +10"),Action::FitnessNative(F::Progress {mask:1 << kind,max:false}),"Raise both paired ranks by 10, capped at 100; synchronize persistent statistics",active));
                     items.push(MenuItem::option(&format!("Max {name}"),Action::FitnessNative(F::Progress {mask:1 << kind,max:true}),"Set both paired ranks and save stats to 100",active));
+                }
+            }
+
+            SubmenuId::StaminaModifiers => {
+                use crate::native_fitness::{self as nf, FitnessAction as F};
+                let active = nf::enabled(&self.rvas) && hook::is_installed();
+                let diag = nf::stamina_diagnostics();
+                let selected = self.stamina_multiplier_steps.map(|step| f32::from(step.min(20)) * 0.25);
+                let pair = |values: Option<[f32; 2]>| values.map(|[drain, recharge]| format!("{drain:.2}x / {recharge:.2}x")).unwrap_or("Not read".into());
+                items.push(MenuItem::tag("Active Character", nf::active_character().filter(|_| active).map(nf::character_name).unwrap_or("Not detected").into(), "Apply resolves the current Story Mode character again", true));
+                items.push(MenuItem::slider("Drain Multiplier", format!("{:.2}x", selected[0]), Action::AdjustStaminaMultiplier { recharge: false }, "0-5x in steps of 0.25; zero depletion is experimental", true));
+                items.push(MenuItem::slider("Recharge Multiplier", format!("{:.2}x", selected[1]), Action::AdjustStaminaMultiplier { recharge: true }, "0-5x in steps of 0.25; select Apply to write", true));
+                items.push(MenuItem::option("Apply Multipliers", Action::FitnessNative(F::ApplyStaminaModifiers { depletion: selected[0], recharge: selected[1] }), "Capture exact originals on first apply; validate native readback", active));
+                items.push(MenuItem::option("Restore Original Multipliers", Action::FitnessNative(F::RestoreStaminaModifiers), "Restore captured values on the original ped, not a guessed 1.0", active));
+                items.push(MenuItem::option("Read Current Multipliers", Action::FitnessNative(F::ReadStaminaModifiers), "Read-only check of the actual native values", active));
+                items.push(MenuItem::sep("---Last Native Result---"));
+                items.push(MenuItem::tag("Last Target", diag.character.map(nf::character_name).unwrap_or("Not read").into(), "Character associated with the last multiplier operation", true));
+                items.push(MenuItem::tag("Original Drain / Recharge", pair(diag.original), "Captured values retained until restore", true));
+                items.push(MenuItem::tag("Applied Drain / Recharge", pair(diag.target), "Last requested override; not constantly reapplied", true));
+                items.push(MenuItem::tag("Observed Drain / Recharge", pair(diag.observed), "Most recent successful readback", true));
+                items.push(MenuItem::tag("Status", diag.status.into(), diag.status, true));
+                if self.player_inf_stamina {
+                    items.push(MenuItem::tag("Engine Infinite Stamina", "On".into(), "Turn the legacy refill loop off to test the multiplier effect", true));
                 }
             }
 
@@ -5367,6 +5396,11 @@ impl MenyooState {
                 if hook::enqueue(MainThreadCmd::RandomizePlayerWardrobe) {
                     self.push_toast("Player Options", "Wardrobe", "Applied native SetPedRandomVariation!", Duration::from_secs(3), true);
                 }
+            }
+            Action::AdjustStaminaMultiplier { recharge } => {
+                let index = usize::from(recharge);
+                self.stamina_multiplier_steps[index] =
+                    (i32::from(self.stamina_multiplier_steps[index]) + step_dir).clamp(0, 20) as u8;
             }
             Action::CycleCashAmount => {
                 if step_dir != 0 {
