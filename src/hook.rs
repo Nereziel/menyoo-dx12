@@ -638,28 +638,28 @@ struct PendingVehDrop {
     ticks_left: u32,
 }
 
+const MAX_PED_SPAWN_QUEUE: usize = 32;
+const PED_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy, Debug)]
 struct PendingPedSpawn {
-    hash64: u64,
+    request: QueuedPedSpawn,
     token: u32,
-    role: u8,
-    weapon_hash32: u32,
-    invincible: bool,
-    add_to_spooner: bool,
-    offset_override: Option<[f32; 3]>,
-    escort_seat: Option<(u64, i32)>,
-    retries_left: u32,
+    model_id: u32,
+    started: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct QueuedPedSpawn {
+    owner: EntityIdentity,
+    epoch: u64,
     hash64: u64,
     role: u8,
     weapon_hash32: u32,
     invincible: bool,
     add_to_spooner: bool,
     offset_override: Option<[f32; 3]>,
-    escort_seat: Option<(u64, i32)>,
+    escort_seat: Option<(EntityIdentity, i32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1475,6 +1475,14 @@ pub fn spawn_success_count() -> u64 {
 
 pub fn has_pending_spawn() -> bool {
     HAS_PENDING_SPAWN.load(Ordering::Relaxed) || HAS_PENDING_VEH_DROP.load(Ordering::Relaxed)
+}
+
+/// Do not discard live model-streaming tokens during normal hook teardown/reload.
+pub fn actor_spawn_busy() -> bool {
+    has_pending_spawn()
+        || HAS_PENDING_PED.load(Ordering::Acquire)
+        || HAS_PED_SPAWN_QUEUE.load(Ordering::Acquire)
+        || HAS_PENDING_ESCORT.load(Ordering::Acquire)
 }
 
 pub fn active_loop_mask() -> u64 {
@@ -2367,6 +2375,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     }
     if scene_load_busy() {
         return Err("Spooner object request pending; resume gameplay until it finishes.");
+    }
+    if actor_spawn_busy() {
+        return Err("Vehicle/NPC spawn pending; resume gameplay before disabling the hook.");
     }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -8643,6 +8654,20 @@ fn start_ped_spawn_ex(
     );
 }
 
+fn spawn_owner(base: u64, rvas: &RvaTable) -> Option<EntityIdentity> {
+    EntityIdentity::capture(base, rvas, read_local_ped(base, rvas)?).filter(|id| id.kind == 3)
+}
+
+fn spawn_owner_matches(base: u64, rvas: &RvaTable, owner: EntityIdentity, epoch: u64) -> bool {
+    is_installed() && epoch == crate::native_fitness::configuration_epoch()
+        && spawn_owner(base, rvas) == Some(owner)
+}
+
+fn ped_request_target_live(base: u64, rvas: &RvaTable, request: &QueuedPedSpawn) -> bool {
+    spawn_owner_matches(base, rvas, request.owner, request.epoch)
+        && request.escort_seat.is_none_or(|(vehicle, _)| vehicle.kind == 2 && vehicle.is_live(base, rvas))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_ped_spawn_full(
     base: u64,
@@ -8653,152 +8678,116 @@ fn start_ped_spawn_full(
     invincible: bool,
     add_to_spooner: bool,
     offset_override: Option<[f32; 3]>,
-    escort_seat: Option<(u64, i32)>,
+    escort_seat: Option<(EntityIdentity, i32)>,
 ) {
-    if hash64 == 0
-        || rvas.fn_ped_params_ctor == 0
-        || rvas.fn_create_ped_direct == 0
-        || rvas.fn_add_ped_to_world == 0
-    {
+    // Explicit requests must never replace a streaming ped or jump a squad queue.
+    if HAS_PENDING_PED.load(Ordering::Acquire) || HAS_PED_SPAWN_QUEUE.load(Ordering::Acquire) {
+        report_trainer_notice("NPC Spawner", "NPC request already pending; wait for the queue.", false);
         return;
     }
-    if let Ok(mut p) = PENDING_PED_SPAWN.try_lock()
-        && let Some(mut old) = p.take()
-    {
-        release_str_request(base, rvas, &mut old.token);
-        HAS_PENDING_PED.store(false, Ordering::Relaxed);
-    }
-    let model_id = resolve_model_id_any(base, rvas, hash64);
-    if (model_id & 0x3F_FFFF) == 0x3F_FFFF {
+    let Some(owner) = spawn_owner(base, rvas) else {
+        report_trainer_notice("NPC Spawner", "No verified active player.", false);
+        return;
+    };
+    if role == 5 && let Err(reason) = native_skin_runtime_guard() {
+        report_trainer_notice("Skin Changer", reason, false);
         return;
     }
-    if rvas.fn_request_model_by_id != 0 && rvas.fn_has_model_loaded != 0 {
-        let mut token: u32 = 0;
-        let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
-            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
-        req(&mut token, model_id);
-        let has_loaded: extern "system" fn(*const u32) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
-        if has_loaded(&token) != 0 {
-            finish_ped_spawn_now(
-                base,
-                rvas,
-                hash64,
-                model_id,
-                role,
-                weapon_hash32,
-                invincible,
-                add_to_spooner,
-                offset_override,
-                escort_seat,
-            );
-            release_str_request(base, rvas, &mut token);
-        } else if let Ok(mut p) = PENDING_PED_SPAWN.try_lock() {
-            *p = Some(PendingPedSpawn {
-                hash64,
-                token,
-                role,
-                weapon_hash32,
-                invincible,
-                add_to_spooner,
-                offset_override,
-                escort_seat,
-                retries_left: 60,
-            });
-            HAS_PENDING_PED.store(true, Ordering::Release);
-        } else {
-            release_str_request(base, rvas, &mut token);
-        }
-    } else {
-        finish_ped_spawn_now(
-            base,
-            rvas,
-            hash64,
-            model_id,
-            role,
-            weapon_hash32,
-            invincible,
-            add_to_spooner,
-            offset_override,
-            escort_seat,
-        );
+    begin_ped_spawn(base, rvas, QueuedPedSpawn {
+        owner, epoch: crate::native_fitness::configuration_epoch(), hash64, role, weapon_hash32,
+        invincible, add_to_spooner, offset_override, escort_seat,
+    });
+}
+
+fn begin_ped_spawn(base: u64, rvas: &RvaTable, request: QueuedPedSpawn) {
+    let feature = if request.role == 5 { "Skin Changer" } else { "NPC Spawner" };
+    if crate::native_fitness::skin_busy() || !ped_request_target_live(base, rvas, &request) {
+        report_trainer_notice(feature, "Player or escort target changed; NPC request cancelled.", false);
+        return;
     }
+    if request.hash64 == 0 || request.hash64 == u64::MAX
+        || [rvas.fn_ped_params_ctor, rvas.fn_create_ped_direct, rvas.fn_add_ped_to_world,
+            rvas.fn_get_model_id_from_hash64, rvas.fn_request_model_by_id,
+            rvas.fn_has_model_loaded, rvas.fn_release_model_request]
+            .iter().any(|&rva| crate::native_fitness::checked_internal_rva(base, rva).is_none())
+    {
+        report_trainer_notice(feature, "Missing verified NPC creation/streaming RVA or invalid model.", false);
+        return;
+    }
+    if request.role == 5 && !skin_swap_available(base, rvas) { return; }
+    let Ok(mut slot) = PENDING_PED_SPAWN.try_lock() else {
+        report_trainer_notice(feature, "NPC streaming slot busy.", false);
+        return;
+    };
+    if slot.is_some() || HAS_PENDING_PED.load(Ordering::Acquire) {
+        report_trainer_notice(feature, "NPC streaming slot already occupied.", false);
+        return;
+    }
+    HAS_PENDING_PED.store(true, Ordering::Release);
+    let model_id = resolve_model_id_any(base, rvas, request.hash64);
+    if model_id & 0x3F_FFFF == 0x3F_FFFF {
+        HAS_PENDING_PED.store(false, Ordering::Release);
+        report_trainer_notice(feature, "NPC model could not be resolved.", false);
+        return;
+    }
+    let mut token = 0u32;
+    let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+        unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+    req(&mut token, model_id);
+    *slot = Some(PendingPedSpawn { request, token, model_id, started: Instant::now() });
 }
 
 fn step_ped_spawn_queue(base: u64, rvas: &RvaTable) {
+    // The tick's initial pending snapshot can predate an explicit spawn command.
+    if HAS_PENDING_PED.load(Ordering::Acquire) { return; }
     let next = match PED_SPAWN_QUEUE.try_lock() {
         Ok(mut q) => {
             let item = q.pop_front();
-            if q.is_empty() {
-                HAS_PED_SPAWN_QUEUE.store(false, Ordering::Relaxed);
-            }
+            // Keep the queue hint until this item is handed off to the streaming slot.
             item
         }
         Err(_) => return,
     };
-    if let Some(j) = next {
-        start_ped_spawn_full(
-            base,
-            rvas,
-            j.hash64,
-            j.role,
-            j.weapon_hash32,
-            j.invincible,
-            j.add_to_spooner,
-            j.offset_override,
-            j.escort_seat,
-        );
+    if let Some(request) = next { begin_ped_spawn(base, rvas, request); }
+    if let Ok(q) = PED_SPAWN_QUEUE.try_lock() {
+        HAS_PED_SPAWN_QUEUE.store(!q.is_empty(), Ordering::Release);
     }
 }
 
 fn step_pending_ped_spawn(base: u64, rvas: &RvaTable) {
-    let mut job = match PENDING_PED_SPAWN.try_lock() {
-        Ok(mut g) => match g.take() {
-            Some(j) => j,
-            None => {
-                HAS_PENDING_PED.store(false, Ordering::Relaxed);
-                return;
-            }
-        },
-        Err(_) => return,
+    let Ok(mut slot) = PENDING_PED_SPAWN.try_lock() else { return; };
+    let Some(mut job) = *slot else {
+        HAS_PENDING_PED.store(false, Ordering::Release);
+        return;
     };
-    if rvas.fn_has_model_loaded == 0 || job.retries_left == 0 {
-        release_str_request(base, rvas, &mut job.token);
-        HAS_PENDING_PED.store(false, Ordering::Relaxed);
+    let request = job.request;
+    let feature = if request.role == 5 { "Skin Changer" } else { "NPC Spawner" };
+    let same_config = is_installed() && request.epoch == crate::native_fitness::configuration_epoch();
+    let failure = if !same_config {
+        Some("RVA configuration changed during NPC streaming; token not called through new mapping.")
+    } else if !ped_request_target_live(base, rvas, &request) || crate::native_fitness::skin_busy() {
+        Some("Player or escort vehicle changed during NPC streaming; request cancelled.")
+    } else if job.started.elapsed() >= PED_STREAM_TIMEOUT {
+        Some("NPC model streaming timed out.")
+    } else {
+        None
+    };
+    if let Some(reason) = failure {
+        if same_config { release_str_request(base, rvas, &mut job.token); }
+        *slot = None;
+        HAS_PENDING_PED.store(false, Ordering::Release);
+        report_trainer_notice(feature, reason, false);
         return;
     }
     let has_loaded: extern "system" fn(*const u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
-    if has_loaded(&job.token) != 0 {
-        let model_id = resolve_model_id_any(base, rvas, job.hash64);
-        finish_ped_spawn_now(
-            base,
-            rvas,
-            job.hash64,
-            model_id,
-            job.role,
-            job.weapon_hash32,
-            job.invincible,
-            job.add_to_spooner,
-            job.offset_override,
-            job.escort_seat,
-        );
-        release_str_request(base, rvas, &mut job.token);
-        HAS_PENDING_PED.store(false, Ordering::Relaxed);
-    } else {
-        job.retries_left -= 1;
-        if job.retries_left > 0 {
-            if let Ok(mut g) = PENDING_PED_SPAWN.try_lock() {
-                *g = Some(job);
-            } else {
-                release_str_request(base, rvas, &mut job.token);
-                HAS_PENDING_PED.store(false, Ordering::Relaxed);
-            }
-        } else {
-            release_str_request(base, rvas, &mut job.token);
-            HAS_PENDING_PED.store(false, Ordering::Relaxed);
-        }
-    }
+    if has_loaded(&job.token) == 0 { return; }
+    finish_ped_spawn_now(base, rvas, request.hash64, job.model_id, request.role,
+        request.weapon_hash32, request.invincible, request.add_to_spooner,
+        request.offset_override, request.escort_seat, request.owner);
+    release_str_request(base, rvas, &mut job.token);
+    *slot = None;
+    HAS_PENDING_PED.store(false, Ordering::Release);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8812,12 +8801,18 @@ fn finish_ped_spawn_now(
     invincible: bool,
     add_to_spooner: bool,
     offset_override: Option<[f32; 3]>,
-    escort_seat: Option<(u64, i32)>,
+    escort_seat: Option<(EntityIdentity, i32)>,
+    owner: EntityIdentity,
 ) {
     if role == 5 && !skin_swap_available(base, rvas) { return; }
-    let Some(ped) = read_local_ped(base, rvas) else {
+    let feature = if role == 5 { "Skin Changer" } else { "NPC Spawner" };
+    if spawn_owner(base, rvas) != Some(owner)
+        || escort_seat.is_some_and(|(id, _)| !id.is_live(base, rvas))
+    {
+        report_trainer_notice(feature, "NPC target no longer live; spawn refused.", false);
         return;
-    };
+    }
+    let ped = owner.ptr;
     let Some((right, fwd, up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
@@ -8850,6 +8845,12 @@ fn finish_ped_spawn_now(
         // Spawn Defenders/Neutrals 3.0m straight ahead-flank in front of camera (alternating R/L)!
         [pos[0] + fx * 3.0 + rx * flank_sign, pos[1] + fy * 3.0 + ry * flank_sign, pos[2] + 0.15]
     };
+    if !right.iter().chain(fwd.iter()).chain(up.iter()).chain(spawn_pos.iter())
+        .all(|v| v.is_finite()) || spawn_pos.iter().any(|v| v.abs() >= 80_000.0)
+    {
+        report_trainer_notice(feature, "Invalid NPC spawn transform.", false);
+        return;
+    }
     #[repr(C, align(16))]
     struct Mat44([f32; 16]);
     let mat = Mat44([
@@ -8872,7 +8873,10 @@ fn finish_ped_spawn_now(
     let create: extern "system" fn(*mut trainer::PedCreationParams) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_create_ped_direct) as usize) };
     let new_ped = create(&mut params);
-    if new_ped < 0x10000 {
+    if new_ped < 0x10000 || new_ped == ped
+        || !trainer::safe_read::<u64>(new_ped as usize).is_some_and(|vt| vt > 0x10000)
+    {
+        report_trainer_notice(feature, "NPC creation did not return a usable new pointer.", false);
         return;
     }
     if rvas.fn_set_ped_random_variation != 0 {
@@ -8883,9 +8887,16 @@ fn finish_ped_spawn_now(
     let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
     add_world(new_ped, 0, 0, 0, 0, 0);
+    let Some(new_id) = EntityIdentity::capture(base, rvas, new_ped).filter(|id| id.kind == 3) else {
+        report_trainer_notice(feature, "NPC creation issued, but live pool identity could not be verified.", false);
+        return;
+    };
+    if spawn_owner(base, rvas) != Some(owner) {
+        report_trainer_notice(feature, "NPC created during a player switch; further edits refused.", false);
+        return;
+    }
 
-    // Guarantee spawned MetaPeds (including Player Clones & Story NPC Bodyguards!) are 100%
-    // dressed & visible — NEVER invisible ghosts with an empty CPedMetaPedComp stack!
+    // Attempt a matching or random outfit; actual visibility is not read back.
     let player_model_id = trainer::safe_read::<u64>((ped + 0x20) as usize)
         .filter(|&mi| mi > 0x10000)
         .and_then(|mi| trainer::safe_read::<u32>((mi + 0x5c) as usize))
@@ -8914,9 +8925,13 @@ fn finish_ped_spawn_now(
         mp_comp = format_args!("{mp_comp:#x}"),
         applied_oh = format_args!("{applied_oh:#x}"),
         spawn_pos = ?spawn_pos,
-        "[MENYOO-PED-SPAWN] dressed & verified visible"
+        "[MENYOO-PED-SPAWN] live NPC, outfit operations issued"
     );
 
+    if !new_id.is_live(base, rvas) || spawn_owner(base, rvas) != Some(owner) {
+        report_trainer_notice(feature, "NPC or player changed after outfit operations.", false);
+        return;
+    }
     DIAG_LAST_SPAWNED_PED.store(new_ped, Ordering::Relaxed);
     PED_SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
 
@@ -8936,6 +8951,10 @@ fn finish_ped_spawn_now(
             let change_fn: extern "system" fn(u64, u64, u8, u8) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_change_player_ped) as usize) };
             let ok = change_fn(ped, new_ped, 0, 0);
+            if ok == 0 {
+                report_trainer_notice("Skin Changer", "Engine rejected player swap; original player not destroyed.", false);
+                return;
+            }
             if rvas.fn_post_swap_flag != 0 {
                 let flag_fn: extern "system" fn() =
                     unsafe { std::mem::transmute((base + rvas.fn_post_swap_flag) as usize) };
@@ -8964,6 +8983,8 @@ fn finish_ped_spawn_now(
                 }
                 if rvas.fn_destroy_entity != 0
                     && ped != new_ped
+                    && owner.is_live(base, rvas)
+                    && new_id.is_live(base, rvas)
                     && read_local_ped(base, rvas) == Some(new_ped)
                 {
                     let destroy: extern "system" fn(u64, u8) =
@@ -8988,10 +9009,10 @@ fn finish_ped_spawn_now(
     configure_ped_role(base, rvas, new_ped, role, weapon_hash32, invincible);
 
     if let Some((escort_veh, seat_idx)) = escort_seat
-        && escort_veh > 0x10000
-        && trainer::safe_read::<u64>(escort_veh as usize).is_some_and(|vt| vt > 0x10000)
+        && escort_veh.is_live(base, rvas) && new_id.is_live(base, rvas)
+        && spawn_owner(base, rvas) == Some(owner)
     {
-        if warp_any_ped_into_vehicle(base, rvas, new_ped, escort_veh, seat_idx) {
+        if warp_any_ped_into_vehicle(base, rvas, new_ped, escort_veh.ptr, seat_idx) {
             DIAG_ESCORT_SPAWNED.fetch_add(1, Ordering::Relaxed);
             if seat_idx == 0 {
                 // Driver of escort convoy: chase/escort the local player cleanly!
@@ -9005,7 +9026,7 @@ fn finish_ped_spawn_now(
             s.entities.push(SpoonerEntity {
                 kind: 2,
                 ptr: new_ped,
-                identity: EntityIdentity::capture(base, rvas, new_ped),
+                identity: Some(new_id),
                 hash64,
                 frozen: false,
                 invincible,
@@ -9166,6 +9187,11 @@ fn apply_clone_player_ped(
     start_ped_spawn_ex(base, rvas, hash64, role, weapon_hash32, invincible, false, None);
 }
 
+fn ped_queue_has_capacity(current: usize, additional: usize) -> bool {
+    additional != 0 && current <= MAX_PED_SPAWN_QUEUE
+        && additional <= MAX_PED_SPAWN_QUEUE - current
+}
+
 fn apply_spawn_gang_war_squad(
     base: u64,
     rvas: &RvaTable,
@@ -9197,10 +9223,18 @@ fn apply_spawn_gang_war_squad(
     if use_hash == 0 {
         return;
     }
+    let Some(owner) = spawn_owner(base, rvas).filter(|id| id.ptr == ped) else { return; };
+    let epoch = crate::native_fitness::configuration_epoch();
     if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
+        let count = usize::from(defenders.min(4)) + usize::from(attackers.min(4));
+        if !ped_queue_has_capacity(q.len(), count) {
+            report_trainer_notice("NPC Spawner", "Squad queue full; no partial squad queued.", false);
+            return;
+        }
         for i in 0..defenders.min(4) {
             let spread = (f32::from(i) - 1.0) * 2.2;
             q.push_back(QueuedPedSpawn {
+                owner, epoch,
                 hash64: use_hash,
                 role: 1,
                 weapon_hash32,
@@ -9213,6 +9247,7 @@ fn apply_spawn_gang_war_squad(
         for i in 0..attackers.min(4) {
             let spread = (f32::from(i) - 1.0) * 2.8;
             q.push_back(QueuedPedSpawn {
+                owner, epoch,
                 hash64: use_hash,
                 role: 2,
                 weapon_hash32,
@@ -10176,7 +10211,8 @@ fn step_scene_load(base: u64, rvas: &RvaTable, epoch: u64) {
                 if tracked.entities.get(tracked.selected).and_then(|e| e.identity) != Some(id) {
                     s.failed += 1;
                     s.uncertain = true;
-                    s.skipped += s.queue.len();
+                    let remaining = s.queue.len();
+                    s.skipped += remaining;
                     s.queue.clear();
                 } else {
                     DIAG_LAST_PROP_LOADED.store(1, Ordering::Relaxed);
@@ -11679,7 +11715,7 @@ fn apply_spawn_escort_convoy(
         let immediate = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
         if immediate > 0x10000 && immediate != prev_veh {
             call_damage_proof(base, rvas, immediate, true);
-            queue_escort_crew_for_vehicle(immediate, use_ped_hash, use_wep);
+            queue_escort_crew_for_vehicle(base, rvas, immediate, use_ped_hash, use_wep);
         } else if let Ok(mut slot) = PENDING_ESCORT.try_lock() {
             *slot = Some(PendingEscortConvoy {
                 prev_veh_ptr: prev_veh,
@@ -11690,24 +11726,30 @@ fn apply_spawn_escort_convoy(
             HAS_PENDING_ESCORT.store(true, Ordering::Release);
         }
     } else if let Some(v) = active_or_last_vehicle(base, rvas) {
-        queue_escort_crew_for_vehicle(v, use_ped_hash, use_wep);
+        queue_escort_crew_for_vehicle(base, rvas, v, use_ped_hash, use_wep);
     }
 }
 
-fn queue_escort_crew_for_vehicle(veh_ptr: u64, ped_hash64: u64, weapon_hash32: u32) {
-    if veh_ptr < 0x10000 || ped_hash64 == 0 {
-        return;
-    }
+fn queue_escort_crew_for_vehicle(base: u64, rvas: &RvaTable, veh_ptr: u64, ped_hash64: u64, weapon_hash32: u32) {
+    let Some(owner) = spawn_owner(base, rvas) else { return; };
+    let Some(vehicle) = EntityIdentity::capture(base, rvas, veh_ptr).filter(|id| id.kind == 2) else { return; };
+    if ped_hash64 == 0 { return; }
+    let epoch = crate::native_fitness::configuration_epoch();
     if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
+        if !ped_queue_has_capacity(q.len(), 2) {
+            report_trainer_notice("Escort Convoy", "NPC queue full; neither crew member queued.", false);
+            return;
+        }
         for seat in [0i32, 1i32] {
             q.push_back(QueuedPedSpawn {
+                owner, epoch,
                 hash64: ped_hash64,
                 role: 1,
                 weapon_hash32,
                 invincible: true,
                 add_to_spooner: false,
                 offset_override: Some([2.5 + (seat as f32) * 1.5, 4.0, 0.2]),
-                escort_seat: Some((veh_ptr, seat)),
+                escort_seat: Some((vehicle, seat)),
             });
         }
         HAS_PED_SPAWN_QUEUE.store(true, Ordering::Release);
@@ -11729,7 +11771,7 @@ fn step_pending_escort_convoy(base: u64, rvas: &RvaTable) {
     if cur_spawned > 0x10000 && cur_spawned != job.prev_veh_ptr {
         HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
         call_damage_proof(base, rvas, cur_spawned, true);
-        queue_escort_crew_for_vehicle(cur_spawned, job.ped_hash64, job.weapon_hash32);
+        queue_escort_crew_for_vehicle(base, rvas, cur_spawned, job.ped_hash64, job.weapon_hash32);
         return;
     }
     if job.ticks_left > 1 {
@@ -11742,7 +11784,7 @@ fn step_pending_escort_convoy(base: u64, rvas: &RvaTable) {
     } else {
         HAS_PENDING_ESCORT.store(false, Ordering::Relaxed);
         if let Some(fallback_v) = active_or_last_vehicle(base, rvas) {
-            queue_escort_crew_for_vehicle(fallback_v, job.ped_hash64, job.weapon_hash32);
+            queue_escort_crew_for_vehicle(base, rvas, fallback_v, job.ped_hash64, job.weapon_hash32);
         }
     }
 }
@@ -14000,6 +14042,15 @@ mod tests {
             frozen:true, invincible:false, attach_target:0, attach_bone:0,
             attach_offset:[0.0;3], attach_rot:[0.0;3], alpha:255, scale:2.0, collision:true,
         }
+    }
+
+    #[test]
+    fn ped_queue_capacity_is_atomic_for_squads() {
+        assert!(ped_queue_has_capacity(24, 8));
+        assert!(!ped_queue_has_capacity(25, 8));
+        assert!(!ped_queue_has_capacity(32, 1));
+        assert!(!ped_queue_has_capacity(0, 0));
+        assert!(!ped_queue_has_capacity(usize::MAX, 1));
     }
 
     #[test]
