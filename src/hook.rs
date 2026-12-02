@@ -447,6 +447,7 @@ pub enum MainThreadCmd {
     Physique(PhysiqueEdit),
     TargetedPhysique { target: PhysiqueTarget, edit: PhysiqueEdit },
     InspectSkinningPlan(PhysiqueTarget),
+    GpuSculpt { target: PhysiqueTarget, edit: GpuSculptEdit, generation: u64 },
 }
 
 /// Live Object Spooner HUD telemetry read by `render.rs` without stalling gameplay.
@@ -528,6 +529,9 @@ pub struct PhysiqueTarget {
     ped: EntityIdentity,
     model: u64,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum GpuSculptEdit { FatDelta(f32), MuscleDelta(f32) }
 
 #[derive(Clone, Copy, Debug)]
 pub enum PhysiqueEdit {
@@ -2487,6 +2491,9 @@ pub fn uninstall() -> Result<(), &'static str> {
     }
     if fuel_rate_teardown_pending() {
         return Err("Reset Fuel Burn Rate to 1x and resume gameplay for restoration.");
+    }
+    if crate::skinning_runtime::busy_or_active() {
+        return Err("Reset GPU Sculptor and allow the current upload to finish before disabling or reloading.");
     }
     // Camera first: a partial failure leaves the main hook available for retry.
     let mut cam_guard = CAM_HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -5824,6 +5831,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::InspectSkinningPlan(target) => inspect_skinning_plan(base, rvas, target),
+        MainThreadCmd::GpuSculpt { target, edit, generation } => {
+            match execute_gpu_sculpt(base, rvas, target, edit, generation) {
+                Ok(()) => report_trainer_notice("GPU Sculptor", "Render plan updated; see applied upload count.", true),
+                Err(reason) => report_trainer_notice("GPU Sculptor", reason, false),
+            }
+        }
         MainThreadCmd::TargetedPhysique { target, edit } => {
             if let Err(reason) = execute_physique_edit(base, rvas, target, edit) {
                 report_trainer_notice("Body Physique", reason, false);
@@ -5843,6 +5856,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
 
 pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
     if !is_installed() { return Err("Main-thread hook unavailable."); }
+    if crate::skinning_runtime::busy_or_active() { return Err("Reset GPU Sculptor before changing skin."); }
     if camera_teardown_pending() || photo_freeze_active()
         || LOOP_MASK_EX.load(Ordering::Acquire) & (LOOP_EX_LOCK_PHYSIQUE | LOOP_EX_FREEZE_WORLD) != 0
         || LOOP_MASK.load(Ordering::Acquire) & (LOOP_FREECAM_NOCLIP | LOOP_INVISIBLE) != 0
@@ -5868,7 +5882,9 @@ pub(crate) fn native_skin_runtime_guard() -> Result<(), &'static str> {
 }
 
 fn skin_swap_available(base: u64, rvas: &RvaTable) -> bool {
-    let reason = if armory_teardown_pending() {
+    let reason = if crate::skinning_runtime::busy_or_active() {
+        Some("Reset GPU Sculptor before changing skin.")
+    } else if armory_teardown_pending() {
         Some("Disable Infinite Ammo, No Reload and No Weapon Degradation before swapping skin.")
     } else if damage_teardown_pending() {
         Some("Disable One-Hit Kill and reset Damage Multiplier to 1x before swapping skin.")
@@ -5978,8 +5994,8 @@ pub fn skinning_plan_status(base: u64, rvas: &RvaTable) -> String {
     }
 }
 
-fn snapshot_skinning_plan(base: u64, rvas: &RvaTable, target: PhysiqueTarget)
-    -> Result<SkinningPlanSummary, &'static str>
+fn snapshot_skinning_plan(base: u64, rvas: &RvaTable, target: PhysiqueTarget, fat: f32, muscle: f32)
+    -> Result<(SkinningPlanSummary, crate::skinning_runtime::Target, Vec<crate::physique_plan::Entry>), &'static str>
 {
     use crate::physique_plan::{self, Bind, MAX_SKELETON_BONES};
     if !skinning_plan_available(rvas) || capture_physique_target(base, rvas) != Some(target) {
@@ -6049,8 +6065,7 @@ fn snapshot_skinning_plan(base: u64, rvas: &RvaTable, target: PhysiqueTarget)
             names.insert(name, idx as usize);
         }
     }
-    // Fixed sample, not the current physique slider. No morph or skinning
-    // change is applied. Reject a layout changed while collecting data.
+    // Snapshot only: reject a layout changed while collecting data.
     if capture_physique_target(base, rvas) != Some(target)
         || ptr_at(owner, 0x80) != Some(wrap) || ptr_at(wrap, 0x40) != Some(skel)
         || ptr_at(skel, 0x18) != Some(part0) || count_at(0x1d0) != Some(p0 as i32)
@@ -6060,30 +6075,93 @@ fn snapshot_skinning_plan(base: u64, rvas: &RvaTable, target: PhysiqueTarget)
     {
         return Err("Skeleton changed during snapshot.");
     }
-    let plan = physique_plan::build_plan(&parents, &binds, &names, 1.0, 1.0)?;
+    let plan = physique_plan::build_plan(&parents, &binds, &names, fat, muscle)?;
     debug_assert!(plan.iter().enumerate().all(|(i,e)| e.parent_entry.is_none_or(|p| p < i)));
-    Ok(SkinningPlanSummary {
+    let summary = SkinningPlanSummary {
         bones: total,
         entries: plan.len(),
         scaled: plan.iter().filter(|e| e.scale != [1.0; 3]).count(),
         clothing: plan.iter().filter(|e| e.bone >= p0).count(),
-    })
+    };
+    let render_target = crate::skinning_runtime::Target {
+        epoch:target.epoch, local_ped_address:base.checked_add(rvas.local_player_ped).ok_or("Player address overflow.")?,
+        ped:target.ped.ptr, entity_id_offset:rvas.ped_entity_id, entity_id:target.ped.entity_id,
+        vtable:target.ped.vtable, model:target.model, owner, wrap, skel, part0, p0, total, bind_base, parent_base, sub,
+    };
+    Ok((summary, render_target, plan))
 }
 
 fn inspect_skinning_plan(base: u64, rvas: &RvaTable, target: PhysiqueTarget) {
-    let result = snapshot_skinning_plan(base, rvas, target);
+    let result = snapshot_skinning_plan(base, rvas, target, 1.0, 1.0).map(|(summary,_,_)| summary);
     *SKINNING_PLAN_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((target, result));
     match result {
         Ok(s) => {
             tracing::info!(bones=s.bones, planned=s.entries, scaled=s.scaled, sub=s.clothing,
                 "GPU sculptor sample plan computed; no writes");
-            report_trainer_notice("GPU Sculptor", "Sample bone plan computed. No render hook installed.", true);
+            report_trainer_notice("GPU Sculptor", "Sample bone plan computed. No transforms written by probe.", true);
         }
         Err(reason) => report_trainer_notice("GPU Sculptor", reason, false),
     }
 }
 
+pub fn gpu_sculpt_available(rvas: &RvaTable) -> bool {
+    skinning_plan_available(rvas) && crate::skinning_runtime::configured(rvas)
+}
+
+pub fn gpu_sculpt_status() -> String { crate::skinning_runtime::status() }
+
+pub fn gpu_sculpt_values(base:u64, rvas:&RvaTable) -> Option<(f32,f32)> {
+    let target = capture_physique_target(base,rvas)?;
+    crate::skinning_runtime::settings(target.ped.ptr,target.epoch).ok()
+}
+
+pub fn reset_gpu_sculpt() { crate::skinning_runtime::clear(); }
+
+pub fn queue_gpu_sculpt(edit:GpuSculptEdit) -> bool {
+    let target = HOOK_STATE.try_lock().ok().and_then(|guard| {
+        let h = guard.as_ref()?;
+        if !gpu_sculpt_available(&h.rvas) { return None; }
+        capture_physique_target(h.base,&h.rvas)
+    });
+    let Some(target) = target else { return false; };
+    enqueue(MainThreadCmd::GpuSculpt { target,edit,generation:crate::skinning_runtime::generation() })
+}
+
+fn execute_gpu_sculpt(base:u64,rvas:&RvaTable,target:PhysiqueTarget,edit:GpuSculptEdit,request:u64)
+    -> Result<(), &'static str>
+{
+    use crate::skinning_runtime as gpu;
+    if !gpu_sculpt_available(rvas) || request != gpu::generation()
+        || capture_physique_target(base,rvas) != Some(target) || actor_spawn_busy()
+        || crate::native_fitness::cash_busy() || crate::native_fitness::skin_busy()
+    { return Err("Render request cancelled, player changed or another operation is pending."); }
+    let sampled = SKINNING_PLAN_RESULT.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|(t,r)| *t == target && r.is_ok());
+    if !sampled { return Err("Inspect Skinning Plan successfully for this player first."); }
+    {
+        let state = PHYSIQUE.try_lock().map_err(|_| "Expression physique busy.")?;
+        if state.target == Some(target) && (!state.morphs.is_empty() || state.scale.is_some()) {
+            return Err("Reset existing expression/height edits before using GPU Sculptor.");
+        }
+    }
+    let (mut fat,mut muscle) = gpu::settings(target.ped.ptr,target.epoch)?;
+    match edit {
+        GpuSculptEdit::FatDelta(d) if d.is_finite() => fat = (fat+d).clamp(-1.5,2.0),
+        GpuSculptEdit::MuscleDelta(d) if d.is_finite() => muscle = (muscle+d).clamp(-1.0,2.0),
+        _ => return Err("Invalid GPU physique value."),
+    }
+    if fat.abs()<0.01 && muscle.abs()<0.01 { gpu::clear(); return Ok(()); }
+    let (_,render_target,plan) = snapshot_skinning_plan(base,rvas,target,fat,muscle)?;
+    if request != gpu::generation() || capture_physique_target(base,rvas) != Some(target)
+        || actor_spawn_busy() || crate::native_fitness::skin_busy() {
+        return Err("Render target changed before activation.");
+    }
+    gpu::install(base,rvas)?;
+    gpu::publish(render_target,plan,fat,muscle,request)
+}
+
 fn clear_physique_state() {
+    crate::skinning_runtime::clear();
     *SKINNING_PLAN_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let mut state = PHYSIQUE.lock().unwrap_or_else(|e| e.into_inner());
     *state = PhysiqueState::default();
@@ -6189,6 +6267,7 @@ fn issue_physique_writes(base: u64, rvas: &RvaTable, target: PhysiqueTarget,
 fn execute_physique_edit(base: u64, rvas: &RvaTable, target: PhysiqueTarget,
     edit: PhysiqueEdit) -> Result<(), &'static str>
 {
+    if crate::skinning_runtime::busy_or_active() { return Err("Reset GPU Sculptor before expression or height edits."); }
     if capture_physique_target(base, rvas) != Some(target) {
         return Err("Player changed before queued physique edit; no write.");
     }

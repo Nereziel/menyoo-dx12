@@ -31,6 +31,7 @@ pub mod trainer;
 mod wallet;
 pub mod native_fitness;
 mod physique_plan;
+mod skinning_runtime;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};

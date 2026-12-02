@@ -726,6 +726,9 @@ pub enum Action {
     ClearSkinSearch,
     InspectSkinningRvas,
     InspectSkinningPlan,
+    AdjustGpuFat,
+    AdjustGpuMuscle,
+    ResetGpuSculptor,
     AdjustBodyFat,
     AdjustBodyMuscle,
     AdjustBodyPhysiqueScale,
@@ -811,6 +814,7 @@ fn gate_schema13_item(item: &mut MenuItem, rvas: &trainer::RvaTable) {
             rvas.loaded && (native_population || rvas.veh_density_mult_1 != 0 || rvas.veh_density_mult_2 != 0),
         Action::LoadSpoonerScene(_) => !hook::scene_load_busy() && hook::is_installed(),
         Action::InspectSkinningPlan => hook::skinning_plan_available(rvas),
+        Action::AdjustGpuFat | Action::AdjustGpuMuscle => hook::gpu_sculpt_available(rvas),
         Action::AdjustBodyFat | Action::AdjustBodyMuscle | Action::AdjustBodyPhysiqueScale
         | Action::ToggleLockPhysique | Action::ApplyPhysiqueQuickPreset(_)
         | Action::CycleNativeBodyPreset | Action::ApplyNativeBodyPreset | Action::ResetBodyPhysique
@@ -4054,8 +4058,8 @@ impl MenyooState {
                 let view = hook::physique_view(base, &self.rvas);
                 let count = hook::physique_preset_count(base, &self.rvas);
                 items.push(MenuItem::sep("---Fat, Muscle & Height---"));
-                items.push(MenuItem::tag("GPU Sculptor", "Not ported".into(),
-                    "Upstream v2.0.1 render hook is not installed. Existing expression edits remain unchanged.", true));
+                items.push(MenuItem::tag("GPU Sculptor", hook::gpu_sculpt_status(),
+                    "Experimental three low-level upload detours; visual-only. Reset before switching skin or reloading.", true));
                 items.push(MenuItem::tag("Skinning RVA keys", format!("{}/15", self.rvas.skinning_rva_count()),
                     "Mapped config keys only; nonzero values are not proof of support.", true));
                 items.push(MenuItem::option("Check Skinning RVAs", Action::InspectSkinningRvas,
@@ -4064,6 +4068,14 @@ impl MenyooState {
                     "Last fixed +1 Fat / +1 Muscle sample for the current player. Counts are not visual changes.", true));
                 items.push(MenuItem::option("Inspect Skinning Plan (Experimental)", Action::InspectSkinningPlan,
                     "Opt-in getter ABI test on main tick. Reads skeleton and computes a sample; no transform writes.", hook::skinning_plan_available(&self.rvas)));
+                let gpu = hook::gpu_sculpt_available(&self.rvas);
+                let values = if gpu { hook::gpu_sculpt_values(base, &self.rvas) } else { None };
+                items.push(MenuItem::slider("GPU Body Fat (Experimental)", values.map_or("Unavailable / busy".into(), |(f,_)| format!("{f:+.2}")), Action::AdjustGpuFat,
+                    "Render-only fat. Requires successful sample plan and explicit config opt-in.", gpu));
+                items.push(MenuItem::slider("GPU Body Muscle (Experimental)", values.map_or("Unavailable / busy".into(), |(_,m)| format!("{m:+.2}")), Action::AdjustGpuMuscle,
+                    "Render-only muscle. Separate from expression morphs and Fitness stats.", gpu));
+                items.push(MenuItem::option("Reset GPU Sculptor", Action::ResetGpuSculptor,
+                    "Cancel pending plans, stop new temporary bone edits; in-flight upload must finish.", true));
                 items.push(MenuItem::tag("Morph RVAs", if morph { "Mapped".into() } else { "Missing".into() },
                     "Requires body_morph_table, body_morph_count, set_ped_metaped_expr and ped identity RVAs.", true));
                 items.push(MenuItem::tag("Height RVAs", if scale { "Mapped".into() } else { "Missing".into() },
@@ -8672,6 +8684,14 @@ impl MenyooState {
                 self.current_op = 0;
                 self.clamp_selection(true);
             }
+            Action::AdjustGpuFat | Action::AdjustGpuMuscle => {
+                let delta = step_dir as f32 * 0.10;
+                let edit = if matches!(action, Action::AdjustGpuFat) { hook::GpuSculptEdit::FatDelta(delta) } else { hook::GpuSculptEdit::MuscleDelta(delta) };
+                if !hook::queue_gpu_sculpt(edit) {
+                    self.push_toast("GPU Sculptor", "Unavailable", "Enable the experimental flags and map the upload RVAs.", Duration::from_secs(4), false);
+                }
+            }
+            Action::ResetGpuSculptor => hook::reset_gpu_sculpt(),
             Action::InspectSkinningPlan => {
                 if hook::queue_skinning_plan() {
                     self.push_toast("GPU Sculptor", "Pending", "Sample skeleton plan queued on main tick.", Duration::from_secs(3), false);

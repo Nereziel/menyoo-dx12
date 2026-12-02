@@ -576,6 +576,7 @@ pub struct RvaTable {
     pub experimental_population_native: u64,
     pub experimental_skin_native: u64,
     pub experimental_skinning_probe: u64,
+    pub experimental_skinning_render: u64,
     /// Legacy TLS scan override, retained for config compatibility; normally zero.
     pub native_tls_probe_rva: u64,
     pub fitness_strength_stat_plus1: u64,
@@ -954,7 +955,7 @@ impl RvaTable {
         let helpers = [self.fn_get_ped_anim_owner, self.fn_skel_bone_id_to_idx]
             .into_iter().filter(|&rva| crate::native_fitness::checked_internal_rva(base, rva).is_some()).count();
         let mismatches = if invalid.is_empty() { "none".into() } else { invalid.join(",") };
-        Ok(format!("Calls {matched}/9 match, {missing} missing; invalid: {mismatches}. Helpers {helpers}/2. No hook installed."))
+        Ok(format!("Calls {matched}/9 match, {missing} missing; invalid: {mismatches}. Helpers {helpers}/2. Read-only check."))
     }
 
     pub fn load(stuff_dir: &Path) -> Self {
@@ -1054,6 +1055,7 @@ impl RvaTable {
         t.experimental_population_native = parse_json_hex(&text, "experimental_population_native").unwrap_or(0);
         t.experimental_skin_native = parse_json_hex(&text, "experimental_skin_native").unwrap_or(0);
         t.experimental_skinning_probe = parse_json_hex(&text, "experimental_skinning_probe").unwrap_or(0);
+        t.experimental_skinning_render = parse_json_hex(&text, "experimental_skinning_render").unwrap_or(0);
         t.native_tls_probe_rva = parse_json_hex(&text, "native_tls_probe_rva").unwrap_or(0);
         t.fitness_strength_stat_plus1 = parse_json_hex(&text, "fitness_strength_stat_plus1").unwrap_or(0);
         t.fitness_cardio_stat_plus1 = parse_json_hex(&text, "fitness_cardio_stat_plus1").unwrap_or(0);
@@ -1899,7 +1901,7 @@ fn is_readable_range(addr: usize, len: usize) -> bool {
     true
 }
 
-fn is_writable_range(addr: usize, len: usize) -> bool {
+pub(crate) fn is_writable_range(addr: usize, len: usize) -> bool {
     if addr < 0x10000 || len == 0 {
         return false;
     }
