@@ -59,6 +59,7 @@
     "experimental_fitness_native": "0x0",
     "experimental_population_native": "0x0",
     "experimental_skin_native": "0x0",
+    "experimental_skinning_probe": "0x0",
     "cash_wallet_slot": "0x0",
     "cash_bank_slot": "0x0",
     "cash_pocket_slot": "0x0",

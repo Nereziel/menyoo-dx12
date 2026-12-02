@@ -575,6 +575,7 @@ pub struct RvaTable {
     pub experimental_fitness_native: u64,
     pub experimental_population_native: u64,
     pub experimental_skin_native: u64,
+    pub experimental_skinning_probe: u64,
     /// Legacy TLS scan override, retained for config compatibility; normally zero.
     pub native_tls_probe_rva: u64,
     pub fitness_strength_stat_plus1: u64,
@@ -1052,6 +1053,7 @@ impl RvaTable {
         t.experimental_fitness_native = parse_json_hex(&text, "experimental_fitness_native").unwrap_or(0);
         t.experimental_population_native = parse_json_hex(&text, "experimental_population_native").unwrap_or(0);
         t.experimental_skin_native = parse_json_hex(&text, "experimental_skin_native").unwrap_or(0);
+        t.experimental_skinning_probe = parse_json_hex(&text, "experimental_skinning_probe").unwrap_or(0);
         t.native_tls_probe_rva = parse_json_hex(&text, "native_tls_probe_rva").unwrap_or(0);
         t.fitness_strength_stat_plus1 = parse_json_hex(&text, "fitness_strength_stat_plus1").unwrap_or(0);
         t.fitness_cardio_stat_plus1 = parse_json_hex(&text, "fitness_cardio_stat_plus1").unwrap_or(0);

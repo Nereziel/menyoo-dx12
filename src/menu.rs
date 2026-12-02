@@ -725,6 +725,7 @@ pub enum Action {
     CycleSkinFilter,
     ClearSkinSearch,
     InspectSkinningRvas,
+    InspectSkinningPlan,
     AdjustBodyFat,
     AdjustBodyMuscle,
     AdjustBodyPhysiqueScale,
@@ -809,6 +810,7 @@ fn gate_schema13_item(item: &mut MenuItem, rvas: &trainer::RvaTable) {
         Action::AdjustVehDensity | Action::ToggleDisableAllTraffic | Action::ToggleDecreaseVehs =>
             rvas.loaded && (native_population || rvas.veh_density_mult_1 != 0 || rvas.veh_density_mult_2 != 0),
         Action::LoadSpoonerScene(_) => !hook::scene_load_busy() && hook::is_installed(),
+        Action::InspectSkinningPlan => hook::skinning_plan_available(rvas),
         Action::AdjustBodyFat | Action::AdjustBodyMuscle | Action::AdjustBodyPhysiqueScale
         | Action::ToggleLockPhysique | Action::ApplyPhysiqueQuickPreset(_)
         | Action::CycleNativeBodyPreset | Action::ApplyNativeBodyPreset | Action::ResetBodyPhysique
@@ -4058,6 +4060,10 @@ impl MenyooState {
                     "Mapped config keys only; nonzero values are not proof of support.", true));
                 items.push(MenuItem::option("Check Skinning RVAs", Action::InspectSkinningRvas,
                     "Read-only check of nine upstream CALL targets and two helper addresses; no memory writes.", true));
+                items.push(MenuItem::tag("Sample Bone Plan", hook::skinning_plan_status(base, &self.rvas),
+                    "Last fixed +1 Fat / +1 Muscle sample for the current player. Counts are not visual changes.", true));
+                items.push(MenuItem::option("Inspect Skinning Plan (Experimental)", Action::InspectSkinningPlan,
+                    "Opt-in getter ABI test on main tick. Reads skeleton and computes a sample; no transform writes.", hook::skinning_plan_available(&self.rvas)));
                 items.push(MenuItem::tag("Morph RVAs", if morph { "Mapped".into() } else { "Missing".into() },
                     "Requires body_morph_table, body_morph_count, set_ped_metaped_expr and ped identity RVAs.", true));
                 items.push(MenuItem::tag("Height RVAs", if scale { "Mapped".into() } else { "Missing".into() },
@@ -8665,6 +8671,13 @@ impl MenyooState {
                 self.skin_search.clear();
                 self.current_op = 0;
                 self.clamp_selection(true);
+            }
+            Action::InspectSkinningPlan => {
+                if hook::queue_skinning_plan() {
+                    self.push_toast("GPU Sculptor", "Pending", "Sample skeleton plan queued on main tick.", Duration::from_secs(3), false);
+                } else {
+                    self.push_toast("GPU Sculptor", "Unavailable", "Enable the experimental probe, map its getters and resume gameplay.", Duration::from_secs(5), false);
+                }
             }
             Action::InspectSkinningRvas => {
                 let base = BRIDGE.title_image_base.load(Ordering::Relaxed);

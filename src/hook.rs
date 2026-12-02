@@ -446,6 +446,7 @@ pub enum MainThreadCmd {
     // Legacy probe commands above are bound to a concrete target by enqueue.
     Physique(PhysiqueEdit),
     TargetedPhysique { target: PhysiqueTarget, edit: PhysiqueEdit },
+    InspectSkinningPlan(PhysiqueTarget),
 }
 
 /// Live Object Spooner HUD telemetry read by `render.rs` without stalling gameplay.
@@ -5822,6 +5823,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 start_ped_spawn_full(base, rvas, orig_h, 5, 0, false, false, None, None);
             }
         }
+        MainThreadCmd::InspectSkinningPlan(target) => inspect_skinning_plan(base, rvas, target),
         MainThreadCmd::TargetedPhysique { target, edit } => {
             if let Err(reason) = execute_physique_edit(base, rvas, target, edit) {
                 report_trainer_notice("Body Physique", reason, false);
@@ -5938,7 +5940,151 @@ fn capture_physique_target(base: u64, rvas: &RvaTable) -> Option<PhysiqueTarget>
     Some(PhysiqueTarget { base, epoch: crate::native_fitness::configuration_epoch(), ped, model })
 }
 
+// Opt-in diagnostic only. This snapshot never installs a render hook or
+// publishes a writable skeleton pointer to a render thread.
+#[derive(Clone, Copy)]
+struct SkinningPlanSummary {
+    bones: usize,
+    entries: usize,
+    scaled: usize,
+    clothing: usize,
+}
+static SKINNING_PLAN_RESULT: Mutex<Option<(PhysiqueTarget, Result<SkinningPlanSummary, &'static str>)>> = Mutex::new(None);
+
+pub fn skinning_plan_available(rvas: &RvaTable) -> bool {
+    is_installed() && rvas.loaded && rvas.experimental_skinning_probe == 1
+        && rvas.fn_get_ped_expr_slot != 0 && rvas.fn_get_ped_anim_owner != 0
+        && rvas.fn_skel_bone_id_to_idx != 0 && rvas.local_player_ped != 0
+        && rvas.ped_pool != 0 && rvas.ped_entity_id != 0 && rvas.entity_type != 0
+}
+
+pub fn queue_skinning_plan() -> bool {
+    let target = HOOK_STATE.try_lock().ok().and_then(|guard| {
+        let h = guard.as_ref()?;
+        if !skinning_plan_available(&h.rvas) { return None; }
+        capture_physique_target(h.base, &h.rvas)
+    });
+    let Some(target) = target else { return false; };
+    enqueue(MainThreadCmd::InspectSkinningPlan(target))
+}
+
+pub fn skinning_plan_status(base: u64, rvas: &RvaTable) -> String {
+    let Ok(result) = SKINNING_PLAN_RESULT.try_lock() else { return "Busy".into(); };
+    let Some((target, outcome)) = *result else { return "Not tested".into(); };
+    if capture_physique_target(base, rvas) != Some(target) { return "Target changed".into(); }
+    match outcome {
+        Ok(s) => format!("{}/{} planned; {} scaled, {} sub", s.entries, s.bones, s.scaled, s.clothing),
+        Err(reason) => reason.into(),
+    }
+}
+
+fn snapshot_skinning_plan(base: u64, rvas: &RvaTable, target: PhysiqueTarget)
+    -> Result<SkinningPlanSummary, &'static str>
+{
+    use crate::physique_plan::{self, Bind, MAX_SKELETON_BONES};
+    if !skinning_plan_available(rvas) || capture_physique_target(base, rvas) != Some(target) {
+        return Err("Player or config changed; probe refused.");
+    }
+    if crate::native_fitness::cash_busy() || crate::native_fitness::skin_busy() {
+        return Err("Cash transaction or skin swap pending.");
+    }
+    let checked = |rva| crate::native_fitness::checked_internal_rva(base, rva)
+        .ok_or("Skeleton helper RVA is not executable for this build.");
+    // The following upstream getter ABIs are experimental; executable-page
+    // checks are necessary but are not an ABI proof or an SEH guard.
+    let slot_addr = checked(rvas.fn_get_ped_expr_slot)?;
+    let anim_addr = checked(rvas.fn_get_ped_anim_owner)?;
+    let lookup_addr = checked(rvas.fn_skel_bone_id_to_idx)?;
+    let get_slot: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(slot_addr) };
+    let get_anim: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(anim_addr) };
+    let lookup: extern "system" fn(u64, u32, *mut i32) -> bool = unsafe { std::mem::transmute(lookup_addr) };
+    let readable_ptr = |p: u64| p > 0x10000 && trainer::safe_read::<u64>(p as usize).is_some();
+    let ptr_at = |p: u64, offset: u64| -> Option<u64> {
+        let v = trainer::safe_read::<u64>(p.checked_add(offset)? as usize)?;
+        readable_ptr(v).then_some(v)
+    };
+    let slot = get_slot(target.ped.entity_id);
+    if !readable_ptr(slot) { return Err("Expression slot unavailable."); }
+    let owner = get_anim(slot);
+    if !readable_ptr(owner) { return Err("Animation owner unavailable."); }
+    let wrap = ptr_at(owner, 0x80).ok_or("Skeleton wrapper unavailable.")?;
+    let skel = ptr_at(wrap, 0x40).ok_or("Skeleton unavailable.")?;
+    let part0 = ptr_at(skel, 0x18).ok_or("Base skeleton unavailable.")?;
+    let count_at = |offset: u64| trainer::safe_read::<i32>(skel.checked_add(offset)? as usize);
+    let p0 = count_at(0x1d0).ok_or("Base bone count unreadable.")?;
+    let total = count_at(0x1d4).ok_or("Total bone count unreadable.")?;
+    if !(16..=1024).contains(&p0) || total < p0 || total as usize > MAX_SKELETON_BONES {
+        return Err("Unsupported skeleton bone count.");
+    }
+    let p0 = p0 as usize;
+    let total = total as usize;
+    let bind_base = ptr_at(part0, 0x30).ok_or("Base inverse bind unavailable.")?;
+    let parent_base = ptr_at(part0, 0x40).ok_or("Base parents unavailable.")?;
+    let sub = if total > p0 {
+        Some((ptr_at(skel, 0x1a0).ok_or("Sub-skeleton inverse bind unavailable.")?,
+              ptr_at(skel, 0x198).ok_or("Sub-skeleton parents unavailable.")?))
+    } else { None };
+    let mut parents = Vec::with_capacity(total);
+    let mut binds: Vec<Option<Bind>> = Vec::with_capacity(total);
+    for i in 0..total {
+        let (b, p, k) = if i < p0 { (bind_base, parent_base, i) }
+            else {
+                let (b, p) = sub.ok_or("Sub-skeleton layout unavailable.")?;
+                (b, p, i - p0)
+            };
+        let addr = p.checked_add((k * 2) as u64).ok_or("Bone parent address overflow.")?;
+        parents.push(trainer::safe_read::<i16>(addr as usize).ok_or("Bone parent unreadable.")?);
+        let addr = b.checked_add((k * 64) as u64).ok_or("Bind matrix address overflow.")?;
+        let matrix = (|| {
+            let raw = trainer::safe_read::<[f32; 16]>(addr as usize)?;
+            Some(std::array::from_fn(|i| [raw[i*4], raw[i*4+1], raw[i*4+2]]))
+        })();
+        binds.push(matrix);
+    }
+    let mut names = HashMap::new();
+    for name in physique_plan::bone_names() {
+        let mut idx = -1i32;
+        if lookup(skel, physique_plan::bone_hash(name), &mut idx) {
+            if idx < 0 || idx as usize >= total { return Err("Bone lookup returned invalid index."); }
+            names.insert(name, idx as usize);
+        }
+    }
+    // Fixed sample, not the current physique slider. No morph or skinning
+    // change is applied. Reject a layout changed while collecting data.
+    if capture_physique_target(base, rvas) != Some(target)
+        || ptr_at(owner, 0x80) != Some(wrap) || ptr_at(wrap, 0x40) != Some(skel)
+        || ptr_at(skel, 0x18) != Some(part0) || count_at(0x1d0) != Some(p0 as i32)
+        || count_at(0x1d4) != Some(total as i32)
+        || ptr_at(part0, 0x30) != Some(bind_base) || ptr_at(part0, 0x40) != Some(parent_base)
+        || sub.is_some_and(|(b,p)| ptr_at(skel, 0x1a0) != Some(b) || ptr_at(skel, 0x198) != Some(p))
+    {
+        return Err("Skeleton changed during snapshot.");
+    }
+    let plan = physique_plan::build_plan(&parents, &binds, &names, 1.0, 1.0)?;
+    debug_assert!(plan.iter().enumerate().all(|(i,e)| e.parent_entry.is_none_or(|p| p < i)));
+    Ok(SkinningPlanSummary {
+        bones: total,
+        entries: plan.len(),
+        scaled: plan.iter().filter(|e| e.scale != [1.0; 3]).count(),
+        clothing: plan.iter().filter(|e| e.bone >= p0).count(),
+    })
+}
+
+fn inspect_skinning_plan(base: u64, rvas: &RvaTable, target: PhysiqueTarget) {
+    let result = snapshot_skinning_plan(base, rvas, target);
+    *SKINNING_PLAN_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((target, result));
+    match result {
+        Ok(s) => {
+            tracing::info!(bones=s.bones, planned=s.entries, scaled=s.scaled, sub=s.clothing,
+                "GPU sculptor sample plan computed; no writes");
+            report_trainer_notice("GPU Sculptor", "Sample bone plan computed. No render hook installed.", true);
+        }
+        Err(reason) => report_trainer_notice("GPU Sculptor", reason, false),
+    }
+}
+
 fn clear_physique_state() {
+    *SKINNING_PLAN_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let mut state = PHYSIQUE.lock().unwrap_or_else(|e| e.into_inner());
     *state = PhysiqueState::default();
     LOOP_MASK_EX.fetch_and(!LOOP_EX_LOCK_PHYSIQUE, Ordering::AcqRel);
