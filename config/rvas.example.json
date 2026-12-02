@@ -136,7 +136,20 @@
     "main_tick_callsite": "0x0",
     "main_tick_orig_target": "0x0",
     "cam_update_callsite": "0x0",
-    "cam_update_orig_target": "0x0"
+    "cam_update_orig_target": "0x0",
+    "skin_mtx_callsite": "0x0",
+    "skin_mtx_orig_target": "0x0",
+    "skin_mtx_lod_callsite_1": "0x0",
+    "skin_mtx_lod_callsite_2": "0x0",
+    "skin_mtx_lod_orig_target": "0x0",
+    "skin_mtx_mp_callsite_1": "0x0",
+    "skin_mtx_mp_callsite_2": "0x0",
+    "skin_mtx_mp_callsite_3": "0x0",
+    "skin_mtx_mp_callsite_4": "0x0",
+    "skin_mtx_mp_callsite_5": "0x0",
+    "skin_mtx_mp_orig_target": "0x0",
+    "skin_mtx_ped_callsite": "0x0",
+    "skin_mtx_ped_orig_target": "0x0"
   },
   "functions": {
     "get_model_id_from_hash64": "0x0",
@@ -346,7 +359,9 @@
     "set_ped_metaped_expr": "0x0",
     "apply_ped_metaped_exprs": "0x0",
     "ped_set_scale_metab": "0x0",
-    "get_ped_expr_slot": "0x0"
+    "get_ped_expr_slot": "0x0",
+    "get_ped_anim_owner": "0x0",
+    "skel_bone_id_to_idx": "0x0"
   },
   "builtin_cheat_vehicles": []
 }

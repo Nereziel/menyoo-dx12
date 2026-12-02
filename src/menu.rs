@@ -724,6 +724,7 @@ pub enum Action {
     RestoreOriginalSkin,
     CycleSkinFilter,
     ClearSkinSearch,
+    InspectSkinningRvas,
     AdjustBodyFat,
     AdjustBodyMuscle,
     AdjustBodyPhysiqueScale,
@@ -4051,6 +4052,12 @@ impl MenyooState {
                 let view = hook::physique_view(base, &self.rvas);
                 let count = hook::physique_preset_count(base, &self.rvas);
                 items.push(MenuItem::sep("---Fat, Muscle & Height---"));
+                items.push(MenuItem::tag("GPU Sculptor", "Not ported".into(),
+                    "Upstream v2.0.1 render hook is not installed. Existing expression edits remain unchanged.", true));
+                items.push(MenuItem::tag("Skinning RVA keys", format!("{}/15", self.rvas.skinning_rva_count()),
+                    "Mapped config keys only; nonzero values are not proof of support.", true));
+                items.push(MenuItem::option("Check Skinning RVAs", Action::InspectSkinningRvas,
+                    "Read-only check of nine upstream CALL targets and two helper addresses; no memory writes.", true));
                 items.push(MenuItem::tag("Morph RVAs", if morph { "Mapped".into() } else { "Missing".into() },
                     "Requires body_morph_table, body_morph_count, set_ped_metaped_expr and ped identity RVAs.", true));
                 items.push(MenuItem::tag("Height RVAs", if scale { "Mapped".into() } else { "Missing".into() },
@@ -8658,6 +8665,13 @@ impl MenyooState {
                 self.skin_search.clear();
                 self.current_op = 0;
                 self.clamp_selection(true);
+            }
+            Action::InspectSkinningRvas => {
+                let base = BRIDGE.title_image_base.load(Ordering::Relaxed);
+                match self.rvas.skinning_preflight(base) {
+                    Ok(report) => self.push_toast("GPU Sculptor", "Read-only RVA check", &report, Duration::from_secs(8), false),
+                    Err(reason) => self.push_toast("GPU Sculptor", "Check unavailable", reason, Duration::from_secs(5), false),
+                }
             }
             Action::AdjustBodyFat => {
                 let _ = hook::enqueue(MainThreadCmd::Physique(hook::PhysiqueEdit::FatDelta(step_dir as f32 * 0.10)));

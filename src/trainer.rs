@@ -654,11 +654,24 @@ pub struct RvaTable {
     pub wep_inf_ammo_byte: u64,
     pub item_info_hash: u64,
     pub item_info_wep_ptr: u64,
-    // Self-validating 5-byte `CALL rel32` main-thread tick & camera-FOV post-update hook RVAs
+    // Self-validating 5-byte `CALL rel32` main-thread tick, camera-FOV & skinning-matrix hook RVAs
     pub main_tick_callsite: u64,
     pub main_tick_orig_target: u64,
     pub cam_update_callsite: u64,
     pub cam_update_orig_target: u64,
+    pub skin_mtx_callsite: u64,
+    pub skin_mtx_orig_target: u64,
+    pub skin_mtx_lod_callsite_1: u64,
+    pub skin_mtx_lod_callsite_2: u64,
+    pub skin_mtx_lod_orig_target: u64,
+    pub skin_mtx_mp_callsite_1: u64,
+    pub skin_mtx_mp_callsite_2: u64,
+    pub skin_mtx_mp_callsite_3: u64,
+    pub skin_mtx_mp_callsite_4: u64,
+    pub skin_mtx_mp_callsite_5: u64,
+    pub skin_mtx_mp_orig_target: u64,
+    pub skin_mtx_ped_callsite: u64,
+    pub skin_mtx_ped_orig_target: u64,
     // Function RVAs executed safely on the main simulation thread
     pub fn_get_model_id_from_hash64: u64,
     pub fn_spawn_cheat_vehicle: u64,
@@ -873,11 +886,76 @@ pub struct RvaTable {
     pub fn_apply_ped_metaped_exprs: u64,
     pub fn_ped_set_scale_metab: u64,
     pub fn_get_ped_expr_slot: u64,
+    pub fn_get_ped_anim_owner: u64,
+    pub fn_skel_bone_id_to_idx: u64,
     // Optional built-in cheat vehicle hashes loaded from `rvas.json`
     pub builtin_vehicles: Vec<CheatVehicleEntry>,
 }
 
 impl RvaTable {
+    /// Configuration-only v2.0.1 skinning mappings. These are deliberately
+    /// separate from the active RVA count until the render hook is ported.
+    pub fn skinning_rva_count(&self) -> usize {
+        [
+            self.skin_mtx_callsite,
+            self.skin_mtx_orig_target,
+            self.skin_mtx_lod_callsite_1,
+            self.skin_mtx_lod_callsite_2,
+            self.skin_mtx_lod_orig_target,
+            self.skin_mtx_mp_callsite_1,
+            self.skin_mtx_mp_callsite_2,
+            self.skin_mtx_mp_callsite_3,
+            self.skin_mtx_mp_callsite_4,
+            self.skin_mtx_mp_callsite_5,
+            self.skin_mtx_mp_orig_target,
+            self.skin_mtx_ped_callsite,
+            self.skin_mtx_ped_orig_target,
+            self.fn_get_ped_anim_owner,
+            self.fn_skel_bone_id_to_idx,
+        ].into_iter().filter(|&rva| rva != 0).count()
+    }
+
+    /// Read-only preflight of the upstream CALL sites. Matching bytes and
+    /// executable helper addresses do not establish ABI or skeleton layout.
+    /// No engine call, allocation or memory patch is performed.
+    pub fn skinning_preflight(&self, base: u64) -> Result<String, &'static str> {
+        if !self.loaded || !known_waypoint_build(base) {
+            return Err("Load a matching supported title and RVA config first.");
+        }
+        let sites = [
+            ("base", self.skin_mtx_callsite, self.skin_mtx_orig_target),
+            ("LOD1", self.skin_mtx_lod_callsite_1, self.skin_mtx_lod_orig_target),
+            ("LOD2", self.skin_mtx_lod_callsite_2, self.skin_mtx_lod_orig_target),
+            ("MP1", self.skin_mtx_mp_callsite_1, self.skin_mtx_mp_orig_target),
+            ("MP2", self.skin_mtx_mp_callsite_2, self.skin_mtx_mp_orig_target),
+            ("MP3", self.skin_mtx_mp_callsite_3, self.skin_mtx_mp_orig_target),
+            ("MP4", self.skin_mtx_mp_callsite_4, self.skin_mtx_mp_orig_target),
+            ("MP5", self.skin_mtx_mp_callsite_5, self.skin_mtx_mp_orig_target),
+            ("ped", self.skin_mtx_ped_callsite, self.skin_mtx_ped_orig_target),
+        ];
+        let mut matched = 0;
+        let mut missing = 0;
+        let mut invalid = Vec::new();
+        for (name, site, target) in sites {
+            if site == 0 || target == 0 {
+                missing += 1;
+                continue;
+            }
+            let valid = (|| {
+                let address = crate::native_fitness::checked_internal_rva(base, site)?;
+                crate::native_fitness::checked_internal_rva(base, site.checked_add(4)?)?;
+                let expected = crate::native_fitness::checked_internal_rva(base, target)?;
+                let bytes = safe_read::<[u8; 5]>(address)?;
+                Some(skinning_call_matches(address, expected, bytes))
+            })().unwrap_or(false);
+            if valid { matched += 1; } else { invalid.push(name); }
+        }
+        let helpers = [self.fn_get_ped_anim_owner, self.fn_skel_bone_id_to_idx]
+            .into_iter().filter(|&rva| crate::native_fitness::checked_internal_rva(base, rva).is_some()).count();
+        let mismatches = if invalid.is_empty() { "none".into() } else { invalid.join(",") };
+        Ok(format!("Calls {matched}/9 match, {missing} missing; invalid: {mismatches}. Helpers {helpers}/2. No hook installed."))
+    }
+
     pub fn load(stuff_dir: &Path) -> Self {
         let mut candidates: Vec<std::path::PathBuf> = vec![stuff_dir.join("rvas.json")];
         if let Some(parent) = stuff_dir.parent() {
@@ -1061,6 +1139,21 @@ impl RvaTable {
         t.main_tick_orig_target = parse_json_hex(&text, "main_tick_orig_target").unwrap_or(0);
         t.cam_update_callsite = parse_json_hex(&text, "cam_update_callsite").unwrap_or(0);
         t.cam_update_orig_target = parse_json_hex(&text, "cam_update_orig_target").unwrap_or(0);
+        t.skin_mtx_callsite = parse_json_hex(&text, "skin_mtx_callsite").unwrap_or(0);
+        t.skin_mtx_orig_target = parse_json_hex(&text, "skin_mtx_orig_target").unwrap_or(0);
+        t.skin_mtx_lod_callsite_1 = parse_json_hex(&text, "skin_mtx_lod_callsite_1").unwrap_or(0);
+        t.skin_mtx_lod_callsite_2 = parse_json_hex(&text, "skin_mtx_lod_callsite_2").unwrap_or(0);
+        t.skin_mtx_lod_orig_target =
+            parse_json_hex(&text, "skin_mtx_lod_orig_target").unwrap_or(0);
+        t.skin_mtx_mp_callsite_1 = parse_json_hex(&text, "skin_mtx_mp_callsite_1").unwrap_or(0);
+        t.skin_mtx_mp_callsite_2 = parse_json_hex(&text, "skin_mtx_mp_callsite_2").unwrap_or(0);
+        t.skin_mtx_mp_callsite_3 = parse_json_hex(&text, "skin_mtx_mp_callsite_3").unwrap_or(0);
+        t.skin_mtx_mp_callsite_4 = parse_json_hex(&text, "skin_mtx_mp_callsite_4").unwrap_or(0);
+        t.skin_mtx_mp_callsite_5 = parse_json_hex(&text, "skin_mtx_mp_callsite_5").unwrap_or(0);
+        t.skin_mtx_mp_orig_target = parse_json_hex(&text, "skin_mtx_mp_orig_target").unwrap_or(0);
+        t.skin_mtx_ped_callsite = parse_json_hex(&text, "skin_mtx_ped_callsite").unwrap_or(0);
+        t.skin_mtx_ped_orig_target =
+            parse_json_hex(&text, "skin_mtx_ped_orig_target").unwrap_or(0);
 
         t.fn_get_model_id_from_hash64 =
             parse_json_hex(&text, "get_model_id_from_hash64").unwrap_or(0);
@@ -1311,6 +1404,8 @@ impl RvaTable {
             parse_json_hex(&text, "apply_ped_metaped_exprs").unwrap_or(0);
         t.fn_ped_set_scale_metab = parse_json_hex(&text, "ped_set_scale_metab").unwrap_or(0);
         t.fn_get_ped_expr_slot = parse_json_hex(&text, "get_ped_expr_slot").unwrap_or(0);
+        t.fn_get_ped_anim_owner = parse_json_hex(&text, "get_ped_anim_owner").unwrap_or(0);
+        t.fn_skel_bone_id_to_idx = parse_json_hex(&text, "skel_bone_id_to_idx").unwrap_or(0);
 
         t.builtin_vehicles = parse_builtin_vehicles(&text);
         t
@@ -1552,6 +1647,12 @@ impl RvaTable {
         .filter(|&v| v != 0)
         .count()
     }
+}
+
+fn skinning_call_matches(site: usize, target: usize, bytes: [u8; 5]) -> bool {
+    if bytes[0] != 0xE8 { return false; }
+    let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    site.checked_add(5).and_then(|next| next.checked_add_signed(rel as isize)) == Some(target)
 }
 
 fn parse_json_hex(text: &str, key: &str) -> Option<u64> {
@@ -6261,6 +6362,24 @@ pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skinning_preflight_requires_exact_rel32_target() {
+        assert!(skinning_call_matches(0x1000, 0x1025, [0xE8, 0x20, 0, 0, 0]));
+        assert!(skinning_call_matches(0x1000, 0x0FF5, [0xE8, 0xF0, 0xFF, 0xFF, 0xFF]));
+        assert!(!skinning_call_matches(0x1000, 0x1025, [0xE9, 0x20, 0, 0, 0]));
+        assert!(!skinning_call_matches(0x1000, 0x1026, [0xE8, 0x20, 0, 0, 0]));
+        assert!(!skinning_call_matches(usize::MAX, 0, [0xE8, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn skinning_keys_do_not_claim_runtime_support() {
+        let empty = RvaTable::default();
+        assert_eq!(empty.skinning_rva_count(), 0);
+        let partial = RvaTable { skin_mtx_callsite: 1, fn_get_ped_anim_owner: 2, ..Default::default() };
+        assert_eq!(partial.skinning_rva_count(), 2);
+        assert!(partial.skinning_preflight(0).is_err());
+    }
 
     #[test]
     fn waypoint_ground_xyz_overrides_legacy_and_requires_active_marker() {
