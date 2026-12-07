@@ -1,3 +1,27 @@
+Menyoo DX12 — Dual License Notice
+=================================
+
+1. Compiled Core Binary (`dxgi.dll`, v3.1.9+) & Core Source
+-----------------------------------------------------------
+Copyright (c) 2026 joeplenty. All Rights Reserved.
+
+The compiled `dxgi.dll` core binary distributed via official Menyoo DX12
+GitHub Releases (starting with v3.1.9) and its private core source code are
+proprietary software. You are granted a free, non-exclusive license to download
+and use official releases for personal, non-commercial use. You may not
+redistribute modified core binaries, resell, reverse engineer, or repackage
+the core binary without prior written permission from the copyright holder.
+
+2. Open-Source Addon Ecosystem (MIT License)
+--------------------------------------------
+The following components in this repository remain 100% free and open-source
+under the MIT License below:
+  - `crates/menyoo-plugin-sdk/`  (Native Rust & C-ABI Plugin SDK v2)
+  - `examples/`                  (Starter plugins & `.ms` macro scripts)
+  - `scripts/`                   (Universal Windows installer & packager)
+  - `config/languages/`          (Community JSON language packs)
+  - `docs/`                      (Documentation & customization guides)
+
 MIT License
 
 Copyright (c) 2026 joeplenty

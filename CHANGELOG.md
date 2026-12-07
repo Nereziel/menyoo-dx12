@@ -2,6 +2,40 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.1.9 — Native Built-In First-Person Camera, Hardened Embedded Schema v39 Core, Anti-Overflow `$250M` Cash Caps & Multi-Account Remove, Real Explosive/Fire Ammo & Melee, Turkish (`tr-TR`) Pack, Custom Keybinds, Weapon Loadouts & Beginner Addons Guide
+
+### Community Bug-Fix & Feature Mega-Wave (Schema v39 — `1,067` Embedded Active RVAs, `211` Curated LSC Categories, `15,969` Catalog Entries, `691 × 4` Language Strings)
+- **Built-In Compiled-In Masked RVAs & Hardened Stripped `dxgi.dll` (Schema v39 — `build.rs`, `Cargo.toml`, `src/trainer.rs`, `scripts/*.ps1`, `LICENSE`):**
+  - Compiled all **`1,067` Schema v39 RVAs** directly inside `dxgi.dll` using a masked binary blob (`MRV1` rolling XOR + bit rotation, `strip = "symbols"`, `lto = "fat"`, `RUSTFLAGS` source-path scrubbing, `0` leaked plain-text hex RVAs) so the Release ZIP works **100% standalone with zero external `rvas.json` needed** while still honoring optional on-disk `menyooStuff/rvas.json` overrides for future patches.
+  - Adopted a clear dual-license model: compiled `dxgi.dll` core (`v3.1.9+`) is proprietary / all rights reserved while `crates/menyoo-plugin-sdk/`, `examples/`, `scripts/`, `config/languages/`, and `docs/` remain **100% open-source (MIT)**.
+- **Native Built-In First-Person Camera (`First-Person & Camera` — `src/trainer.rs`, `src/hook.rs`, `src/menu.rs`):**
+  - Added **`Native First-Person (Real Legs & Viewmodel)`** powered by Schema v39 native camera mode setters (`get_cam_view_mode_safe`, `set_cam_view_mode(2)`, `get_first_person_cam`, `get_cam_fp_settings`, `is_fp_view_mode`), unlocking the engine's real built-in first-person camera with real legs & viewmodels, smooth ADS/vehicle transitions, mutual exclusion with custom FP / Detached Cam, and clean Third-Person restore (`set_cam_view_mode(0)`) on OFF and `Reset Everything to Default (Vanilla)`.
+- **Cash Cap Anti-Overflow Fix (`$250M`/Container, `$1.0B` Total) + Legacy `$2B` Save Auto-Repair + Multi-Account Remove Cash (`Cash & Bank` — `src/hook.rs`, `src/menu.rs`):**
+  - **Root Cause Fixed:** Raising each of the 4 currency containers to `$2B` caused the engine's summed total (`4 × $2B = $8B`) to wrap signed 32-bit phone-bank goal/limit arithmetic negative (`-$589,934K` / corrupted `$581K` limit).
+  - Lowered the unlocked cash cap safely to **`$250,000,000` per container (`$1.0B` total across 4 containers)** with automatic down-clamping of any legacy `$2B` caps on unlock/cash ops plus an explicit **`Repair Overflowed Cash Caps`** button.
+  - Fixed **`Remove Cash`** across **ALL 3 accounts (`Pocket Cash`, `Wallet / Phone Bank`, `Family Savings / Safe`)** with strict container-GUID matching (preventing cross-account deductions on shared leaf slots) and added quick `Remove $1,000,000` / `Remove $10,000,000` buttons.
+- **Real Explosive Ammo, Fire Ammo, Explosive Melee & Super Jump (`Weapon Options` & `Player Options` — `src/hook.rs`, `src/menu.rs`):**
+  - **Root Cause Fixed:** Writing legacy `0x01/0x02/0x04/0x08` bits to `[CPlayerInfo + 0x14]` was actually setting the engine's firing/melee/aiming disable flags (`0` combat-disable corruption now!).
+  - Wired real live shot detection + `WorldProbe` camera-ray impact **`Explosive Ammo`** and incendiary **`Fire Ammo`**, explosion-proof front-cone **`Explosive Melee`**, and crisp jump-edge vertical velocity boost **`Super Jump`**.
+- **GameSir (`VID_3537/PID_100F`) & Axis-Less WinMM Infinite Scroll UP Fix + Controller `LT` NPC-Talk Ragdoll Fix (`src/lib.rs`, `src/hook.rs`):**
+  - Checked `JOYCAPSW.w_num_axes` so axis-less WinMM devices (`w_num_axes == 0`) are skipped whenever an XInput controller is active and `dwPOV == 0` with `dwButtons == 0` never triggers phantom D-Pad Up scrolling.
+  - Gated **Aimbot**, **Triggerbot**, and **Gravity Gun** strictly on holding a firearm (`!is_unarmed_or_melee_group`) and added **`Telekinesis: Allow Unarmed LT`** (default OFF) so pressing `LT` while unarmed to greet an NPC never ragdolls them.
+- **Criminal Profile Lock Fix, God Mode `Keep Dirt / Blood / Wounds`, `Allow Weapons Everywhere`, `Hurt Protected NPCs`, Fatigue/Eye-Bags Reset & NPC Toughness (`src/hook.rs`, `src/menu.rs`, `src/config.rs`):**
+  - Fixed **`Lock Criminal Profile (Native)`** across both protagonists + direct `[entry + 0x148] = 3` fallback write + 12-tick drift guard + `temp_target_idx.min(3)` and Vanilla Reset `target = 3`.
+  - Added **`God Mode: Keep Dirt / Blood / Wounds`** (clears Bullets/Flames/Melee/Anything proof bits on both `+0x10` & `+0x14` while keeping Collision/Explosion protection + per-tick health refill so existing dirt stays and new battle scars accumulate).
+  - Added **`Allow Weapons Everywhere (Clubs / Interiors)`** (clears `PCF 19/25/197`, sets `108/214`, clears `[pi+0x10/0x14]` & slot-`0x25` combat locks), **`Hurt Protected NPCs`** (zeroes BOTH `[dp+0x10]` & `[dp+0x14]` plus NPC targeting flags, skipping bodyguards), **`Reset Tiredness / Clear Eye-Bags`** (`SA_Fatigued = 10 -> 0`) + **`Fresh Face (Clear Fatigue + Skin Dirt)`**, and **`NPC Health / Toughness` (`1.0x–10.0x`)** multiplier for longer brawls.
+- **Turkish (`tr-TR`, `Türkçe`) Community Language Pack + Unicode GDI Casing (`config/languages/*.json`, `src/i18n.rs`, `src/render.rs`):**
+  - Added complete **`tr-TR.json` (`Türkçe`)** pack and synced all **4 community packs (`es-ES`, `fr-FR`, `pt-BR`, `tr-TR`)** to **`691` strings each** (`100%` parity, `0` row labels `> 42` chars).
+  - Switched GDI font creation to `DEFAULT_CHARSET` and added Turkish locale-aware dotted/dotless-I uppercasing (`'i' -> 'İ'`, `'ı' -> 'I'`) with dedicated glyph-cache isolation so Turkish characters (`Ç ç Ğ ğ İ ı Ö ö Ş ş Ü ü`) render crisply at 4K with zero missing-glyph boxes.
+- **Custom Keybinds, Weapon Loadouts, Model/Wardrobe Hash Tools, Speedometer Units, 10x Flight, Launcher `menu.ps1` Safeguard & Beginner's Addons Guide (`src/lib.rs`, `src/names.rs`, `src/menu.rs`, `scripts/install.ps1`, `docs/ADDONS_AND_CUSTOMIZATION_GUIDE.md`, `examples/scripts/*.ms`):**
+  - Added **`Settings -> Custom Keybinds`** (`10` interactive single-key shortcuts persisted under `[keybinds]` with zero-bounce rising-edge capture, `Esc` to clear).
+  - Added **`Weapon Options -> Weapon Loadouts`** (6 themed presets — *Street Brawler*, *Tactical SWAT*, *Heavy Assault*, *Stealth Assassin*, *Chaos Explosives*, *Classic Sidearm* — plus *Save Current Loadout* / *Equip Saved Loadout*).
+  - Added **Separated Ped Skin Categories** (`PedSkinGroup` exhaustive partition across all `2,714/2,714` peds, `0` dropped), exact `0x...` **Model / Wardrobe Hash Display** + **1-Click Copy Hash** + **`Apply Component Hash / ID...`**, **Speedometer Unit (`MPH` / `KM/H`)**, and **10.0x Flight / 25.0x Turbo** speed ceiling.
+  - Added AST-verified **`menu.ps1` Auto-Delete `dxgi.dll` Protection** to `scripts/install.ps1` (backs up to `menu.ps1.menyoo.bak`, safely guards `Remove-Item ... dxgi.dll` lines in target & parent folders, restores cleanly on uninstall).
+  - Added plain-English **[Beginner's Guide to Addons & Customization](docs/ADDONS_AND_CUSTOMIZATION_GUIDE.md)** + 3 starter `.ms` scripts (`examples/scripts/{god_cruise.ms, chaos_party.ms, quick_setup.ms}`) + `time_scale` script alias; **`188/188` full parallel release tests PASS (`0` warnings, `0` flakes)** & **6/6 live 4K pillars verified**.
+
+---
+
 ## v3.1.8 — True Zero-Explosion Crosshair-Lock Aimbot & Real-Shot Triggerbot, Focus-Only Focus, Save-Persisted Cardio/Strength/Focus, Critical DX12 GPU & Upscaler Chaining Fixes & Full-Codebase Bug Sweep
 
 ### Full-Stack Bug Crusher Wave (Schema v38 — `1,050` Active RVAs, `211` Curated LSC Categories, `15,969` Catalog Entries)

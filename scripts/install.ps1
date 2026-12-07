@@ -234,7 +234,7 @@ function Ensure-Built {
             Write-Host "[Ready] Using existing dxgi.dll (no Rust required)." -ForegroundColor Green
             return $bins
         }
-        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.1.8-Windows-x64.zip)? You can also install Rust 1.88+ from https://rustup.rs/."
+        throw "Could not find prebuilt dxgi.dll in '$RepoRoot' and Rust/Cargo is not installed. Did Windows Defender quarantine dxgi.dll, or did you download the GitHub Source Code zip instead of the prebuilt Release .zip (Menyoo-DX12-v3.1.9-Windows-x64.zip)? You can also install Rust 1.88+ from https://rustup.rs/."
     }
     Write-Host "[Build] Building dxgi.dll + menyoo-preview.exe (cargo build --release)..." -ForegroundColor Green
     Push-Location $RepoRoot
@@ -780,8 +780,13 @@ OPTION B: NATIVE 64-BIT .dll PLUGINS (Rust or C/C++, SDK v2)
     if ((Test-Path -LiteralPath $rvasDst -PathType Leaf) -and $expectedSchema -gt 0) {
         $finalSchema = Get-RvaSchemaVersion $rvasDst
         if ($finalSchema -gt 0 -and $finalSchema -lt $expectedSchema) {
-            Write-Host "[Schema] WARNING: $rvasDst is Schema v$finalSchema, but this build expects Schema v$expectedSchema!" -ForegroundColor Yellow
-            Write-Host "         Update rvas.json from the latest Release package so all features work properly." -ForegroundColor Yellow
+            if ($bundledRvas) {
+                Write-Host "[Schema] WARNING: $rvasDst is Schema v$finalSchema, but this build expects Schema v$expectedSchema!" -ForegroundColor Yellow
+                Write-Host "         Update rvas.json from the latest Release package so all features work properly." -ForegroundColor Yellow
+            } else {
+                Write-Host "[Schema] Built-in embedded defaults (Schema v$expectedSchema) are compiled inside dxgi.dll;" -ForegroundColor Cyan
+                Write-Host "         existing older $rvasDst (v$finalSchema) kept as optional override (delete it to use pure embedded defaults)." -ForegroundColor Cyan
+            }
         }
     }
 
@@ -914,6 +919,203 @@ function Resolve-ConflictingUltrawideDxgi([string]$TargetDir, [string]$StuffDir,
         Write-Host "        Option 2 (Disable UW): Rename-Item `"$uwDll`" `"dxgi.dll.disabled`"" -ForegroundColor Cyan
     }
     Write-Host ""
+}
+
+function Get-LauncherMenuPs1Candidates([string]$TargetDir) {
+    $out = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if (-not $TargetDir -or (-not (Test-Path -LiteralPath $TargetDir -PathType Container))) { return @() }
+    $dirs = @($TargetDir)
+    $leaf = Split-Path -Leaf $TargetDir
+    if ($leaf -match '^(bin|engine|app|runtime|x64)$') {
+        $parent = Split-Path -Parent $TargetDir
+        if ($parent -and (Test-Path -LiteralPath $parent -PathType Container)) {
+            $dirs += $parent
+        }
+    }
+    foreach ($d in $dirs) {
+        $cand = Join-Path $d "menu.ps1"
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            try { $norm = (Resolve-Path -LiteralPath $cand).Path } catch { $norm = $cand }
+            if ($seen.Add($norm)) { $out.Add($norm) }
+        }
+    }
+    return @($out)
+}
+
+function Protect-LauncherMenuPs1Dxgi([string]$TargetDir, [string]$StuffDir) {
+    $candidates = @(Get-LauncherMenuPs1Candidates $TargetDir)
+    if ($candidates.Count -eq 0) { return }
+
+    $markerPath = Join-Path $StuffDir ".menyoo_patched_menu_ps1"
+    $recorded = New-Object System.Collections.Generic.List[string]
+    $recSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+        foreach ($ln in @(Get-Content -LiteralPath $markerPath -ErrorAction SilentlyContinue)) {
+            $t = "$ln".Trim()
+            if ($t -and $recSeen.Add($t)) { $recorded.Add($t) }
+        }
+    }
+
+    foreach ($menuPath in $candidates) {
+        try {
+            $fi = Get-Item -LiteralPath $menuPath -Force -ErrorAction Stop
+            if ($fi.Length -le 0 -or $fi.Length -gt 1MB) { continue }
+            $raw = [System.IO.File]::ReadAllText($menuPath, [System.Text.Encoding]::UTF8)
+            if (-not $raw) { continue }
+
+            $tokens = $null
+            $parseErrors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$parseErrors)
+            if ($null -eq $ast -or ($parseErrors -and $parseErrors.Count -gt 0)) { continue }
+
+            # Collect any variable names assigned a path ending in dxgi.dll (excluding dxgi.dll.bak / dxgi_chain.dll).
+            $dxgiVars = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($assign in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))) {
+                $rhsText = $assign.Right.Extent.Text
+                if ($rhsText -match '(?i)dxgi\.dll(?![.\w])') {
+                    if ($assign.Left -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                        [void]$dxgiVars.Add($assign.Left.VariablePath.UserPath)
+                    }
+                }
+            }
+
+            $targetsDxgi = {
+                param([string]$text)
+                if ($text -match '(?i)dxgi\.dll(?![.\w])') { return $true }
+                foreach ($vn in $dxgiVars) {
+                    if ($text -match ('(?i)\$' + [regex]::Escape($vn) + '\b')) { return $true }
+                }
+                return $false
+            }
+
+            # Find every command or [System.IO.File]::Delete(...) call that deletes dxgi.dll.
+            $hits = New-Object System.Collections.ArrayList
+            foreach ($cmd in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+                $cmdName = $cmd.GetCommandName()
+                if ($cmdName -and ($cmdName -match '^(?i)(Remove-Item|Microsoft\.PowerShell\.Management\\Remove-Item|ri|del|rm|erase)$')) {
+                    if (& $targetsDxgi $cmd.Extent.Text) {
+                        [void]$hits.Add($cmd.Extent)
+                    }
+                }
+            }
+            foreach ($inv in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true))) {
+                $memName = if ($inv.Member) { $inv.Member.Extent.Text } else { "" }
+                if ($memName -ieq "Delete" -and ($inv.Expression.Extent.Text -match '(?i)(System\.IO\.File|IO\.File|File)')) {
+                    if (& $targetsDxgi $inv.Extent.Text) {
+                        [void]$hits.Add($inv.Extent)
+                    }
+                }
+            }
+
+            if ($hits.Count -eq 0) {
+                if (($raw -match '\[Menyoo DX12\]') -and (Test-Path -LiteralPath "$menuPath.menyoo.bak" -PathType Leaf)) {
+                    if ($recSeen.Add($menuPath)) { $recorded.Add($menuPath) }
+                    Write-Host "[Launcher] $menuPath is already guarded to preserve Menyoo dxgi.dll." -ForegroundColor Green
+                }
+                continue
+            }
+
+            # Deduplicate overlapping extents (keep outermost) and sort descending by StartOffset.
+            $ordered = @($hits | Sort-Object @{ Expression = { $_.StartOffset }; Descending = $false }, @{ Expression = { $_.EndOffset }; Descending = $true })
+            $nonOverlap = New-Object System.Collections.ArrayList
+            $lastEnd = -1
+            foreach ($ext in $ordered) {
+                if ($ext.StartOffset -ge $lastEnd) {
+                    [void]$nonOverlap.Add($ext)
+                    $lastEnd = $ext.EndOffset
+                }
+            }
+            $edits = @($nonOverlap | Sort-Object @{ Expression = { $_.StartOffset }; Descending = $true })
+
+            $nl = if ($raw.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $patched = $raw
+            foreach ($ext in $edits) {
+                $sOff = $ext.StartOffset
+                $eOff = $ext.EndOffset
+                $stmtText = $patched.Substring($sOff, $eOff - $sOff)
+
+                # Determine whether this delete command is standalone on its own line(s).
+                $lineStart = $patched.LastIndexOf("`n", [Math]::Max(0, $sOff - 1))
+                $lineStart = if ($lineStart -lt 0) { 0 } else { $lineStart + 1 }
+                $beforeOnLine = $patched.Substring($lineStart, $sOff - $lineStart)
+
+                $nextNl = $patched.IndexOf("`n", $eOff)
+                $lineEnd = if ($nextNl -lt 0) { $patched.Length } else { $nextNl }
+                $afterOnLine = $patched.Substring($eOff, $lineEnd - $eOff).TrimEnd("`r")
+
+                if (($beforeOnLine -match '^[ \t]*$') -and ($afterOnLine -match '^[ \t]*(?:#.*)?$')) {
+                    $indent = $beforeOnLine
+                    $commentedLines = @($stmtText -split "`r?`n" | ForEach-Object {
+                        if ($_.Length -gt 0) { "# $_" } else { "#" }
+                    })
+                    $replacement = "# [Menyoo DX12] Preserved dxgi.dll (restored on uninstall):$nl$indent" + ($commentedLines -join "$nl$indent")
+                    $patched = $patched.Substring(0, $sOff) + $replacement + $patched.Substring($eOff)
+                } else {
+                    $replacement = '$null <# [Menyoo DX12] Preserved dxgi.dll #>'
+                    $patched = $patched.Substring(0, $sOff) + $replacement + $patched.Substring($eOff)
+                }
+            }
+
+            # Syntax-verify patched script via PowerShell AST parser BEFORE touching disk!
+            $t2 = $null
+            $e2 = $null
+            [void][System.Management.Automation.Language.Parser]::ParseInput($patched, [ref]$t2, [ref]$e2)
+            if ($e2 -and $e2.Count -gt 0) {
+                Write-Host "[Launcher] WARNING: Skipped auto-guarding $menuPath (patched AST check reported $($e2.Count) error(s)); original left untouched." -ForegroundColor Yellow
+                continue
+            }
+
+            $bakPath = "$menuPath.menyoo.bak"
+            if (-not (Test-Path -LiteralPath $bakPath -PathType Leaf)) {
+                Copy-Item -LiteralPath $menuPath -Destination $bakPath -Force
+            }
+            if ($fi.IsReadOnly) { $fi.IsReadOnly = $false }
+            [System.IO.File]::WriteAllText($menuPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            if ($recSeen.Add($menuPath)) { $recorded.Add($menuPath) }
+            Write-Host "[Launcher] Guarded $($edits.Count) dxgi.dll auto-delete rule(s) in $menuPath (backup: $(Split-Path -Leaf $bakPath); restored on uninstall)." -ForegroundColor Green
+        } catch {
+            Write-Host "[Launcher] NOTE: Could not inspect/guard $menuPath ($($_.Exception.Message))." -ForegroundColor Yellow
+        }
+    }
+
+    if ($recorded.Count -gt 0) {
+        try {
+            Set-Content -LiteralPath $markerPath -Value $recorded -Encoding UTF8
+        } catch {}
+    }
+}
+
+function Restore-LauncherMenuPs1Dxgi([string]$TargetDir, [string]$StuffDir) {
+    $toCheck = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $markerPath = Join-Path $StuffDir ".menyoo_patched_menu_ps1"
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+        foreach ($ln in @(Get-Content -LiteralPath $markerPath -ErrorAction SilentlyContinue)) {
+            $t = "$ln".Trim()
+            if ($t -and $seen.Add($t)) { $toCheck.Add($t) }
+        }
+    }
+    foreach ($cand in @(Get-LauncherMenuPs1Candidates $TargetDir)) {
+        if ($seen.Add($cand)) { $toCheck.Add($cand) }
+    }
+
+    foreach ($menuPath in $toCheck) {
+        $bakPath = "$menuPath.menyoo.bak"
+        if (Test-Path -LiteralPath $bakPath -PathType Leaf) {
+            try {
+                if (Test-Path -LiteralPath $menuPath -PathType Leaf) {
+                    $fi = Get-Item -LiteralPath $menuPath -Force -ErrorAction SilentlyContinue
+                    if ($fi -and $fi.IsReadOnly) { $fi.IsReadOnly = $false }
+                }
+                Move-Item -LiteralPath $bakPath -Destination $menuPath -Force
+                Write-Host "[Uninstall] Restored original $menuPath from $(Split-Path -Leaf $bakPath)." -ForegroundColor Yellow
+            } catch {
+                Write-Host "[Uninstall] Could not restore $menuPath from backup ($($_.Exception.Message))." -ForegroundColor Yellow
+            }
+        }
+    }
 }
 
 function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
@@ -1102,6 +1304,7 @@ function Install-IntoGameFolder([string]$Dir, [bool]$AllowRedirect = $false) {
     }
     Register-InstalledMenyooDir $Dir
     Resolve-ConflictingUltrawideDxgi $Dir $stuff $AllowRedirect
+    Protect-LauncherMenuPs1Dxgi $Dir $stuff
     try {
         if (Test-Path -LiteralPath $chainDll -PathType Leaf) {
             Unblock-File -LiteralPath $chainDll -ErrorAction SilentlyContinue
@@ -1140,6 +1343,14 @@ if exist "%~dp0ultrawide\dxgi.dll.disabled" if not exist "%~dp0ultrawide\dxgi.dl
     ren "%~dp0ultrawide\dxgi.dll.disabled" "dxgi.dll"
     echo Restored ultrawide\dxgi.dll from disabled state.
 )
+if exist "%~dp0menu.ps1.menyoo.bak" (
+    move /y "%~dp0menu.ps1.menyoo.bak" "%~dp0menu.ps1" >nul
+    echo Restored original menu.ps1 from backup.
+)
+if exist "%~dp0..\menu.ps1.menyoo.bak" if exist "%~dp0menyooStuff\.menyoo_patched_menu_ps1" (
+    move /y "%~dp0..\menu.ps1.menyoo.bak" "%~dp0..\menu.ps1" >nul
+    echo Restored original parent menu.ps1 from backup.
+)
 if exist "%~dp0menyooStuff" rmdir /s /q "%~dp0menyooStuff"
 echo Done! Menyoo DX12 removed cleanly (your game files and saves were not touched).
 pause
@@ -1161,32 +1372,18 @@ del /f /q "%~f0" >nul 2>&1
     $instSchema = Get-RvaSchemaVersion $installedRvasPath
     $instRvas   = Get-PopulatedRvaCount $installedRvasPath
     $expSchema  = Get-RvaSchemaVersion "$RepoRoot\config\rvas.example.json"
-    if (Test-Path -LiteralPath $installedRvasPath -PathType Leaf) {
-        $schemaTag  = if ($instRvas -eq 0) { "EMPTY TEMPLATE (0 active entries -- live cheats disabled!)" } elseif ($expSchema -gt 0 -and $instSchema -lt $expSchema) { "v$instSchema ($instRvas entries -- WARNING: build expects v$expSchema!)" } elseif ($instSchema -gt 0) { "v$instSchema ($instRvas entries -- OK)" } else { "$instRvas entries" }
-        $schemaClr  = if ($instRvas -eq 0 -or ($expSchema -gt 0 -and $instSchema -lt $expSchema)) { "Yellow" } else { "Green" }
-        Write-Host "  RVA Schema           : $schemaTag" -ForegroundColor $schemaClr
+    if ($instRvas -gt 0) {
+        $schemaTag  = if ($expSchema -gt 0 -and $instSchema -lt $expSchema) { "Built-in v$expSchema + v$instSchema override ($instRvas entries)" } elseif ($instSchema -gt 0) { "v$instSchema ($instRvas entries -- OK)" } else { "$instRvas entries" }
+        Write-Host "  RVA Database         : $schemaTag" -ForegroundColor Green
     } else {
-        Write-Host "  RVA Schema           : MISSING (live trainer cheats disabled!)" -ForegroundColor Yellow
+        $embVer = if ($expSchema -gt 0) { "Schema v$expSchema " } else { "" }
+        Write-Host "  RVA Database         : Built-in embedded (${embVer}inside dxgi.dll -- ready to play!)" -ForegroundColor Green
     }
     Write-Host "  Uninstaller          : $uninst" -ForegroundColor DarkGray
     Write-Host ""
-    if ($instRvas -eq 0) {
-        Write-Host "  [!] WARNING: '$installedRvasPath' is missing or has 0 active RVAs!" -ForegroundColor Yellow
-        Write-Host "      The F7 overlay UI will still open, but live trainer cheats cannot attach without a populated rvas.json." -ForegroundColor Yellow
-        Write-Host "      FIX: Download the prebuilt 'Menyoo-DX12-v*-Windows-x64.zip' from GitHub Releases" -ForegroundColor Cyan
-        Write-Host "           (NOT GitHub's 'Source code (zip)'!) and unzip the FULL folder before running Install-Menyoo.cmd." -ForegroundColor Cyan
-        Write-Host ""
-    }
     Write-Host "  NEXT STEPS:" -ForegroundColor Green
-    if ($instRvas -gt 0) {
-        Write-Host "   1. Launch your game normally." -ForegroundColor White
-        Write-Host "   2. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
-    } else {
-        Write-Host "   1. Put a populated rvas.json (from the prebuilt Release .zip) inside:" -ForegroundColor White
-        Write-Host "      $installedRvasPath" -ForegroundColor Yellow
-        Write-Host "   2. Launch your game normally." -ForegroundColor White
-        Write-Host "   3. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
-    }
+    Write-Host "   1. Launch your game normally." -ForegroundColor White
+    Write-Host "   2. Press F7 (or RB + D-Pad Left on controller) in-game!" -ForegroundColor White
     Write-Host ""
 }
 
@@ -1385,6 +1582,7 @@ function Uninstall-FromGameFolder([string]$Dir) {
         Move-Item -LiteralPath $uwDisabled -Destination $uwDll -Force
         Write-Host "[Uninstall] Restored ultrawide\dxgi.dll from disabled state." -ForegroundColor Yellow
     }
+    Restore-LauncherMenuPs1Dxgi $Dir $stuff
     if (Test-Path -LiteralPath $stuff -PathType Container) {
         Remove-Item -LiteralPath $stuff -Recurse -Force
         Write-Host "[Uninstall] Removed $stuff" -ForegroundColor Green
