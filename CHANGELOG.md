@@ -2,6 +2,21 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.2.1 — Controller `RB + D-Pad Left` Open/Close Hotfix (SDL3/SDL2 vs XInput/WinMM Arbitration)
+
+### Critical Controller Input Fix (`src/lib.rs`, `proxy/src/lib.rs`)
+- **Fixed Xbox / XInput & DirectInput Controllers Failing to Open/Close Menyoo (`RB + D-Pad Left`) on SDL3/SDL2 Hosts (Regression Since `v3.1.1`):**
+  - **Root Cause Fixed:** When `dxgi.dll`'s XInput hook stripped `D-Pad Left` on the `RB + D-Pad Left` toggle chord (to prevent game bleed), `SDL3.dll` internally saw only `RB` and reported `host_sdl` as active (`mask = RB`, `lt/rt/lx/ly = 0`). Because `choose_winning_pad_sample` ranked downstream `host_sdl` *above* unmasked `direct_xinput` / `host_xinput` / `winmm`, SDL's partial `RB`-only sample dropped `D-Pad Left` before Menyoo checked the open/close shortcut (and also zeroed FreeCam/NoClip analog sticks & triggers while buttons were held).
+  - **Full Multi-Backend Fix:**
+    - Unmasked native hardware backends (**`RawHID PS > WinMM PS > Direct XInput > Host XInput > WinMM Generic`**) now **ALWAYS** take priority over downstream **`Host SDL`** (which stays active cleanly as the fallback for SDL-only controllers when native backends are idle).
+    - Stopped skipping unmasked `winmm` polling when only filtered `host_sdl` is active (fixes Switch Pro / 8BitDo / DirectInput pads on SDL hosts too).
+    - Upgraded host XInput snooping (`note_host_xinput_gamepad_slot`) to lock-free 4-slot tracking (`0..4`) with button-over-analog-slot priority so an idle or slightly drifting second XInput controller can never overwrite an active Player 1 controller.
+    - Added an `80 ms` 1-frame-lagged SDL release-echo filter so releasing buttons on 125 Hz XInput never ghost-holds for 16–33 ms waiting for the next SDL frame, bumped controller-connected polling to a crisp `125 Hz` (`8 ms`) while keeping idle KB+M at `62.5 Hz` (`16 ms`), and guarded releasing `RB` before `D-Pad Left` from firing a stray Left menu tap.
+- **UI Polish — Search & Text Prompt Modal Bounds (`src/render.rs`):**
+  - Widened the Search / Text Prompt modal from `560 px` to `640 px`, added the magnifying glass header icon to Global Menu / Animal / Wardrobe / Animation search modals, and clamped all title, hint, and footer lines cleanly inside the modal frame across all 5 languages (`0` text overflow).
+
+---
+
 ## v3.2.0 — Co-Op v3 Multiplayer Overhaul (`MYCP` v2), Zero-String Packed Binary Embedded RVA Table, `No Vehicle Camera Auto-Center` Full Fix & 6-Star Combat Teleport Fix
 
 ### Multiplayer Co-Op v3, Zero-String Hardened Core & Live Driving/Combat Fixes (Schema v40 — `1,076` Built-In Definitions, `211` Curated LSC Categories, `15,969` Catalog Entries, `708 × 4` Language Strings)
