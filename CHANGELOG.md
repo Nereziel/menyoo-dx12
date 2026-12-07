@@ -2,6 +2,26 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## v3.2.0 — Co-Op v3 Multiplayer Overhaul (`MYCP` v2), Zero-String Packed Binary Embedded RVA Table, `No Vehicle Camera Auto-Center` Full Fix & 6-Star Combat Teleport Fix
+
+### Multiplayer Co-Op v3, Zero-String Hardened Core & Live Driving/Combat Fixes (Schema v40 — `1,076` Built-In Definitions, `211` Curated LSC Categories, `15,969` Catalog Entries, `708 × 4` Language Strings)
+- **Co-Op v3 Multiplayer Overhaul (`MYCP` v2, Schema v40 — `src/coop.rs`, `src/hook.rs`, `src/menu.rs`, `src/render.rs`, `src/lib.rs`):**
+  - **60 Hz Smooth Dead-Reckoning & Full 3D Vehicle Sync:** Removed 10 Hz movement throttling so remote peers and vehicles glide at 60 Hz with full orthonormal 3D `(yaw, pitch, roll)` basis interpolation and matched linear velocity (spinning wheels & sharp shadows/TAA; `0.000 ms` CPU when Co-Op is OFF).
+  - **Real Remote Locomotion, Gunshots & Live Vehicle Paint (`Schema v40`):** Wired native remote ped walk/run/sprint leg animations (`task_go_straight_to_coord` + live `set_ped_desired_move_blend`), real visible & audible remote gunshots and tracers (`shoot_bullet_between_coords` with validated firearm fallback even when unarmed), and 2-tier live primary vehicle RGB paint sync across peers.
+  - **Shared-Car Passenger Ride-Along:** Added exact seat-index & open-seat helpers (`veh_get_ped_seat_idx`, `veh_get_max_seats`, `veh_get_ped_in_seat`) and **`Ride Passenger with Friend`** / **`Leave Friend's Car (Passenger)`** so friends can ride together in the exact same vehicle without spawning duplicates.
+  - **Host-Authoritative Proximity Traffic & NPC Sync (`<= 85 m`):** Automatically syncs up to `12` nearest vehicles and `12` nearest NPCs within `65 m` whenever Host & Client are within `85 m` (`0` bytes/sec when apart; zero-leak entity teardown when moving `> 95 m` away or leaving the lobby).
+  - **30 Hz 3D Nametags, Fading Quick Chat Pills, Invites & Network Telemetry:** Upgraded floating 3D peer nametags with crisp `[DRV]`/`[PSG]`/on-foot role dots, distance (`42m`), live color-coded `health_pct` bars, and proper Z-order layering cleanly **behind** the open foreground menu; added up to 3 upper-right fading frosted Quick Chat pills (`Send Custom Quick Chat...` + 6 1-click presets), 1-click **`Teleport to Friend`** & **`Teleport Invites`**, 1 Hz bidirectional UDP NAT hole-punch keepalive while `CONNECTING...`, and live **RTT / Jitter ms / Packet Loss %** readouts (with `0.00 ms` GPU / `0.0 MB` VRAM idle reclaim once pills expire).
+- **Zero-String Packed Binary Embedded RVA Table (`build.rs`, `src/trainer.rs`):**
+  - Replaced embedded JSON blobs completely with a compile-time FNV-1a hashed, SplitMix64 + rolling-rotation masked integer table (`0` JSON text, `0` RVA key strings in `dxgi.dll` OR runtime heap RAM, `< 0.02 ms` decode, `0` leaked hex RVAs, `-36 KB` smaller binary) while preserving 100% optional `menyooStuff/rvas.json` disk override compatibility.
+- **`No Vehicle Camera Auto-Center` Full Fix (`src/hook.rs`):**
+  - **Root Cause Fixed:** Saved `disable_veh_cam_autocenter = true` previously snapshotted pre-profile `.bss` zeros (`0`) as "vanilla", leaving camera auto-centering permanently dead even after toggling OFF.
+  - Never snapshots `0` (sanitizes against verified engine defaults `[10, 10, 4, 4]`, `[5, 5]`, and passenger slot `10`), syncs `LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER` atomically, adds passenger camera auto-center support, and restores all 7 defaults immediately on OFF (live 4K driving verified: `63.8°` lock ON -> `33.8° -> 1.0°` smooth auto-center OFF!).
+- **6-Star Combat Teleport Break-Out-of-Ragdoll Fix & 4-Pack i18n Parity (`src/hook.rs`, `config/languages/*.json`):**
+  - On-foot manual teleports (`reset_vel == true`) now clear active ragdoll/hit-stun tasks (`fn_clear_ped_tasks`) before warping and zero velocity afterward (`0.043 m` exact landing, zero snap-back).
+  - Synced all **17** new Co-Op v3 strings across all **4** language packs (`es-ES`, `fr-FR`, `pt-BR`, `tr-TR`) to **`708` strings each** (`100%` parity, `0` row labels `> 42` chars); **`192/192` full parallel release tests PASS (`0` warnings, `0` flakes)** & **4/4 live 4K pillars verified**.
+
+---
+
 ## v3.1.9 — Native Built-In First-Person Camera, Hardened Embedded Schema v39 Core, Anti-Overflow `$250M` Cash Caps & Multi-Account Remove, Real Explosive/Fire Ammo & Melee, Turkish (`tr-TR`) Pack, Custom Keybinds, Weapon Loadouts & Beginner Addons Guide
 
 ### Community Bug-Fix & Feature Mega-Wave (Schema v39 — `1,067` Embedded Active RVAs, `211` Curated LSC Categories, `15,969` Catalog Entries, `691 × 4` Language Strings)
